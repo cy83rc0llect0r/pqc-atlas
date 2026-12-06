@@ -99,7 +99,12 @@ def html_report(ws, title: str = "Cryptography readiness report") -> str:
             cards.setdefault(x["card"], []).append(x)
         body.append(f'<section class="asset"><h3>{E(g["name"])} <span class="n">{len(g["items"])} findings</span></h3>')
         for cname, its in cards.items():
-            rows = "".join(f'<tr><td class="p p-{E(str(x.get("priority")))}">{E(str(x.get("priority")))}</td><td>{E(x["title"])}{f" <span class=n>({x["count"]} values)</span>" if x["count"] > 1 else ""}</td><td>{E(str(x.get("status", "")).replace("_", " "))}</td></tr>' for x in merge(its))
+            # Built outside the row template on purpose: the row is a single-quoted
+            # f-string, so a nested f-string cannot contain either quote type inside
+            # its braces on Python 3.11 (PEP 701 lifted that in 3.12 only).
+            def count_span(x):
+                return f' <span class=n>({x["count"]} values)</span>' if x["count"] > 1 else ""
+            rows = "".join(f'<tr><td class="p p-{E(str(x.get("priority")))}">{E(str(x.get("priority")))}</td><td>{E(x["title"])}{count_span(x)}</td><td>{E(str(x.get("status", "")).replace("_", " "))}</td></tr>' for x in merge(its))
             body.append(f'<div class="card"><h4>{E(cname)}</h4><table><thead><tr><th>Priority</th><th>Finding</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table></div>')
         body.append("</section>")
     gaps = [a for a in cov["assets"] if a["status"] != "assessed"]
