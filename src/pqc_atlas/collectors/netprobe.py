@@ -454,34 +454,51 @@ def ssh_algo(name: str, kind: str) -> tuple[str, dict, list]:
             return D.SSH_KEX_CLASSIFY[n], {}, flags
         if n.startswith("curve25519"):
             return "X25519", {}, flags
-        if n.startswith("ecdh-sha2-nistp"):
-            c = {"nistp256": "P-256", "nistp384": "P-384", "nistp521": "P-521"}[n.split("-")[-1]]
-            return "ECDH", {"curve": c, "key_bits": int(c.split("-")[1])}, flags
+        if n.startswith("ecdh-sha2-"):
+            # RFC 5656 s6.1 names the curve either by its NIST name
+            # (ecdh-sha2-nistp256) or by its ASN.1 OID (ecdh-sha2-1.3.132.0.34).
+            # An unknown curve identifier must degrade to a bare ECDH finding
+            # instead of raising KeyError out of the collector.
+            c = {"nistp256": "P-256", "nistp384": "P-384", "nistp521": "P-521",
+                 "1.2.840.10045.3.1.7": "P-256", "1.3.132.0.34": "P-384", "1.3.132.0.35": "P-521"}.get(n.split("-")[-1])
+            return "ECDH", ({"curve": c, "key_bits": int(c.split("-")[1])} if c else {}), flags
+        # group-exchange must be tested before the generic diffie-hellman-group
+        # prefix: "diffie-hellman-group-exchange-*" also starts with
+        # "diffie-hellman-group", and the group-number lookup does not apply to
+        # it (the group size is negotiated per connection, which is exactly the
+        # advisory the generic branch silently swallowed).
+        if n.startswith("diffie-hellman-group-exchange"):
+            return "DH", {}, [("low", "DH group-exchange: group size negotiated per connection")] + ([("medium", "SHA-1 based key exchange")] if n.endswith("sha1") else [])
         if n.startswith("diffie-hellman-group"):
             bits = {"group1": 1024, "group14": 2048, "group15": 3072, "group16": 4096, "group17": 6144, "group18": 8192}.get(n.split("-")[2], None)
             if n.endswith("sha1"):
                 flags.append(("medium", "SHA-1 based key exchange"))
             return "DH", ({"key_bits": bits} if bits else {}), flags
-        if n.startswith("diffie-hellman-group-exchange"):
-            return "DH", {}, [("low", "DH group-exchange: group size negotiated per connection")] + ([("medium", "SHA-1 based key exchange")] if n.endswith("sha1") else [])
         if "mlkem" in n or "kyber" in n or "sntrup" in n:
             return "HYBRID-UNSPECIFIED", {}, flags
         return kb.UNKNOWN, {}, flags
     if kind == "host_key":
+        # OpenSSH host certificates are named <algo>-cert-v01[@openssh.com];
+        # the certified key uses the same algorithm as the plain host-key name
+        # (OpenSSH PROTOCOL.certkeys), so classify the base algorithm and mark
+        # the certificate.
+        is_cert = n.endswith("-cert-v01")
+        if is_cert:
+            n = n[: -len("-cert-v01")]
+        cert_flag = [("none", "SSH certificate host key (CA-signed)")] if is_cert else []
         if n == "ssh-rsa":
-            return "RSA", {"hash": "SHA-1"}, [("high", "ssh-rsa host-key signatures use SHA-1")]
+            return "RSA", {"hash": "SHA-1"}, [("high", "ssh-rsa host-key signatures use SHA-1")] + cert_flag
         if n.startswith("rsa-sha2"):
-            return "RSA", {"hash": "SHA-" + n.split("-")[-1]}, flags
+            h = n.split("-")[-1]
+            return "RSA", ({"hash": "SHA-" + h} if h.isdigit() else {}), cert_flag
         if n.startswith("ecdsa-sha2"):
             c = {"nistp256": "P-256", "nistp384": "P-384", "nistp521": "P-521"}.get(n.split("-")[-1])
-            return "ECDSA", ({"curve": c} if c else {}), flags
+            return "ECDSA", ({"curve": c} if c else {}), cert_flag
         if n.endswith("ed25519"):
-            return "Ed25519", {}, flags
+            return "Ed25519", {}, cert_flag
         if n == "ssh-dss":
-            return "DSA", {}, flags
-        if "cert-v01" in name:
-            return kb.UNKNOWN, {}, flags
-        return kb.UNKNOWN, {}, flags
+            return "DSA", {}, cert_flag
+        return kb.UNKNOWN, {}, cert_flag
     if kind == "enc":
         if n.startswith("aes"):
             bits = int(n[3:6])
