@@ -718,5 +718,11 @@ def collect(ctx: Ctx):
         except Exception as e:  # noqa: BLE001
             a = ctx.add_asset(make_asset("network_endpoint", f"{j[0]}:{j[1]}", None, host=j[0], port=j[1], protocol=j[2]), "net.probe")
             ctx.cov.record(a.id, "net.tls_handshake" if j[2] != "ssh" else "net.ssh_kexinit", "failed", f"unexpected error: {type(e).__name__}: {e}", plane="network")
+        finally:
+            if ctx.scope.progress:                       # live progress: one call per endpoint, reached or not
+                try:
+                    ctx.scope.progress(j[0], j[1])
+                except Exception:  # noqa: BLE001
+                    pass
     with ThreadPoolExecutor(max_workers=max(1, ctx.scope.workers)) as ex:
         list(ex.map(run, jobs))

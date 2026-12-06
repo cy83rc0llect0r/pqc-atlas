@@ -264,7 +264,7 @@ def _descendants(ws: Workspace, ids: list[str]) -> set:
 
 
 def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = "", track: str = "", asset_id: str = "", owner: str = "", team: str = "",
-                  confidence: str = "", usage_state: str = "", limit: int = 500, offset: int = 0, include_closed: bool = False) -> dict:
+                  confidence: str = "", usage_state: str = "", limit: int = 500, offset: int = 0, include_closed: bool = False, page_by_group: bool = False) -> dict:
     where, args = [], []
     if not status and not include_closed:
         where.append("f.status NOT IN ('resolved')")
@@ -281,9 +281,34 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
         args += [f"%{q.lower()}%"] * 4
     w = ("WHERE " + " AND ".join(where)) if where else ""
     base = f"FROM findings f JOIN assets a ON a.id=f.asset_id {w}"
-    total = ws.one(f"SELECT COUNT(*) n {base}", args)["n"]
-    rows = ws.q(f"SELECT f.*, a.name asset_name, a.type asset_type {base} ORDER BY f.priority, f.first_seen DESC LIMIT ? OFFSET ?", (*args, min(limit, 2000), offset))
     par = {r["id"]: (r["parent_id"], r["name"]) for r in ws.q("SELECT id, parent_id, name FROM assets")}
+    total_findings = ws.one(f"SELECT COUNT(*) n {base}", args)["n"]
+    if page_by_group:
+        # the findings page shows findings GROUPED BY ASSET, so a page must hold N ASSETS with ALL their findings -
+        # paging by raw findings would show 10 findings of 2-3 assets and look like '2-3 rows per page'
+        light = ws.q(f"SELECT f.id, f.asset_id {base} ORDER BY f.priority, f.first_seen DESC LIMIT 100000", args)
+        root_of, groups, gset = {}, [], set()
+        for r in light:
+            root, hops = r["asset_id"], 0
+            while par.get(root, (None,))[0] and hops < 8:           # a finding on a port or certificate belongs to the host that was declared
+                root, hops = par[root][0], hops + 1
+            root_of[r["id"]] = root
+            if root not in gset:
+                gset.add(root)
+                groups.append(root)
+        page = set(groups[offset:offset + max(1, limit)])
+        ids = [r["id"] for r in light if root_of[r["id"]] in page]
+        rows, by_id = [], {}
+        for i in range(0, len(ids), 500):                           # SQLite parameter limit: fetch in chunks
+            chunk = ids[i:i + 500]
+            got = ws.q(f"SELECT f.*, a.name asset_name, a.type asset_type FROM findings f JOIN assets a ON a.id=f.asset_id WHERE f.id IN ({','.join('?' * len(chunk))})", chunk)
+            rows += got
+            by_id.update({r["id"]: r for r in got})
+        rows = [by_id[i] for i in ids if i in by_id]                # keep the display order (priority, first_seen)
+        out_total = len(groups)
+    else:
+        rows = ws.q(f"SELECT f.*, a.name asset_name, a.type asset_type {base} ORDER BY f.priority, f.first_seen DESC LIMIT ? OFFSET ?", (*args, min(limit, 2000), offset))
+        out_total = total_findings
     out = []
     for r in rows:
         root, hops = r["asset_id"], 0
@@ -292,7 +317,7 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
         row = {**_finding_row(r), "id": r["id"], "asset_name": r["asset_name"], "asset_type": r["asset_type"], "group_id": root, "group_name": par.get(root, (None, r["asset_name"]))[1]}
         row["card"], row["port"] = finding_card(row)
         out.append(row)
-    return {"total": total, "items": out}
+    return {"total": out_total, "items": out, "total_findings": total_findings}
 
 
 def finding_card(f: dict) -> tuple[str, str]:

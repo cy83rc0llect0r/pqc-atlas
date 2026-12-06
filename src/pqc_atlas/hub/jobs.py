@@ -140,7 +140,7 @@ def _private_targets(hosts: list, cidrs: list) -> list[str]:
     return out
 
 
-def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, rate: int = 10, excluded: list | None = None, label: str = "", groups: list | None = None) -> dict:
+def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, rate: int = 10, excluded: list | None = None, label: str = "", groups: list | None = None, on_target=None) -> dict:
     tg = []
     proto = "auto"
     tg += [{"cidr": c, "ports": ports, "protocol": proto} for c in cidrs]
@@ -156,6 +156,7 @@ def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, r
     sc = scope_from_dict({"run": {"name": "active-scan", "workers": 8, "timeout_seconds": 5, "retries": 1, "rate_limit_per_second": max(1, min(int(rate), 50))},
                           "authorization": {"active_scan": True, "authorized_by": authorized_by, "allowed_networks": cidrs, "allowed_hosts": hosts, "allowed_ports": ports, "excluded_hosts": excluded or []},
                           "targets": {"network": tg}}, Path(ws.dir))
+    sc.progress = on_target                              # per-endpoint live progress (called from the probe, also on failure)
     run = run_scan(sc, str(Path(ws.dir) / "audit.jsonl"))
     src = "src-active-scan"
     if not ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
@@ -365,50 +366,69 @@ class Jobs:
         self._scan_batches(job, st, by, t["groups"], t["cidrs"], cidr_ports, int(req.get("rate") or 10), req.get("excluded"), "assessment")
 
     def _scan_batches(self, job: Job, st: dict, by: str, groups: list, cidrs: list, cidr_ports: list, rate: int, excluded, label: str):
-        """Run the authorised scan in batches and ingest each batch as it finishes, so findings, coverage and the
-        dashboard update after every batch instead of after the whole run, and Cancel stops between batches keeping
-        what was already ingested. The batch size adapts so even a 2-target scan shows per-target progress, while a
-        90000-target run stays bounded. Each batch's allow-list contains only that batch's targets: never wider than
-        what was authorised.
+        """Run the authorised scan in batches and ingest each batch as it finishes, so findings and coverage update
+        after every batch, and Cancel stops between batches keeping what was already ingested. The batch size adapts
+        so even a 2-target scan shows per-target progress, while a 90000-target run stays bounded. Each batch's
+        allow-list contains only that batch's targets: never wider than what was authorised.
+
+        LIVE progress: the probe calls back after EVERY endpoint (reached or not), so job.progress moves per target
+        (1, 2, 3, ...) instead of per batch - the SSE stream then pushes each move within a fraction of a second.
 
         Batches run in parallel (Settings: 'batches at once', max 10) because with a 5s connect timeout the wall clock
         is latency-bound, not rate-bound. Each parallel run gets rate/parallel requests per second, so the CONFIRMED
-        aggregate rate is never exceeded: parallelism overlaps the waiting, it does not go faster per request.
+        aggregate rate is never exceeded: parallelism overlaps the waiting, it does not go faster per request. When
+        the targets are reachable the run is rate-bound instead (each target needs ~20-30 handshakes), and threads
+        cannot help - raising the authorised rate (Assess dialog) is what speeds that up.
         A raw TLS probe cannot read '429', but a rate-limited target shows up as most of a batch unreachable: after
         that, wait 5/10/15s before the next wave (Settings: retries), and if it keeps happening fall back to one batch
         at a time - slower, but it stops hammering a target that is asking us to slow down."""
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        total = sum(len(g["hosts"]) for g in groups) + len(cidrs)
+        # the progress unit is the endpoint (host x port); a range counts as one unit (its size is known only inside the probe)
+        total = sum(len(g["hosts"]) * len(g["ports"]) for g in groups) + len(cidrs)
         unit_groups = list(_batches(groups, max(1, min(SCAN_BATCH_HOSTS, -(-total // 20))))) if groups else []
+        plock = threading.Lock()
+        pstate = {"done": 0, "findings": 0}
+
+        def bump(findings_delta=0):
+            with plock:
+                pstate["done"] += 1
+                if findings_delta:
+                    pstate["findings"] += findings_delta
+                d, f = pstate["done"], pstate["findings"]
+            job.progress = {"done": d, "total": total, "unit": "targets", "findings": f}
+            st["detail"] = f"{d} of {total} targets probed ({d * 100 // max(1, total)}%), {f} finding(s) so far"
+
+        def on_target(host, port):
+            bump()                                          # called by the probe as each endpoint completes
+
         st["status"] = "running"
         if len(unit_groups) <= 1 and len(cidrs) <= 1:                  # one batch total: one run, one ingest (as before)
             try:
-                r = active_scan(self.ws, by, [h for g in groups for h in g["hosts"]], cidrs, cidr_ports or [443], rate, excluded, label, groups)
+                r = active_scan(self.ws, by, [h for g in groups for h in g["hosts"]], cidrs, cidr_ports or [443], rate, excluded, label, groups, on_target=on_target)
                 st["status"], st["detail"] = "done", summary_line(r)
             except (ScopeError, ValueError) as e:
                 st["status"], st["detail"] = "failed", str(e)
+            finally:
+                job.progress = None
             return
-
-        def report(done, findings):
-            job.progress = {"done": done, "total": total, "unit": "targets", "findings": findings}
-            st["detail"] = f"{done} of {total} targets probed ({done * 100 // total}%), {findings} finding(s) so far"
 
         parallel = max(1, min(int(self.ws.get_setting("scan_parallel", PARALLEL_BATCHES) or PARALLEL_BATCHES), 10, len(unit_groups) + len(cidrs)))
         retries = max(1, min(int(self.ws.get_setting("scan_retries", 3) or 3), 5))
         backoffs = list(THROTTLE_BACKOFFS)
         rate_each = max(1, rate // parallel)                          # aggregate stays at (or under) the confirmed rate
-        done = findings = errors = 0
+        errors = 0
         err_first = ""
         throttled = 0
 
         def one_batch(gs):
-            return active_scan(self.ws, by, [h for g in gs for h in g["hosts"]], [], [], rate_each, excluded, label, gs)
+            return active_scan(self.ws, by, [h for g in gs for h in g["hosts"]], [], [], rate_each, excluded, label, gs, on_target=on_target)
 
         def one_cidr(c):
             return active_scan(self.ws, by, [], [c], cidr_ports or [443], rate_each, excluded, label)
 
-        units = [(one_batch, gs, sum(len(g["hosts"]) for g in gs)) for gs in unit_groups] + [(one_cidr, c, 1) for c in cidrs]
+        units = [(one_batch, gs, sum(len(g["hosts"]) * len(g["ports"]) for g in gs), False) for gs in unit_groups] + [(one_cidr, c, 1, True) for c in cidrs]
+        confirmed = 0                                              # units accounted for by COMPLETED batches (a range = 1)
         i = 0
         while i < len(units):
             job.throw_if_cancelled()
@@ -417,12 +437,19 @@ class Jobs:
             ex = ThreadPoolExecutor(max_workers=len(wave))
             wave_bad = 0
             try:
-                futs = {ex.submit(fn, arg): size for fn, arg, size in wave}
+                futs = {ex.submit(fn, arg): (size, is_cidr) for fn, arg, size, is_cidr in wave}
                 for f in as_completed(futs):
-                    n = futs[f]
+                    n, is_cidr = futs[f]
+                    confirmed += n
                     try:
                         r = f.result()
-                        findings += r.get("findings", 0)
+                        nf = r.get("findings", 0)
+                        with plock:
+                            pstate["findings"] += nf
+                            pstate["done"] = max(pstate["done"], confirmed)   # callbacks may lag; a completed batch is truth
+                            d, f_now = pstate["done"], pstate["findings"]
+                        job.progress = {"done": d, "total": total, "unit": "targets", "findings": f_now}
+                        st["detail"] = f"{d} of {total} targets probed ({d * 100 // max(1, total)}%), {f_now} finding(s) so far"
                         unreachable = sum((r.get("coverage") or {}).get(k, 0) for k in ("inaccessible", "assessment_failed"))
                         if n and unreachable * 2 >= n:
                             wave_bad += 1
@@ -430,8 +457,6 @@ class Jobs:
                         errors += 1
                         err_first = err_first or str(e)
                         job.note(f"a batch of {n} target(s) failed: {e}")
-                    done += n
-                    report(done, findings)
             finally:
                 ex.shutdown(wait=True)
             if wave_bad:                                              # looks rate-limited: back off before the next wave
@@ -450,8 +475,10 @@ class Jobs:
             else:
                 throttled = 0
         job.progress = None
+        with plock:
+            f = pstate["findings"]
         st["status"] = "done"
-        st["detail"] = f"{plural(total, 'target')} probed, {plural(findings, 'finding')}" + (f"; {errors} batch(es) failed ({err_first})" if errors else "")
+        st["detail"] = f"{plural(confirmed, 'target')} probed, {plural(f, 'finding')}" + (f"; {errors} batch(es) failed ({err_first})" if errors else "")
         if errors == len(units):
             st["status"] = "failed"
 

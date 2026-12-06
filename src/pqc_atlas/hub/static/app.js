@@ -157,6 +157,7 @@ async function assessDialog(items) {
   const net = items.filter((a) => SCANNABLE.has(a.type));
   const by = h("input", { type: "text", placeholder: "Ticket ID or approver name", value: lastAuth }), ok = h("input", { type: "checkbox" });
   const ports = h("input", { type: "text", placeholder: "For example 443, 22. Leave empty to use 443." });
+  const rate = h("input", { type: "number", min: 1, max: 50, value: "10", title: "Handshakes per second, written to the audit log" });
   const noPorts = net.filter((a) => !a.ports), withPorts = net.filter((a) => a.ports);
   const caps = await api("/api/capabilities"), L = (await api("/api/llm")).config, llmOk = L.enabled && L.has_key;
   const ssh = h("input", { type: "checkbox", disabled: !caps.ssh }), llm = h("input", { type: "checkbox", disabled: !llmOk });
@@ -167,7 +168,7 @@ async function assessDialog(items) {
   by.addEventListener("input", gate); ok.addEventListener("change", gate); gate();
   start.addEventListener("click", () => guard(async () => {
     lastAuth = by.value.trim();
-    const body = { asset_ids: items.map((a) => a.id), authorized_by: lastAuth, confirm_authorized: ok.checked, ssh: ssh.checked, llm_report: llm.checked, ports: ports.value.split(/[\s,]+/).map(Number).filter(Boolean), connectors: [], credential_ids: [] };
+    const body = { asset_ids: items.map((a) => a.id), authorized_by: lastAuth, confirm_authorized: ok.checked, ssh: ssh.checked, llm_report: llm.checked, ports: ports.value.split(/[\s,]+/).map(Number).filter(Boolean), rate: Math.max(1, Math.min(50, Number(rate.value) || 10)), connectors: [], credential_ids: [] };
     rows.filter((r) => r.box.checked).forEach((r) => { (r.body.connectors || []).forEach((k) => body.connectors.push(k)); (r.body.credential_ids || []).forEach((k) => body.credential_ids.push(k)); });
     const j = await api("/api/jobs", { method: "POST", json: body });
     go("#/job/" + j.id);
@@ -177,6 +178,7 @@ async function assessDialog(items) {
       h("p", { class: "small muted" }, net.slice(0, 6).map((a) => a.name + (a.ports ? " (port " + a.ports + ")" : "")).join(", ") + (net.length > 6 ? ` and ${net.length - 6} more` : "")),
       h("label", {}, "Authorisation reference ", h("small", {}, "(required, written to the audit log)")), by,
       noPorts.length ? [h("label", {}, `Ports for ${noPorts.length === net.length ? "these assets" : noPorts.slice(0, 3).map((a) => a.name).join(", ") + (noPorts.length > 3 ? " and others" : "")}`, h("small", {}, " (they have none saved; empty uses 443)")), ports] : h("p", { class: "help" }, "Each asset is probed only on the ports saved on it."),
+      h("label", {}, "Handshakes per second ", h("small", {}, "(the rate you authorise; a higher rate is a faster run - reachable targets need ~20-30 handshakes each, so the rate, not the thread count, sets the speed)")), rate,
       withPorts.length && noPorts.length ? h("p", { class: "help" }, `${withPorts.length} asset${withPorts.length > 1 ? "s have" : " has"} ports saved and will be probed only on those.`) : null,
       h("label", { class: "inl" }, ok, "I am authorised to test these targets"),
       h("label", { class: "inl" }, ssh, h("span", {}, "Also log in over SSH, read-only, to inspect configuration files", h("div", { class: "help" }, caps.ssh ? "Without a login only what the server advertises can be seen. You will be asked for a username and a password or key for each host." : "Not available: this needs the paramiko library (pip install paramiko), then restart."))))
@@ -487,7 +489,7 @@ async function findingsView() {
         h("div", {}, [...cards.entries()].map(([name, items]) => h("details", { class: "sub", open: !!openId && items.some((x) => x.id === openId) }, h("summary", {}, name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural(items.length, "finding")}`)), table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row), (r) => (openId === r.id ? closeF() : openF(r.id, r.group.items)), (r) => r.group.items.some((i) => i.id === openId))))));
     }) : [h("div", { class: "card muted" }, "No findings match.")]),
       pager(d.total, offset, 10, (o) => { offset = o; load(); }),
-      h("p", { class: "help" }, "10 findings per page, grouped by asset; an asset's findings continue on the next page."));
+      h("p", { class: "help" }, "10 assets per page, with all their findings. The count above is assets, not individual findings."));
     drawSel();
   });
   const openF = (id, same) => guard(async () => { openId = id; drawer.style.display = "block"; holder.classList.add("shrunk");

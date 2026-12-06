@@ -92,7 +92,8 @@ class App:
         if path == "/api/types":
             return {"types": ws.list_types()}
         if path == "/api/findings":
-            return S.list_findings(ws, q("q"), q("status"), q("priority"), q("track"), q("asset"), q("owner"), q("team"), q("confidence"), q("usage_state"), int(q("limit", "500")), int(q("offset", "0")), q("closed") == "1")
+            return S.list_findings(ws, q("q"), q("status"), q("priority"), q("track"), q("asset"), q("owner"), q("team"), q("confidence"), q("usage_state"),
+                                  int(q("limit", "500")), int(q("offset", "0")), q("closed") == "1", page_by_group=True)
         m = re.fullmatch(r"/api/findings/([\w.:-]+)", path)
         if m:
             try:
@@ -486,7 +487,7 @@ def make_handler(app: App, port_getter):
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             beat = 0
-                    time.sleep(0.5)
+                    time.sleep(0.25)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass                                                        # the tab closed or the server is stopping
 

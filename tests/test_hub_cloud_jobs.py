@@ -1076,7 +1076,7 @@ def test_scan_runs_in_batches_with_live_progress_and_cancel_stops_between_them(w
     from pqc_atlas.hub import ingest as I
     calls = []
 
-    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None):
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None):
         calls.append({"hosts": list(hosts), "cidrs": list(cidrs), "label": label, "groups": groups})
         time.sleep(0.15)
         return {"assets": len(hosts), "findings": 1, "coverage": {"assessed": len(hosts)}}
@@ -1110,7 +1110,7 @@ def test_scan_of_one_target_stays_a_single_run(ws, monkeypatch):
     from pqc_atlas.hub import ingest as I
     calls = []
 
-    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None):
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None):
         calls.append(list(hosts))
         return {"assets": 1, "findings": 0, "coverage": {"assessed": 1}}
     monkeypatch.setattr(J, "active_scan", fake_scan)
@@ -1173,7 +1173,7 @@ def test_parallel_waves_overlap_waiting_and_split_the_confirmed_rate(ws, monkeyp
     from pqc_atlas.hub import ingest as I
     calls, seen_rates = [], []
 
-    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None):
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None):
         calls.append(list(hosts))
         seen_rates.append(rate)
         time.sleep(0.3)                                  # stand-in for a connect timeout
@@ -1200,7 +1200,7 @@ def test_throttled_waves_back_off_then_go_sequential(ws, monkeypatch):
     live, max_live, waves = 0, 0, []
     lock = threading.Lock()
 
-    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None):
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None):
         nonlocal live, max_live
         with lock:
             live += 1
@@ -1277,3 +1277,37 @@ def test_unreachable_is_not_a_failure_on_the_coverage_page_when_the_setting_is_o
     app.post("/api/settings", {"inaccessible_is_failure": False}, None, {})
     assert ws.one("SELECT cov_status FROM assets WHERE core_type='network_endpoint'")["cov_status"] == "inaccessible"
     assert S.asset_detail(ws, hid)["coverage_status"] == "not_assessed"
+
+
+def test_on_target_progress_callback_fires_per_endpoint(ws, tls_servers):
+    """LIVE progress: the probe calls back after EVERY endpoint (1, 2, ... not per batch of 5), so the SSE stream
+    has something to push per target. One host with two ports = two callbacks."""
+    p1, p2 = tls_servers["classical"], tls_servers["legacy12"]
+    from pqc_atlas.hub import ingest as I
+    I._declare(ws, [{"name": "127.0.0.1", "wtype": "ip_address", "attrs": {"ports": f"{p1},{p2}"}}], _mk_src(ws), "t")
+    seen = []
+    J.active_scan(ws, "T", ["127.0.0.1"], [], [p1, p2], on_target=lambda host, port: seen.append((host, port)))
+    assert sorted(seen) == sorted([("127.0.0.1", p1), ("127.0.0.1", p2)]), f"p1={p1} p2={p2} seen={seen}"   # per endpoint, reached or not (ports are random: sort both sides)
+
+
+def test_findings_pagination_is_ten_asset_groups_not_ten_findings(ws):
+    """The user saw '2-3 rows per page': paging by raw findings shows 10 findings of 2-3 assets. The page must hold
+    10 ASSETS with ALL their findings; the count is assets, not findings."""
+    from pqc_atlas.hub import service as S
+    _mk_src(ws)
+    from pqc_atlas.hub import ingest as I
+    I._declare(ws, [{"name": f"g{i}.example", "wtype": "domain", "attrs": {"ports": "443"}} for i in range(12)], "src-manual", "t")
+    ids = {r["name"]: r["id"] for r in ws.q("SELECT name, id FROM assets WHERE archived=0")}
+    for i in range(12):
+        for k in range(5):                                             # 12 assets x 5 findings = 60 findings
+            ws.x("INSERT INTO findings(id,asset_id,priority,track,algorithm,usage_state,evidence_quality,confidence,title,location,core_json,row_json,status,first_seen,last_seen,first_run,last_run) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (f"f{i}-{k}", ids[f"g{i}.example"], "P3", "classical_hygiene", "RSA", "observed_in_use", "confirmed_observed", "high", f"Finding {i}.{k}", "x:443", "{}",
+                  json.dumps({"title": f"Finding {i}.{k}", "priority": "P3", "track": "classical_hygiene"}), "open", "t", "t", "r", "r"))
+    p1 = S.list_findings(ws, limit=10, offset=0, page_by_group=True)
+    assert p1["total"] == 12 and p1["total_findings"] == 60             # the count is assets; findings still reported
+    assert len(p1["items"]) == 50 and len({x["group_id"] for x in p1["items"]}) == 10   # 10 assets WITH ALL their findings
+    p2 = S.list_findings(ws, limit=10, offset=10, page_by_group=True)
+    assert len(p2["items"]) == 10 and len({x["group_id"] for x in p2["items"]}) == 2    # the short last page
+    assert not ({x["group_id"] for x in p1["items"]} & {x["group_id"] for x in p2["items"]})
+    plain = S.list_findings(ws, limit=500)                             # non-paged callers (asset page, exports) unchanged
+    assert plain["total"] == 60 and len(plain["items"]) == 60

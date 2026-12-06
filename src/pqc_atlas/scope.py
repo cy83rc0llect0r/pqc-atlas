@@ -82,6 +82,7 @@ class Scope:
     exclude_globs: list = field(default_factory=list)
     max_file_bytes: int = 5_000_000
     raw: dict = field(default_factory=dict)
+    progress: object = None    # optional callback(host, port) per completed endpoint; live progress, never part of the persisted scope
 
     def excluded_path(self, path: str) -> bool:
         return any(fnmatch.fnmatch(path, g) for g in self.exclude_globs)
