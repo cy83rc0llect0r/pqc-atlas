@@ -416,6 +416,43 @@ def test_printable_report_is_script_free_escaped_and_merges_values(ws):
     assert "<script" not in page and "Findings by asset" in page
 
 
+def test_hub_modules_import_on_supported_python():
+    """requires-python is >=3.11, but PEP 701 (an f-string reusing its own delimiter
+    inside the braces) is accepted from 3.12 only. One such f-string in the hub made
+    `import pqc_atlas.hub` a SyntaxError on 3.11, so every hub test was uncollectable
+    on the oldest supported interpreter. Importing the modules is the regression check."""
+    from pqc_atlas.hub import printable, server  # noqa: F401
+
+
+def test_printable_report_renders_merged_value_count_from_a_real_run(ws):
+    """Two findings under one asset that merge must render the "(N values)" span.
+    Nothing asserted this HTML before; the span is built outside the row template
+    because the template cannot hold a nested f-string on Python 3.11."""
+    from pqc_atlas import risk
+    from pqc_atlas.hub import printable as P
+    from pqc_atlas.model import Evidence, Finding, make_asset
+    from pqc_atlas.run import RunResult
+
+    ep = make_asset("network_endpoint", "192.0.2.7:443", None, host="192.0.2.7", port=443, protocol="tls")
+    r = RunResult(run_id="r-print", started="t", finished="t", scope_name="t", scope={})
+    r.assets = {ep.id: ep}
+    r.findings = {}
+    for i, suffix in enumerate(("rsa-sha2-512", "rsa-sha2-256")):
+        f = Finding(id=f"f{i}", asset_id=ep.id, category="signature", algorithm="RSA", raw_algorithm=suffix, pqc_state="unknown",
+                    title=f"SSH host-key algorithm advertised: {suffix}", purpose="signature", usage_state="configured",
+                    evidence=[Evidence(method="net.ssh_kexinit", kind="confirmed_observed", location="192.0.2.7:443")])
+        risk.assess(f, {}, "internal", "test")
+        r.findings[f.id] = f
+    r.statuses = {ep.id: {"status": "assessed"}}
+    S.ingest_run(ws, r, "src-manual", "scan", "t")
+
+    items = S.list_findings(ws, limit=2000)["items"]
+    assert any(x.get("count") == 2 for x in P.merge(items)), "findings did not merge - test setup is wrong"
+    page = P.html_report(ws)
+    assert '<span class=n>(2 values)</span>' in page
+    assert "<script" not in page
+
+
 def test_subdomains_from_ct_rows():
     from pqc_atlas.hub import subdomains as SD
 
