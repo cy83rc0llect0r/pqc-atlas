@@ -21,9 +21,10 @@ from .base import Ctx, classify_ip_exposure
 from .certs import cert_observations
 
 DEFAULT_PORT_PROTO = {22: "ssh", 25: "smtp-starttls", 587: "smtp-starttls", 143: "imap-starttls", 110: "pop3-starttls",
+                      389: "ldap-starttls",
                       5432: "postgres-ssl", 443: "tls", 8443: "tls", 636: "tls", 993: "tls", 995: "tls", 465: "tls", 853: "tls",
                       6443: "tls", 2379: "tls", 10250: "tls", 9443: "tls", 4443: "tls"}
-UNSUPPORTED_PROTO = {"rdp": "RDP TLS negotiation not implemented", "ldap-starttls": "LDAP StartTLS not implemented",
+UNSUPPORTED_PROTO = {"rdp": "RDP TLS negotiation not implemented",
                      "mysql": "MySQL TLS upgrade not implemented", "mssql": "MSSQL TLS upgrade not implemented",
                      "ike": "IKEv2 probing not implemented", "openvpn": "OpenVPN probing not implemented",
                      "quic": "QUIC/HTTP3 probing not implemented (UDP)", "wireguard": "WireGuard is a fixed-suite protocol; config-only"}
@@ -48,6 +49,103 @@ def _recv_exact_line(sock, timeout):
         if len(buf) > 8192:
             break
     return buf
+
+
+# ---------------- LDAP StartTLS (RFC 4511 s4.14) --------------------------------------------
+LDAP_STARTTLS_OID = "1.3.6.1.4.1.1466.20037"
+
+
+def _ber_len(n: int) -> bytes:
+    """DER/BER definite length, minimal form."""
+    if n < 0x80:
+        return bytes([n])
+    out = bytearray()
+    while n:
+        out.insert(0, n & 0xFF)
+        n >>= 8
+    return bytes([0x80 | len(out)]) + bytes(out)
+
+
+def _ldap_starttls_request(msg_id: int = 1) -> bytes:
+    """BER-encode an LDAP StartTLS ExtendedRequest.
+
+    LDAPMessage ::= SEQUENCE { messageID INTEGER, protocolOp [APPLICATION 23] SEQUENCE {
+        requestName [0] LDAPOID } }
+    """
+    name = LDAP_STARTTLS_OID.encode("ascii")
+    request_name = b"\x80" + _ber_len(len(name)) + name          # [0] requestName
+    ext_request = b"\x77" + _ber_len(len(request_name)) + request_name  # [APPLICATION 23]
+    body = b"\x02\x01" + bytes([msg_id & 0xFF]) + ext_request
+    return b"\x30" + _ber_len(len(body)) + body
+
+
+def _tlv(buf: bytes, i: int) -> tuple[int, int, int]:
+    """Return (tag, content_start, content_length) for the TLV starting at i."""
+    if i + 2 > len(buf):
+        raise ProbeError("protocol", "truncated LDAP response")
+    tag = buf[i]
+    ln = buf[i + 1]
+    hdr = 2
+    if ln & 0x80:
+        n = ln & 0x7F
+        if n == 0 or n > 4 or i + 2 + n > len(buf):
+            raise ProbeError("protocol", "unsupported LDAP length encoding")
+        ln = int.from_bytes(buf[i + 2:i + 2 + n], "big")
+        hdr = 2 + n
+    start = i + hdr
+    if start + ln > len(buf):
+        raise ProbeError("protocol", "truncated LDAP response content")
+    return tag, start, ln
+
+
+def _recv_exact(sock, n: int, timeout) -> bytes:
+    sock.settimeout(timeout)
+    buf = b""
+    while len(buf) < n:
+        c = sock.recv(n - len(buf))
+        if not c:
+            raise ProbeError("protocol", "LDAP server closed the connection")
+        buf += c
+    return buf
+
+
+def _ldap_read_message(sock, timeout) -> bytes:
+    """Read one complete LDAPMessage (outer SEQUENCE, definite length)."""
+    hdr = _recv_exact(sock, 2, timeout)
+    if hdr[0] != 0x30:
+        raise ProbeError("protocol", f"unexpected LDAP response tag 0x{hdr[0]:02x}")
+    ln = hdr[1]
+    if ln & 0x80:
+        n = ln & 0x7F
+        if n == 0 or n > 4:
+            raise ProbeError("protocol", "unsupported LDAP length encoding")
+        raw = _recv_exact(sock, n, timeout)
+        ln = int.from_bytes(raw, "big")
+        hdr += raw
+    if ln > 1 << 20:
+        raise ProbeError("protocol", f"LDAP response too large ({ln} bytes)")
+    return hdr + _recv_exact(sock, ln, timeout)
+
+
+def _ldap_starttls_result_code(msg: bytes) -> int:
+    """Extract resultCode from an LDAP ExtendedResponse.
+
+    LDAPMessage ::= SEQUENCE { messageID INTEGER, protocolOp [APPLICATION 24] SEQUENCE {
+        resultCode ENUMERATED, matchedDN, diagnosticMessage } }
+    """
+    tag, start, ln = _tlv(msg, 0)
+    if tag != 0x30:
+        raise ProbeError("protocol", f"unexpected LDAP message tag 0x{tag:02x}")
+    tag, start, ln = _tlv(msg, start)              # messageID
+    if tag != 0x02:
+        raise ProbeError("protocol", "LDAP response is missing messageID")
+    tag, start, ln = _tlv(msg, start + ln)         # protocolOp
+    if tag != 0x78:
+        raise ProbeError("protocol", f"unexpected LDAP protocolOp tag 0x{tag:02x} (expected ExtendedResponse)")
+    tag, start, ln = _tlv(msg, start)              # resultCode
+    if tag != 0x0A or ln < 1:
+        raise ProbeError("protocol", "LDAP ExtendedResponse is missing resultCode")
+    return msg[start]
 
 
 def open_conn(ctx: Ctx, host: str, port: int, proto: str):
@@ -103,6 +201,16 @@ def open_conn(ctx: Ctx, host: str, port: int, proto: str):
             if s.recv(1) != b"S":
                 s.close()
                 raise ProbeError("protocol", "PostgreSQL server does not accept SSL")
+        elif proto == "ldap-starttls":
+            # LDAP has no greeting: send the ExtendedRequest and inspect the
+            # ExtendedResponse. A server that does not support StartTLS answers
+            # with a non-zero resultCode (or closes the connection), never with
+            # a TLS record, so both paths must fail the probe rather than hang.
+            s.sendall(_ldap_starttls_request())
+            code = _ldap_starttls_result_code(_ldap_read_message(s, ctx.scope.timeout))
+            if code != 0:
+                s.close()
+                raise ProbeError("protocol", f"LDAP StartTLS refused (resultCode {code})")
     except socket.timeout:
         s.close()
         raise ProbeError("timeout", "timeout during protocol preamble")

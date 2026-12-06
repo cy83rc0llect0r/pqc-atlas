@@ -7,7 +7,7 @@ These are properties of the tool, not bugs; each is also surfaced in reports as 
 2. **Kubernetes runtime.** `k8s.runtime` can never be `success`. Running processes, loaded libraries and container-runtime/host crypto are invisible through the API. **No cluster is ever reported fully assessed on API reachability**; they are `partially_assessed` at best, by design. Image *scans* describe what is in an image, not what runs.
 3. **Managed services.** EKS/GKE/AKS control planes, managed etcd and provider-side encryption expose no flags; vendor-managed crypto and SaaS are recorded as gaps with the responsible vendor, never as safe.
 4. **TLS 1.3 handshake signature** is encrypted on the wire; it is inferred from the leaf certificate key type (`inferred`, not `confirmed_observed`).
-5. **Unsupported protocols** (RDP, LDAP StartTLS, MySQL/MSSQL/Oracle, IKE/IPsec, QUIC, DTLS) are unprobed; VPNs are assessed from config files only.
+5. **Unsupported protocols** (RDP, MySQL/MSSQL/Oracle, IKE/IPsec, QUIC, DTLS) are unprobed; VPNs are assessed from config files only.
 6. **Cloud keys:** exports describe key specifications, not which workloads use them. KMS keys are always `partially_assessed`.
 7. **Firmware/devices:** no image unpacking.
 

@@ -7,10 +7,10 @@ Python 3.11+. **Tested on Linux only** (CI-style run of the 139-test suite). The
 | Protocol | Status |
 |---|---|
 | TLS (direct): versions, cipher suites, negotiated named group, certificate chain, wire-level ServerHello/HelloRetryRequest parsing; classical vs hybrid ML-KEM key shares | Implemented |
-| STARTTLS: SMTP (25/587), IMAP (143), POP3 (110) | Implemented |
+| STARTTLS: SMTP (25/587), IMAP (143), POP3 (110), LDAP (389) | Implemented |
 | PostgreSQL SSLRequest | Implemented |
 | SSH: KEX/host-key/cipher/MAC algorithm advertisement incl. PQ KEX names; SSHv1 | Implemented (advertised ≠ negotiated is labelled) |
-| RDP, LDAP StartTLS, MySQL, MSSQL, Oracle, IKE/IPsec, QUIC/HTTP3, DTLS | **Not implemented** → reported as `unsupported_protocol` gaps |
+| RDP, MySQL, MSSQL, Oracle, IKE/IPsec, QUIC/HTTP3, DTLS | **Not implemented** → reported as `unsupported_protocol` gaps |
 | Passive PCAP | **Not implemented** |
 
 ## Files and artefacts analysed
