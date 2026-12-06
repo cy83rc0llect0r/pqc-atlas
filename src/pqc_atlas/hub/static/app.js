@@ -34,8 +34,10 @@ const go = (p) => (location.hash = p);
 const enc = encodeURIComponent;
 async function guard(fn) { try { return await fn(); } catch (e) { toast(e.message, true); } }
 let poller = null;
+let liveStop = null;                                  // the current page's live subscription (cleared on navigation like poller)
 function page(title, sub, action, ...body) {
   clearInterval(poller);
+  if (liveStop) { liveStop(); liveStop = null; }
   $("#main").replaceChildren(h("div", { class: "head" }, h("div", {}, h("h1", {}, title), sub ? h("p", {}, sub) : null), action ? h("div", {}, action) : null), ...body.flat().filter(Boolean));
   window.scrollTo(0, 0);
 }
@@ -118,6 +120,27 @@ function renderRunBar(snap) {
   }));
 }
 jobFeed.subscribe(renderRunBar);
+// The whole platform is live: every write bumps a workspace revision, pushed over the same SSE stream. A page
+// registers a refresh function; it runs ONLY when the revision moves (results landed), and must update its data
+// containers IN PLACE - never rebuild inputs or collapsed sections, or "live" would reset what the user is doing.
+let lastRev = null;
+const livePages = new Set();
+jobFeed.subscribe((snap) => {
+  if (snap.rev == null || snap.rev === lastRev) return;
+  const first = lastRev == null;
+  lastRev = snap.rev;
+  if (!first) livePages.forEach((fn) => fn());      // first push only sets the baseline: the page just loaded fresh data
+});
+function keepLive(fn) { livePages.add(fn); liveStop = () => livePages.delete(fn); return liveStop; }
+// Collapsible sections survive live re-renders: 'open' state lives in the DOM and a rebuilt element loses it, so
+// each tracked <details> remembers its state here (keyed per page) and re-applies it after every refresh.
+const openSets = {};
+function trackedDetails(key, id, open, summary, body, cls) {
+  const store = (openSets[key] ||= new Set());
+  const props = cls ? { class: cls } : {};
+  const el = h("details", { ...props, open: store.has(id) || open ? "" : null, ontoggle: () => (el.open ? store.add(id) : store.delete(id)) }, summary, body);
+  return el;
+}
 
 // ------------------------------------------------------------------------------------------------------------ shared widgets
 const SCANNABLE = new Set(["domain", "subdomain", "ip_address", "ip_range", "endpoint", "server", "vm", "web_server", "load_balancer", "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "service"]);
@@ -190,14 +213,23 @@ async function assessDialog(items) {
 async function startJob(body) { const j = await api("/api/jobs", { method: "POST", json: body }); go("#/job/" + j.id); }
 let actTab = "runs";
 async function activityView() {
-  const [jobs, ch] = await Promise.all([api("/api/jobs/history"), api("/api/changes")]);
   const tabs = h("div", { class: "tabs" }), body = h("div", {});
-  const runs = () => jobs.jobs.length ? jobs.jobs.map((j) => h("details", {}, h("summary", {}, h("b", {}, fmtT(j.created)), "  ", badge(j.status), j.report ? " " : "", j.report ? badge("confirmed", "Report written") : null),
-    h("div", {}, (j.steps || []).map((x) => h("div", { class: "step" }, badge(x.status), h("div", {}, h("b", {}, x.label), x.detail ? h("div", { class: "muted small" }, x.detail) : null))), h("p", {}, h("a", { href: "#/job/" + j.id }, "Open this run"))))) : [h("div", { class: "card muted" }, "Nothing has run yet.")];
-  const WHAT = { deleted: "Deleted", archived: "Archived", status: "Status changed", replaced: "Key replaced", ingested: "Imported", created: "Created" };
-  const changes = () => ch.changes.length ? [table(["When", "What", "Item", "Who", "Detail"], ch.changes.map((e) => ({ cells: [fmtT(e.ts), WHAT[e.kind] || cap(e.kind), e.name || cap(e.entity), e.actor || "—", e.field ? `${cap(e.field)}: ${e.old || "—"} → ${e.new || "—"}` : (e.note || "")] })))] : [h("div", { class: "card muted" }, "No changes recorded yet.")];
-  const draw = () => { tabs.replaceChildren(...[["runs", "Assessments"], ["changes", "Changes"]].map(([k, l]) => h("button", { class: actTab === k ? "on" : "", onclick: () => { actTab = k; draw(); } }, l))); body.replaceChildren(...(actTab === "runs" ? runs() : changes())); };
-  page("Activity", "What ran, why anything failed or was skipped, and what was changed by people. Kept after you leave the page or restart.", null, tabs, body); draw();
+  const refresh = async () => {
+    const [jobs, ch] = await Promise.all([api("/api/jobs/history"), api("/api/changes")]);
+    const runs = () => jobs.jobs.length ? jobs.jobs.map((j) => trackedDetails("act", j.id, false, h("summary", {}, h("b", {}, fmtT(j.created)), "  ", badge(j.status), j.report ? " " : "", j.report ? badge("confirmed", "Report written") : null),
+      h("div", {}, (j.steps || []).map((x) => h("div", { class: "step" }, badge(x.status), h("div", {}, h("b", {}, x.label), x.detail ? h("div", { class: "muted small" }, x.detail) : null))), h("p", {}, h("a", { href: "#/job/" + j.id }, "Open this run"))))) : [h("div", { class: "card muted" }, "Nothing has run yet.")];
+    const WHAT = { deleted: "Deleted", archived: "Archived", status: "Status changed", replaced: "Key replaced", ingested: "Imported", created: "Created" };
+    const changes = () => ch.changes.length ? [table(["When", "What", "Item", "Who", "Detail"], ch.changes.map((e) => ({ cells: [fmtT(e.ts), WHAT[e.kind] || cap(e.kind), e.name || cap(e.entity), e.actor || "—", e.field ? `${cap(e.field)}: ${e.old || "—"} → ${e.new || "—"}` : (e.note || "")] })))] : [h("div", { class: "card muted" }, "No changes recorded yet.")];
+    body.replaceChildren(...(actTab === "runs" ? runs() : changes()));
+    return { jobs, ch };
+  };
+  const draw = async () => {
+    tabs.replaceChildren(...[["runs", "Assessments"], ["changes", "Changes"]].map(([k, l]) => h("button", { class: actTab === k ? "on" : "", onclick: () => { actTab = k; draw(); } }, l)));
+    await refresh();
+  };
+  page("Activity", "What ran, why anything failed or was skipped, and what was changed by people. Kept after you leave the page or restart. Updates live.", null, tabs, body);
+  keepLive(() => guard(refresh));               // new runs and changes appear; open run entries stay open
+  await draw();
 }
 // A pager for 10-per-page lists: "1–10 of 4517" with Prev/Next. `set` swaps the page and reloads.
 function pager(total, offset, limit, set) {
@@ -209,7 +241,12 @@ function pager(total, offset, limit, set) {
     h("button", { disabled: offset + limit >= total, onclick: () => set(offset + limit) }, "Next →"));
 }
 async function jobView(id) {
-  const top = h("div", {}), promptBox = h("div", {}), rest = h("div", {}), body = h("div", {}, top, promptBox, rest);
+  const top = h("div", {}), promptBox = h("div", {}), rest = h("div", {});
+  // the activity log element is created ONCE: its text is updated in place, so opening it (or selecting text in it)
+  // survives the near-constant redraws of a live run - rebuilding it every push would collapse it again and again
+  const logPre = h("pre", { class: "small", style: "white-space:pre-wrap;margin:0" });
+  const logCard = trackedDetails("job-log:" + id, "log", false, h("summary", {}, "Activity log"), h("div", {}, logPre));
+  const body = h("div", {}, top, promptBox, rest, logCard);
   page("Assessment", "Steps run one after another. If something is needed, it asks here and then carries on.", null, body);
   let active = true;
   const draw = (j) => {
@@ -224,8 +261,9 @@ async function jobView(id) {
       ].filter(Boolean));
     rest.replaceChildren(...[
       j.report ? h("div", { class: "card" }, h("h2", {}, "Plain-language report"), h("p", { class: "help" }, `Written by ${j.report.model} (${j.report.provider}). Sent: ${j.report.sent}. It rewrites the findings; it is not an assessment.`), md(j.report.text), h("p", {}, h("button", { onclick: () => navigator.clipboard.writeText(j.report.text).then(() => toast("Copied")) }, "Copy"))) : null,
-      !active ? h("div", { class: "card" }, h("p", {}, j.status === "done" ? "Finished. Anything skipped or failed stays visible as a gap." : "Stopped."), h("a", { href: "#/inventory" }, "Assets"), " · ", h("a", { href: "#/findings" }, "Findings"), " · ", h("a", { href: "#/coverage" }, "Coverage")) : null,
-      j.log.length ? h("details", {}, h("summary", {}, "Activity log"), h("div", {}, h("pre", { class: "small", style: "white-space:pre-wrap;margin:0" }, j.log.join("\n")))) : null].filter(Boolean));
+      !active ? h("div", { class: "card" }, h("p", {}, j.status === "done" ? "Finished. Anything skipped or failed stays visible as a gap." : "Stopped."), h("a", { href: "#/inventory" }, "Assets"), " · ", h("a", { href: "#/findings" }, "Findings"), " · ", h("a", { href: "#/coverage" }, "Coverage")) : null].filter(Boolean));
+    logCard.style.display = j.log.length ? "" : "none";   // in place: open state and selection are untouched
+    logPre.textContent = j.log.join("\n");
   };
   // live updates come from the SSE stream; the fetch covers the first paint and jobs that left the recent list (history)
   const fetchOnce = () => guard(async () => draw(await api("/api/jobs/" + id)));
@@ -266,20 +304,26 @@ function promptCard(j) {
 
 // ------------------------------------------------------------------------------------------------------------ overview
 async function overview() {
-  const d = await api("/api/summary"), conns = (await api("/api/credentials")).credentials, hist = (await api("/api/jobs/history")).jobs.slice(0, 5);
-  const cov = d.coverage, open = Object.values(d.open_by_priority).reduce((a, b) => a + b, 0), notAss = (cov.not_assessed || 0) + (cov.inaccessible || 0) + (cov.unknown || 0);
-  const next = [];
-  if (!d.assets_total) next.push(["Add your first assets", "Upload files, paste a list, or connect a source.", h("button", { class: "pri", onclick: () => go("#/add") }, "Add assets")]);
-  const gapN = notAss + (cov.partially_assessed || 0);
-  if (gapN) next.push([`${gapN} asset${gapN > 1 ? "s are" : " is"} not fully checked`, "Open them to see what is missing and how to close it.", h("button", { onclick: () => go("#/inventory?coverage=gaps") }, "Review")]);
-  if (!conns.length) next.push(["Connect a CDN account", "Read-only keys, stored encrypted, to see what you can't probe from outside.", h("button", { onclick: () => go("#/connections") }, "Connect")]);
-  if ((d.open_by_priority.P1 || 0) + (d.open_by_priority.P0 || 0)) next.push([`${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0)} high-priority finding${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0) > 1 ? "s" : ""}`, "Start with these.", h("button", { onclick: () => go("#/findings?priority=P0,P1") }, "Open")]);
-  if (d.unassigned_open_findings) next.push([`${d.unassigned_open_findings} open finding${d.unassigned_open_findings > 1 ? "s have" : " has"} no owner`, "Assign them so they get fixed.", h("button", { onclick: () => go("#/findings") }, "Assign")]);
-  page("Overview", "Where your cryptography stands, how much of it was actually checked, and what to do next.", addBtn(),
-    h("div", { class: "tiles" }, [[d.assets_top_level, "Assets"], [open, "Open findings"], [cov.assessed || 0, "Fully assessed"], [notAss + (cov.partially_assessed || 0), "Not fully assessed"]].map(([n, l]) => h("div", { class: "tile" }, h("b", {}, n), h("span", {}, l)))),
-    next.length ? h("div", { class: "card" }, h("h2", {}, "What to do next"), next.slice(0, 4).map(([t, s, b]) => h("div", { class: "step" }, h("div", {}, h("b", {}, t), h("div", { class: "muted small" }, s)), b))) : null,
-    hist.length ? h("div", { class: "card" }, h("h2", {}, "Recent assessments"), hist.map((j) => { const bad = (j.steps || []).filter((x) => x.status === "failed" || x.status === "skipped"); return h("div", { class: "step" }, h("div", {}, h("a", { href: "#/job/" + j.id }, fmtT(j.created)), bad.length ? h("div", { class: "muted small" }, bad.map((x) => `${x.label}: ${cap(x.status)}${x.detail ? " — " + x.detail : ""}`).join(" · ")) : null), badge(j.status)); })) : null,
-    h("div", { class: "two" }, h("div", { class: "card" }, h("h2", {}, "Open findings by priority"), meters(d.open_by_priority, ["P0", "P1", "P2", "P3", "P4"])), h("div", { class: "card" }, h("h2", {}, "How much was actually checked"), meters(cov, ["assessed", "partially_assessed", "not_assessed", "inaccessible", "unknown"]))));
+  const holder = h("div", {});                       // the dashboard refreshes in place while runs ingest results
+  const refresh = async () => {
+    const d = await api("/api/summary"), conns = (await api("/api/credentials")).credentials, hist = (await api("/api/jobs/history")).jobs.slice(0, 5);
+    const cov = d.coverage, open = Object.values(d.open_by_priority).reduce((a, b) => a + b, 0), notAss = (cov.not_assessed || 0) + (cov.inaccessible || 0) + (cov.unknown || 0);
+    const next = [];
+    if (!d.assets_total) next.push(["Add your first assets", "Upload files, paste a list, or connect a source.", h("button", { class: "pri", onclick: () => go("#/add") }, "Add assets")]);
+    const gapN = notAss + (cov.partially_assessed || 0);
+    if (gapN) next.push([`${gapN} asset${gapN > 1 ? "s are" : " is"} not fully checked`, "Open them to see what is missing and how to close it.", h("button", { onclick: () => go("#/inventory?coverage=gaps") }, "Review")]);
+    if (!conns.length) next.push(["Connect a CDN account", "Read-only keys, stored encrypted, to see what you can't probe from outside.", h("button", { onclick: () => go("#/connections") }, "Connect")]);
+    if ((d.open_by_priority.P1 || 0) + (d.open_by_priority.P0 || 0)) next.push([`${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0)} high-priority finding${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0) > 1 ? "s" : ""}`, "Start with these.", h("button", { onclick: () => go("#/findings?priority=P0,P1") }, "Open")]);
+    if (d.unassigned_open_findings) next.push([`${d.unassigned_open_findings} open finding${d.unassigned_open_findings > 1 ? "s have" : " has"} no owner`, "Assign them so they get fixed.", h("button", { onclick: () => go("#/findings") }, "Assign")]);
+    holder.replaceChildren(
+      h("div", { class: "tiles" }, [[d.assets_top_level, "Assets"], [open, "Open findings"], [cov.assessed || 0, "Fully assessed"], [notAss + (cov.partially_assessed || 0), "Not fully assessed"]].map(([n, l]) => h("div", { class: "tile" }, h("b", {}, n), h("span", {}, l)))),
+      next.length ? h("div", { class: "card" }, h("h2", {}, "What to do next"), next.slice(0, 4).map(([t, s, b]) => h("div", { class: "step" }, h("div", {}, h("b", {}, t), h("div", { class: "muted small" }, s)), b))) : null,
+      hist.length ? h("div", { class: "card" }, h("h2", {}, "Recent assessments"), hist.map((j) => { const bad = (j.steps || []).filter((x) => x.status === "failed" || x.status === "skipped"); return h("div", { class: "step" }, h("div", {}, h("a", { href: "#/job/" + j.id }, fmtT(j.created)), bad.length ? h("div", { class: "muted small" }, bad.map((x) => `${x.label}: ${cap(x.status)}${x.detail ? " — " + x.detail : ""}`).join(" · ")) : null), badge(j.status)); })) : null,
+      h("div", { class: "two" }, h("div", { class: "card" }, h("h2", {}, "Open findings by priority"), meters(d.open_by_priority, ["P0", "P1", "P2", "P3", "P4"])), h("div", { class: "card" }, h("h2", {}, "How much was actually checked"), meters(cov, ["assessed", "partially_assessed", "not_assessed", "inaccessible", "unknown"]))));
+  };
+  page("Overview", "Where your cryptography stands, how much of it was actually checked, and what to do next. Updates live while assessments run.", addBtn(), holder);
+  keepLive(() => guard(refresh));
+  await refresh();
 }
 
 // ------------------------------------------------------------------------------------------------------------ add assets
@@ -430,32 +474,47 @@ async function inventoryView() {
   page("Assets", "Everything discovered or declared, with how much of it was actually checked.", addBtn(),
     h("div", { class: "bar" }, f.q, f.type, f.cov, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" })),
     selbar, holder);
+  keepLive(load);                 // the table refreshes as batches land; filters, page and selection are kept
   load();
 }
 async function assetView(id) {
-  const a = await api("/api/assets/" + enc(id)), types = (await api("/api/types")).types, reload = () => assetView(id);
-  const open = a.findings.filter((f) => ["open", "triaged", "in_progress"].includes(f.status));
-  const sel = h("select", { onchange: (e) => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { type: e.target.value } }); toast("Type changed"); reload(); }) }, types.map((t) => h("option", { value: t.id, selected: t.id === a.type }, t.label)));
-  const m = { owner: h("input", { type: "text", value: a.owner || "" }), team: h("input", { type: "text", value: a.team || "" }), criticality: h("select", {}, ["", "low", "medium", "high", "critical"].map((x) => h("option", { value: x, selected: x === (a.criticality || "") }, x ? cap(x) : "Not set"))), exposure: h("select", {}, ["unknown", "external", "internal"].map((x) => h("option", { value: x, selected: x === a.exposure }, cap(x)))) };
-  const gaps = a.visibility_gaps || [], missing = a.coverage_detail.missing_methods || [], probs = a.coverage_records.filter((c) => c.result !== "success");
-  const fixes = [...new Map([...missing, ...probs.map((p) => p.method)].map((mth) => [remedy(mth).text, remedy(mth)])).values()];
-  const fields = a.fields.map((fv) => { const inp = h("input", { type: "text", value: fv.value == null ? "" : typeof fv.value === "object" ? JSON.stringify(fv.value) : fv.value }); const setf = (state) => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { fields: { [fv.name]: { value: state === "not_applicable" ? null : inp.value, state } } } }); toast("Saved"); reload(); }); return { cells: [fv.label || cap(fv.name), badge(fv.state), inp, h("span", { class: "noprint" }, h("button", { class: "lnk", onclick: () => setf("confirmed") }, "Confirm"), h("button", { class: "lnk", onclick: () => setf("not_applicable") }, "Not applicable"))] }; });
-  page(a.name, `${cap(a.type)} · ${a.class_state === "confirmed" ? "type confirmed" : "type inferred"}${a.class_reason ? " (" + a.class_reason + ")" : ""}`, h("div", { class: "fix" }, SCANNABLE.has(a.type) ? h("button", { class: "pri", onclick: () => assessDialog([a]) }, "Assess…") : null, h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${a.name}${a.children?.length ? " and its " + a.children.length + " sub-items" : ""}, with their findings? This cannot be undone.`)) return; await api("/api/assets/" + enc(id), { method: "DELETE" }); toast("Deleted"); go("#/inventory"); }) }, "Delete")),
-    h("p", {}, h("a", { href: "#/inventory" }, "← Assets")), needsCard(a.needs),
-    a.dns_only_pending && a.dns_only_pending.length ? h("div", { class: "card" }, h("h2", {}, "Hosts behind this zone that are not assets yet"),
-      h("p", { class: "muted" }, `${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} that ${a.dns_only_pending.length === 1 ? "is" : "are"} not behind the CDN. Private addresses are normal scan targets when this machine can route to them (for example over a VPN).`),
-      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api(`/api/assets/${enc(id)}/add-dns-only`, { method: "POST", json: {} }); if (r.job_id) { toast("Opened the run: answer the questions there"); go("#/job/" + r.job_id); } else { toast("Nothing to add"); reload(); } }) }, `Add the ${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} as assets`),
-        " ", h("span", { class: "help" }, "You choose the ports and whether to scan them."))) : null,
-    h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("div", {}, "Coverage ", badge(a.coverage_status)), h("div", {}, `${open.length} open finding${open.length === 1 ? "" : "s"}`), h("div", {}, "Last assessed ", fmtT(a.last_assessed))), h("p", { class: "muted", style: "margin-bottom:0" }, a.statement)),
-    fixes.length ? h("div", { class: "card" }, h("h2", {}, "To check more of this asset"), fixes.map((r) => h("div", { class: "step" }, h("div", {}, r.text), r.act === "route" ? h("button", { onclick: () => go(r.to) }, "Go") : r.act === "assess" ? h("button", { onclick: () => assessDialog([a]) }, "Assess…") : null))) : null,
-    a.children?.length ? h("details", {}, h("summary", {}, `Ports and sub-items (${a.children.length})`), h("div", {}, table(["Name", "Type", "Coverage"], a.children.map((c) => ({ id: c.id, cells: [c.name, cap(c.type), badge(c.coverage)] })), (r) => go("#/asset/" + enc(r.id))))) : null,
-    h("details", {}, h("summary", {}, `Findings (${a.findings.length})`, a.findings.length ? h("a", { href: "#/findings?asset=" + enc(id), style: "margin-left:12px;font-weight:400", onclick: (e) => e.stopPropagation() }, "Open in Findings") : null), h("div", {}, table(["Priority", "Finding", "Status"], a.findings.map((f) => ({ id: f.id, cells: [badge(f.priority), f.title, badge(f.status)] })), (r) => go("#/findings/" + r.id)))),
-    gaps.length ? h("details", {}, h("summary", {}, `What could not be seen (${gaps.length})`), h("div", {}, table(["Scope", "Gap", "Why it matters"], gaps.map((g) => ({ cells: [g.scope, g.gap, g.impact] }))))) : null,
-    h("details", {}, h("summary", {}, "What was checked"), h("div", {}, table(["Check", "Result", "Detail"], a.coverage_records.map((c) => ({ cells: [mlabel(c.method) + (c.scope ? " (" + c.scope + ")" : ""), badge(c.result), c.reason] })).concat(missing.map((x) => ({ cells: [mlabel(x), badge("not_assessed"), "Required for this type, not run"] })))))),
-    h("details", {}, h("summary", {}, "Details and ownership"), h("div", {}, h("div", { class: "row" }, h("div", {}, h("label", {}, "Type"), sel), h("div", {}, h("label", {}, "Owner"), m.owner), h("div", {}, h("label", {}, "Team"), m.team), h("div", {}, h("label", {}, "Criticality"), m.criticality), h("div", {}, h("label", {}, "Exposure"), m.exposure)),
-      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { owner: m.owner.value, team: m.team.value, criticality: m.criticality.value, exposure: m.exposure.value } }); toast("Saved"); reload(); }) }, "Save")),
-      h("h3", {}, "Fields (confirmed, inferred, missing or not applicable)"), table(["Field", "State", "Value", ""], fields))),
-    h("details", {}, h("summary", {}, `Relationships (${a.relationships.length})`), h("div", {}, table(["From", "Relation", "To"], a.relationships.map((r) => ({ id: r.from === id ? r.to : r.from, cells: [r.from_name, cap(r.kind), r.to_name] })), (r) => go("#/asset/" + enc(r.id))))));
+  const types = (await api("/api/types")).types, reload = () => assetView(id);
+  // Live: the ownership form (inputs the user may be typing into) is built ONCE; only the data cards refresh in
+  // place when a run ingests results, so watching an asset get assessed never resets what the user opened or typed.
+  const dyn = h("div", {});                       // refreshed data cards (coverage, findings, gaps, checked, children)
+  const form = h("div", {});                      // built once: type/ownership/fields (user state must survive)
+  const buildForm = (a) => {
+    const sel = h("select", { onchange: (e) => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { type: e.target.value } }); toast("Type changed"); reload(); }) }, types.map((t) => h("option", { value: t.id, selected: t.id === a.type }, t.label)));
+    const m = { owner: h("input", { type: "text", value: a.owner || "" }), team: h("input", { type: "text", value: a.team || "" }), criticality: h("select", {}, ["", "low", "medium", "high", "critical"].map((x) => h("option", { value: x, selected: x === (a.criticality || "") }, x ? cap(x) : "Not set"))), exposure: h("select", {}, ["unknown", "external", "internal"].map((x) => h("option", { value: x, selected: x === a.exposure }, cap(x)))) };
+    const fields = a.fields.map((fv) => { const inp = h("input", { type: "text", value: fv.value == null ? "" : typeof fv.value === "object" ? JSON.stringify(fv.value) : fv.value }); const setf = (state) => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { fields: { [fv.name]: { value: state === "not_applicable" ? null : inp.value, state } } } }); toast("Saved"); reload(); }); return { cells: [fv.label || cap(fv.name), badge(fv.state), inp, h("span", { class: "noprint" }, h("button", { class: "lnk", onclick: () => setf("confirmed") }, "Confirm"), h("button", { class: "lnk", onclick: () => setf("not_applicable") }, "Not applicable"))] }; });
+    form.replaceChildren(h("div", { class: "row" }, h("div", {}, h("label", {}, "Type"), sel), h("div", {}, h("label", {}, "Owner"), m.owner), h("div", {}, h("label", {}, "Team"), m.team), h("div", {}, h("label", {}, "Criticality"), m.criticality), h("div", {}, h("label", {}, "Exposure"), m.exposure)),
+      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { owner: m.owner.value, team: m.team.value, criticality: m.criticality.value, exposure: m.exposure.value } }); toast("Saved"); }) }, "Save")),
+      h("h3", {}, "Fields (confirmed, inferred, missing or not applicable)"), table(["Field", "State", "Value", ""], fields));
+  };
+  const buildDyn = (a) => {
+    const open = a.findings.filter((f) => ["open", "triaged", "in_progress"].includes(f.status));
+    const gaps = a.visibility_gaps || [], missing = a.coverage_detail.missing_methods || [], probs = a.coverage_records.filter((c) => c.result !== "success");
+    const fixes = [...new Map([...missing, ...probs.map((p) => p.method)].map((mth) => [remedy(mth).text, remedy(mth)])).values()];
+    dyn.replaceChildren(needsCard(a.needs),
+      a.dns_only_pending && a.dns_only_pending.length ? h("div", { class: "card" }, h("h2", {}, "Hosts behind this zone that are not assets yet"),
+        h("p", { class: "muted" }, `${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} that ${a.dns_only_pending.length === 1 ? "is" : "are"} not behind the CDN. Private addresses are normal scan targets when this machine can route to them (for example over a VPN).`),
+        h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api(`/api/assets/${enc(id)}/add-dns-only`, { method: "POST", json: {} }); if (r.job_id) { toast("Opened the run: answer the questions there"); go("#/job/" + r.job_id); } else { toast("Nothing to add"); buildDyn(await api("/api/assets/" + enc(id))); } }) }, `Add the ${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} as assets`),
+          " ", h("span", { class: "help" }, "You choose the ports and whether to scan them."))) : null,
+      h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("div", {}, "Coverage ", badge(a.coverage_status)), h("div", {}, `${open.length} open finding${open.length === 1 ? "" : "s"}`), h("div", {}, "Last assessed ", fmtT(a.last_assessed))), h("p", { class: "muted", style: "margin-bottom:0" }, a.statement)),
+      fixes.length ? h("div", { class: "card" }, h("h2", {}, "To check more of this asset"), fixes.map((r) => h("div", { class: "step" }, h("div", {}, r.text), r.act === "route" ? h("button", { onclick: () => go(r.to) }, "Go") : r.act === "assess" ? h("button", { onclick: () => assessDialog([a]) }, "Assess…") : null))) : null,
+      trackedDetails("asset:" + id, "children", !!a.children?.length, h("summary", {}, `Ports and sub-items (${(a.children || []).length})`), h("div", {}, table(["Name", "Type", "Coverage"], (a.children || []).map((c) => ({ id: c.id, cells: [c.name, cap(c.type), badge(c.coverage)] })), (r) => go("#/asset/" + enc(r.id))))),
+      trackedDetails("asset:" + id, "findings", true, h("summary", {}, `Findings (${a.findings.length})`, a.findings.length ? h("a", { href: "#/findings?asset=" + enc(id), style: "margin-left:12px;font-weight:400", onclick: (e) => e.stopPropagation() }, "Open in Findings") : null), h("div", {}, table(["Priority", "Finding", "Status"], a.findings.map((f) => ({ id: f.id, cells: [badge(f.priority), f.title, badge(f.status)] })), (r) => go("#/findings/" + r.id)))),
+      gaps.length ? trackedDetails("asset:" + id, "gaps", true, h("summary", {}, `What could not be seen (${gaps.length})`), h("div", {}, table(["Scope", "Gap", "Why it matters"], gaps.map((g) => ({ cells: [g.scope, g.gap, g.impact] }))))) : null,
+      trackedDetails("asset:" + id, "checked", true, h("summary", {}, "What was checked"), h("div", {}, table(["Check", "Result", "Detail"], a.coverage_records.map((c) => ({ cells: [mlabel(c.method) + (c.scope ? " (" + c.scope + ")" : ""), badge(c.result), c.reason] })).concat(missing.map((x) => ({ cells: [mlabel(x), badge("not_assessed"), "Required for this type, not run"] })))))),
+      trackedDetails("asset:" + id, "rels", false, h("summary", {}, `Relationships (${a.relationships.length})`), h("div", {}, table(["From", "Relation", "To"], a.relationships.map((r) => ({ id: r.from === id ? r.to : r.from, cells: [r.from_name, cap(r.kind), r.to_name] })), (r) => go("#/asset/" + enc(r.id))))));
+  };
+  const a0 = await api("/api/assets/" + enc(id));
+  buildForm(a0);
+  buildDyn(a0);
+  page(a0.name, `${cap(a0.type)} · ${a0.class_state === "confirmed" ? "type confirmed" : "type inferred"}${a0.class_reason ? " (" + a0.class_reason + ")" : ""}`, h("div", { class: "fix" }, SCANNABLE.has(a0.type) ? h("button", { class: "pri", onclick: () => assessDialog([a0]) }, "Assess…") : null, h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${a0.name}${a0.children?.length ? " and its " + a0.children.length + " sub-items" : ""}, with their findings? This cannot be undone.`) ) return; await api("/api/assets/" + enc(id), { method: "DELETE" }); toast("Deleted"); go("#/inventory"); }) }, "Delete")),
+    h("p", {}, h("a", { href: "#/inventory" }, "← Assets")), dyn,
+    trackedDetails("asset:" + id, "form", false, h("summary", {}, "Details and ownership"), form));
+  keepLive(() => guard(async () => buildDyn(await api("/api/assets/" + enc(id)))));   // data cards update; the form never rebuilds
 }
 
 // ------------------------------------------------------------------------------------------------------------ findings
@@ -485,8 +544,12 @@ async function findingsView() {
     holder.replaceChildren(...(sorted.length ? sorted.map(([gid, g], gi) => {
       const cards = new Map(); g.items.forEach((x) => cards.set(x.card, [...(cards.get(x.card) || []), x]));
       const counts = {}; g.items.forEach((x) => (counts[x.priority] = (counts[x.priority] || 0) + 1));
-      return h("details", { class: "grp", open: !!assetId && sorted.length === 1 || (openId && g.items.some((x) => x.id === openId)) }, h("summary", {}, h("b", {}, g.name), "  ", Object.entries(counts).sort().map(([p, n]) => h("span", { style: "margin-right:6px" }, badge(p, `${p} · ${n}`))), h("a", { href: "#/asset/" + enc(gid), class: "small", style: "margin-left:8px;font-weight:400", onclick: (e) => e.stopPropagation() }, "Open asset")),
-        h("div", {}, [...cards.entries()].map(([name, items]) => h("details", { class: "sub", open: !!openId && items.some((x) => x.id === openId) }, h("summary", {}, name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural(items.length, "finding")}`)), table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row), (r) => (openId === r.id ? closeF() : openF(r.id, r.group.items)), (r) => r.group.items.some((i) => i.id === openId))))));
+      // tracked: which asset groups / cards the user opened survives the live refresh (a plain <details> would collapse)
+      return trackedDetails("fgrp", gid, !!assetId && sorted.length === 1 || (openId && g.items.some((x) => x.id === openId)),
+        h("summary", {}, h("b", {}, g.name), "  ", Object.entries(counts).sort().map(([p, n]) => h("span", { style: "margin-right:6px" }, badge(p, `${p} · ${n}`))), h("a", { href: "#/asset/" + enc(gid), class: "small", style: "margin-left:8px;font-weight:400", onclick: (e) => e.stopPropagation() }, "Open asset")),
+        h("div", {}, [...cards.entries()].map(([name, items]) => trackedDetails("fsub", gid + "#" + name, !!openId && items.some((x) => x.id === openId),
+          h("summary", {}, name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural(items.length, "finding")}`)),
+          table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row), (r) => (openId === r.id ? closeF() : openF(r.id, r.group.items)), (r) => r.group.items.some((i) => i.id === openId))), "sub")), "grp");
     }) : [h("div", { class: "card muted" }, "No findings match.")]),
       pager(d.total, offset, 10, (o) => { offset = o; load(); }),
       h("p", { class: "help" }, "10 assets per page, with all their findings. The count above is assets, not individual findings."));
@@ -502,6 +565,7 @@ async function findingsView() {
     h("datalist", { id: "al" }, assets.map((a) => h("option", { value: a.name }))), h("datalist", { id: "ol" }, owners.owners.map((o) => h("option", { value: o }))), h("datalist", { id: "tl" }, owners.teams.map((o) => h("option", { value: o }))),
     h("div", { class: "bar" }, f.q, f.as, f.st, f.pr, h("details", { style: "border:0;margin:0;background:none" }, h("summary", { style: "padding:7px 4px" }, "More filters"), h("div", { style: "display:flex;gap:8px;padding:6px 0" }, f.tr, f.ow, f.tm))), selbar,
     holder, drawer);
+  keepLive(load);                  // new findings land per batch; open groups, drawer and filters are kept
   load();
   const m = (location.hash.match(/findings\/([\w.:-]+)/) || [])[1]; if (m) openF(m);
 }
@@ -548,25 +612,31 @@ async function coverageView() {
     h("div", { class: "tiles" }, Object.entries(first.summary || {}).slice(0, 4).map(([k, v]) => h("div", { class: "tile" }, h("b", {}, v), h("span", {}, cap(k))))),
     h("div", { class: "card" }, h("h2", {}, "Assets that are not fully checked"), holder),
     h("details", {}, h("summary", {}, "What this tool cannot see at all"), h("div", {}, h("p", { class: "help" }, "These are limits of the approach, not of a particular asset. Anything here that matters to you needs another tool alongside this one."), list(first.blind_spots.map((b) => b.description)))));
+  keepLive(() => guard((async () => { const c = await api("/api/coverage?" + qs({ offset, limit: 10 })); load(c); })()));   // the table and pager refresh as batches land; page number is kept
 }
 
 // ------------------------------------------------------------------------------------------------------------ roadmap
 async function roadmapView() {
-  const m = await api("/api/migration"), s = await api("/api/summary");
-  const PLAIN = { 0: "Fix weak classical settings first (old protocols, short keys, broken hashes). These are risky today, with or without quantum computers.", 1: "Close the blind spots: assets that could not be checked, so nothing can be said about them yet.",
-    2: "Protect data that must stay secret for years: move key exchange to hybrid post-quantum methods, starting with the longest-lived data.", 3: "Plan signature and certificate changes (these take the longest to roll out).",
-    4: "Items blocked by a vendor, a code change or a stack upgrade: raise them with the owners early.", 5: "Items nobody could identify yet: investigate what they are.", 6: "Keep checking: run assessments regularly and watch for regressions." };
-  const active = m.phases;
-  const pts = s.trend.map((t) => Object.values(t.open_by_priority || {}).reduce((a, b) => a + b, 0));
-  const none = !m.phases.some((p) => p.total);
-  page("Roadmap", "A suggested order for moving to post-quantum cryptography, built from your own findings. Each step shows how many findings belong to it and how many are done.", null,
-    none ? h("div", { class: "card muted" }, "Nothing to plan yet. Assess some assets first: the steps below fill in from what is found.") : null,
-    active.map((p, i) => h("details", { class: p.total ? "" : "idle" }, h("summary", { class: "plain" }, `${i + 1}. ${cap(p.name)}`, h("span", { class: "muted" }, p.total ? `  ·  ${p.done} of ${p.total} done` : "  ·  nothing found yet")),
-      h("div", {}, h("p", {}, PLAIN[p.phase] || ""), p.progress_pct != null ? h("div", { class: "meter" }, h("div", { class: "t" }, h("i", { style: `width:${p.progress_pct}%` }))) : null,
-        p.assets?.length ? table(["Asset", "Why"], p.assets.slice(0, 20).map((a) => ({ id: a.id, cells: [a.name, a.why] })), (r) => go("#/asset/" + enc(r.id))) : null,
-        h("details", {}, h("summary", {}, "Before you start and how to verify"), h("div", { class: "two" }, h("div", {}, h("h3", {}, "Before you start"), list(p.dependencies)), h("div", {}, h("h3", {}, "How to verify"), list(p.verification))))))),
-    pts.length >= 2 ? h("div", { class: "card" }, h("h2", {}, "Open findings over time"), spark(pts)) : null,
-    h("details", {}, h("summary", {}, "How to read this roadmap"), h("div", {}, h("p", {}, m.statement), h("h3", {}, "What it will never tell you to do"), list(m.never))));
+  const holder = h("div", {});
+  const refresh = async () => {
+    const [m, s] = await Promise.all([api("/api/migration"), api("/api/summary")]);
+    const PLAIN = { 0: "Fix weak classical settings first (old protocols, short keys, broken hashes). These are risky today, with or without quantum computers.", 1: "Close the blind spots: assets that could not be checked, so nothing can be said about them yet.",
+      2: "Protect data that must stay secret for years: move key exchange to hybrid post-quantum methods, starting with the longest-lived data.", 3: "Plan signature and certificate changes (these take the longest to roll out).",
+      4: "Items blocked by a vendor, a code change or a stack upgrade: raise them with the owners early.", 5: "Items nobody could identify yet: investigate what they are.", 6: "Keep checking: run assessments regularly and watch for regressions." };
+    const pts = s.trend.map((t) => Object.values(t.open_by_priority || {}).reduce((a, b) => a + b, 0));
+    const none = !m.phases.some((p) => p.total);
+    holder.replaceChildren(
+      none ? h("div", { class: "card muted" }, "Nothing to plan yet. Assess some assets first: the steps below fill in from what is found.") : null,
+      m.phases.map((p, i) => trackedDetails("roadmap", i, p.total > 0, h("summary", { class: "plain" }, `${i + 1}. ${cap(p.name)}`, h("span", { class: "muted" }, p.total ? `  ·  ${p.done} of ${p.total} done` : "  ·  nothing found yet")),
+        h("div", { class: p.total ? "" : "idle" }, h("p", {}, PLAIN[p.phase] || ""), p.progress_pct != null ? h("div", { class: "meter" }, h("div", { class: "t" }, h("i", { style: `width:${p.progress_pct}%` }))) : null,
+          p.assets?.length ? table(["Asset", "Why"], p.assets.slice(0, 20).map((a) => ({ id: a.id, cells: [a.name, a.why] })), (r) => go("#/asset/" + enc(r.id))) : null,
+          h("details", {}, h("summary", {}, "Before you start and how to verify"), h("div", { class: "two" }, h("div", {}, h("h3", {}, "Before you start"), list(p.dependencies)), h("div", {}, h("h3", {}, "How to verify"), list(p.verification))))))),
+      pts.length >= 2 ? h("div", { class: "card" }, h("h2", {}, "Open findings over time"), spark(pts)) : null,
+      h("details", {}, h("summary", {}, "How to read this roadmap"), h("div", {}, h("p", {}, m.statement), h("h3", {}, "What it will never tell you to do"), list(m.never))));
+  };
+  page("Roadmap", "A suggested order for moving to post-quantum cryptography, built from your own findings. Each step shows how many findings belong to it and how many are done.", null, holder);
+  keepLive(() => guard(refresh));       // phases fill in while the run that feeds them is still going; open phases stay open
+  await refresh();
 }
 
 // ------------------------------------------------------------------------------------------------------------ connections
@@ -591,9 +661,15 @@ async function connectionsView() {
     }
     return h("div", { class: "conn" }, h("div", {}, h("b", {}, k.label), " ", have ? badge("connected", "Key stored") : null, !k.live ? badge("unknown", "Import only") : null, h("div", { class: "muted small" }, k.description), have ? h("div", { class: "help" }, `Updated ${fmtT(have.updated)} · last used ${fmtT(have.last_used)}`) : null, h("div", { class: "imp", style: "margin-top:10px" })), actions);
   };
+  const histBody = h("div", {});
+  const hist = h("details", {}, h("summary", {}, "History"), histBody);
+  const refreshHist = async () => { const s2 = await api("/api/sources");
+    histBody.replaceChildren(table(["Source", "Last run", "Result"], s2.sources.map((x) => ({ cells: [x.name, fmtT(x.last_run || x.created), x.last_status ? `${cap(x.last_status)} ${x.last_detail || ""}` : "Imported"] })))); };
   page("Connections", "Read-only connections that fetch configuration for you. Keys are stored encrypted, never shown again, and you can replace or delete them at any time.", null,
     h("div", { class: "note" }, vault), GROUPS.map(([t, key]) => c.connectors.some((k) => k.category === key) ? h("div", { class: "card" }, h("h2", {}, t), c.connectors.filter((k) => k.category === key).map(row)) : null),
-    h("details", {}, h("summary", {}, "History"), h("div", {}, table(["Source", "Last run", "Result"], s.sources.map((x) => ({ cells: [x.name, fmtT(x.last_run || x.created), x.last_status ? `${cap(x.last_status)} ${x.last_detail || ""}` : "Imported"] }))))));
+    hist);
+  keepLive(() => guard(refreshHist));           // run results land without rebuilding the cards (an open upload box stays)
+  await refreshHist();
 }
 function connectDialog(k, replacing) {
   const inputs = {};
@@ -614,13 +690,19 @@ function connectDialog(k, replacing) {
 
 // ------------------------------------------------------------------------------------------------------------ reports + settings
 async function reportsView() {
-  const reps = (await api("/api/llm")).reports || [];
-  const byDay = new Map(); reps.forEach((r) => { const d = (r.generated || "").slice(0, 10); byDay.set(d, [...(byDay.get(d) || []), r]); });
   const G = [["Findings and assets", [["findings.csv", "Findings, with owner, team and status (CSV)"], ["inventory.csv", "Assets with readiness (CSV)"], ["coverage.csv", "Coverage (CSV)"], ["cmdb.csv", "CMDB import (CSV)"]]], ["Data and tooling", [["state.json", "Everything (JSON)"], ["roadmap.json", "Roadmap (JSON)"], ["sarif.json", "SARIF"], ["cbom.json", "CycloneDX CBOM"], ["siem.jsonl", "SIEM events (JSON lines)"], ["report.md", "Report (Markdown)"]]]];
-  page("Reports", "Built from the current state. Secrets are never included.", null,
+  const listHolder = h("div", {});
+  const refresh = async () => {
+    const reps = (await api("/api/llm")).reports || [];
+    const byDay = new Map(); reps.forEach((r) => { const d = (r.generated || "").slice(0, 10); byDay.set(d, [...(byDay.get(d) || []), r]); });
+    listHolder.replaceChildren(reps.length ? [...byDay.entries()].map(([day, list]) => h("div", {}, h("h3", {}, day), list.map((r) => trackedDetails("report", r.generated, false, h("summary", {}, h("b", {}, `${(r.generated || "").slice(11, 16)} · ${r.scope || "All assets"}`), h("span", { class: "muted", style: "font-weight:400" }, `  ·  written by ${r.model}`)), h("div", {}, md(r.text), h("p", { class: "help" }, `Sent: ${r.sent}. It rewrites the findings; it is not an assessment.`), h("button", { onclick: () => navigator.clipboard.writeText(r.text).then(() => toast("Copied")) }, "Copy")))))) : h("p", { class: "muted" }, "None yet. Tick \"Write a plain-language report\" when you assess. Set up the provider in Settings."));
+  };
+  page("Reports", "Built from the current state. Secrets are never included. A report written by a running assessment appears here on its own.", null,
     G.map(([t, l]) => h("div", { class: "card" }, h("h2", {}, t), l.map(([f, n]) => h("div", { class: "step" }, h("div", {}, n), h("a", { href: "/api/export/" + f, download: f }, "Download"))))),
-    h("div", { class: "card" }, h("h2", {}, "Plain-language reports"), reps.length ? [...byDay.entries()].map(([day, list]) => h("div", {}, h("h3", {}, day), list.map((r) => h("details", {}, h("summary", {}, h("b", {}, `${(r.generated || "").slice(11, 16)} · ${r.scope || "All assets"}`), h("span", { class: "muted", style: "font-weight:400" }, `  ·  written by ${r.model}`)), h("div", {}, md(r.text), h("p", { class: "help" }, `Sent: ${r.sent}. It rewrites the findings; it is not an assessment.`), h("button", { onclick: () => navigator.clipboard.writeText(r.text).then(() => toast("Copied")) }, "Copy")))))) : h("p", { class: "muted" }, "None yet. Tick \"Write a plain-language report\" when you assess. Set up the provider in Settings.")),
+    h("div", { class: "card" }, h("h2", {}, "Plain-language reports"), listHolder),
     h("div", { class: "card" }, h("h2", {}, "Printable report"), h("p", { class: "muted" }, "Opens a complete HTML report. To get a PDF, use your browser's Print and choose Save as PDF."), h("a", { href: "/api/export/report.html", target: "_blank", rel: "noopener" }, h("button", {}, "Open report"))));
+  keepLive(() => guard(refresh));   // a report written by a running job appears here; open reports stay open
+  await refresh();
 }
 async function settingsView() {
   const t = (await api("/api/types")).types;

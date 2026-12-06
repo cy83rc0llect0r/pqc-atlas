@@ -59,6 +59,7 @@ class Workspace:
         with self._lock:
             self.db.executescript(SCHEMA)
         self.seed_taxonomy()
+        self.rev = 0                 # bumped on every write: the UI's live pages refresh when it changes (pushed over SSE)
 
     # -- low level ---------------------------------------------------------------------------------------------------
     def q(self, sql: str, args=()) -> list[dict]:
@@ -73,6 +74,7 @@ class Workspace:
         with self._lock:
             cur = self.db.execute(sql, args)
             self.db.commit()
+            self.rev += 1
             return cur
 
     @contextlib.contextmanager

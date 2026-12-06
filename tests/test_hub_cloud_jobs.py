@@ -1311,3 +1311,15 @@ def test_findings_pagination_is_ten_asset_groups_not_ten_findings(ws):
     assert not ({x["group_id"] for x in p1["items"]} & {x["group_id"] for x in p2["items"]})
     plain = S.list_findings(ws, limit=500)                             # non-paged callers (asset page, exports) unchanged
     assert plain["total"] == 60 and len(plain["items"]) == 60
+
+
+def test_workspace_revision_bumps_on_every_write(ws):
+    """The live pages refresh when the revision moves: every write (ingest, declare, status change) bumps it."""
+    from pqc_atlas.hub import ingest as I
+    _mk_src(ws)
+    r0 = ws.rev
+    I._declare(ws, [{"name": "revcheck.example", "wtype": "domain"}], "src-manual", "t")
+    r1 = ws.rev
+    assert r1 > r0
+    S.set_field(ws, ws.one("SELECT id FROM assets WHERE name='revcheck.example'")["id"], "value", "x")
+    assert ws.rev > r1

@@ -400,7 +400,7 @@ def test_sse_streams_job_snapshots_the_moment_they_change(app_server):
     conn.request("GET", "/api/events", headers={"Cookie": "cs_token=TOK", "Origin": base})
     resp = conn.getresponse()
     assert resp.status == 200 and resp.getheader("Content-Type") == "text/event-stream"
-    buf, saw_progress = b"", False
+    buf, saw_progress, saw_rev = b"", False, False
     deadline = time.time() + 15
     while time.time() < deadline and (b"\n\n" not in buf or not saw_progress):
         chunk = resp.read1(65536)
@@ -410,7 +410,10 @@ def test_sse_streams_job_snapshots_the_moment_they_change(app_server):
         for ev in buf.split(b"\n\n"):
             if ev.strip().startswith(b"data: ") and b'"progress"' in ev and jid.encode() in ev:
                 saw_progress = True
+            if ev.strip().startswith(b"data: ") and b'"rev"' in ev:
+                saw_rev = True
     assert saw_progress, "progress updates must be pushed while the job runs"
+    assert saw_rev, "the workspace revision must be in the stream: it tells the live pages to refresh"
     conn.close()
 
 

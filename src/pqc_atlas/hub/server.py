@@ -465,8 +465,10 @@ def make_handler(app: App, port_getter):
             self._send(code, json.dumps(obj, default=str).encode(), "application/json", extra)
 
         def _sse(self):
-            """One Server-Sent-Events stream per open tab: the full state of the recent jobs, pushed the moment it
-            changes (batch progress, prompts, status). Full snapshots (no deltas), so a dropped frame can never lie."""
+            """One Server-Sent-Events stream per open tab: the full state of the recent jobs plus the workspace
+            revision, pushed the moment anything changes (batch progress, prompts, status, ingested results).
+            Full snapshots (no deltas), so a dropped frame can never lie. `rev` bumps on every write; the live pages
+            (Assets, Findings, Coverage, ...) refresh their data in place when it moves."""
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
@@ -476,7 +478,7 @@ def make_handler(app: App, port_getter):
             last, beat = None, 0
             try:
                 while True:
-                    snap = json.dumps({"jobs": app.jobs.recent()}, default=str)
+                    snap = json.dumps({"jobs": app.jobs.recent(), "rev": app.ws.rev}, default=str)
                     if snap != last:
                         self.wfile.write(f"data: {snap}\n\n".encode())      # EventSource delivers this as one message
                         self.wfile.flush()
