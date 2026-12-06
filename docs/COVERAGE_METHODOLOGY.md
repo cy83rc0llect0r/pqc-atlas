@@ -24,7 +24,7 @@ API reachability proves only that the API answered. Each cluster report lists, p
 
 ## Permanent blind spots
 
-Listed in every report regardless of results (`coverage.PLATFORM_BLIND_SPOTS`): runtime instrumentation, passive traffic capture, TLS 1.3 CertificateVerify signature (inferred, not observed), IKE/IPsec probing, RDP/LDAP/MySQL/MSSQL/Oracle TLS upgrade, SaaS visibility, firmware analysis, cloud usage attribution, source data-flow depth, binary analysis depth.
+Listed in every report regardless of results (`coverage.PLATFORM_BLIND_SPOTS`): runtime instrumentation, passive traffic capture, TLS 1.3 CertificateVerify signature (inferred, not observed), IKE/IPsec probing, RDP/MySQL/MSSQL/Oracle TLS upgrade, SaaS visibility, firmware analysis, cloud usage attribution, source data-flow depth, binary analysis depth.
 
 ## Required categories
 

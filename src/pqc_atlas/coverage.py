@@ -83,7 +83,7 @@ PLATFORM_BLIND_SPOTS = [
          impact="Handshake signature evidence is 'inferred', not 'confirmed_observed'."),
     dict(id="ike_ipsec_probe", description="Active IKEv2/IPsec negotiation probing is not implemented; IPsec/WireGuard/OpenVPN are assessed from configuration files only.",
          impact="VPN algorithms negotiated at runtime are unknown unless configuration pins them."),
-    dict(id="rdp_ldap_db_protocols", description="Protocol-specific TLS upgrade is implemented for direct TLS, SMTP/IMAP/POP3 STARTTLS and PostgreSQL SSLRequest only. RDP, LDAP StartTLS, MySQL, MSSQL, Oracle and others are not probed.",
+    dict(id="rdp_ldap_db_protocols", description="Protocol-specific TLS upgrade is implemented for direct TLS, SMTP/IMAP/POP3 STARTTLS, LDAP StartTLS and PostgreSQL SSLRequest. RDP, MySQL, MSSQL, Oracle and others are not probed.",
          impact="Those endpoints are reported as unsupported_protocol coverage gaps rather than guessed."),
     dict(id="saas_visibility", description="SaaS and third-party hosted services expose no cryptographic configuration to this scanner beyond externally observable TLS.",
          impact="Vendor-managed cryptography is recorded as a coverage gap with the responsible vendor, never as safe."),

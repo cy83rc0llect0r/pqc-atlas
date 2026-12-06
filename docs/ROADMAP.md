@@ -6,7 +6,7 @@ Ordered by how much each item reduces a *documented blind spot*, not by feature 
 |---|---|---|---|
 | 1 | Runtime evidence plugins (eBPF/uprobe TLS & crypto-API tracing; JVM/Go agents) as **separately authorised** collectors | runtime_instrumentation; k8s.runtime; `used_in_code` → `observed_in_use` | Must keep default read-only; privileged DaemonSet only behind explicit per-cluster authorisation |
 | 2 | PCAP / Zeek / flow-log ingestion | passive_traffic_capture | Negotiated algorithms for internal S2S without probing |
-| 3 | More protocol upgrades: LDAP StartTLS, RDP, MySQL, MSSQL, Oracle, IKEv2 probe, QUIC/DTLS | rdp_ldap_db_protocols; ike_ipsec_probe | Each emits `unsupported` until implemented |
+| 3 | More protocol upgrades: RDP, MySQL, MSSQL, Oracle, IKEv2 probe, QUIC/DTLS | rdp_ldap_db_protocols; ike_ipsec_probe | Each emits `unsupported` until implemented |
 | 4 | RPM database reader (sqlite + BDB headers) | rpm gap | |
 | 5 | Live cloud collectors (AWS/GCP/Azure) incl. key-usage attribution from audit logs (CloudTrail etc.) | cloud_usage_attribution | Read-only roles; stays optional |
 | 6 | Cross-module call-graph analysis for Java/Go/JS | source_dataflow_depth | Needs language toolchains; keep optional |
