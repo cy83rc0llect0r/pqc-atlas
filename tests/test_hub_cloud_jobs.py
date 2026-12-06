@@ -801,9 +801,9 @@ def test_adopt_yes_scan_now_asks_authorisation_before_probing(ws, tls_servers):
     assert sorted(next(f["value"] for f in one["fields"] if f["name"] == "aliases").split(",")) == ["a.example.org", "b.example.org", "c.example.org"]
     ep = ws.one("SELECT id FROM assets WHERE core_type='network_endpoint' AND name=?", (f"127.0.0.1:{port}",))
     assert ep and S.asset_detail(ws, ep["id"])["coverage_status"] == "assessed"
-    # the confirmed private targets are in the audit log with the authorisation reference
-    rec = [json.loads(l) for l in (Path(ws.dir) / "audit.jsonl").read_text().splitlines() if l.strip() and "private_targets_confirmed" in l][0]
-    assert "127.0.0.1" in rec["targets"] and "127.0.0.2" in rec["targets"] and rec["authorized_by"] == "TICKET-CDN"
+    # the confirmed private targets are in the audit log with the authorisation reference (one entry per batch)
+    recs = [json.loads(l) for l in (Path(ws.dir) / "audit.jsonl").read_text().splitlines() if l.strip() and "private_targets_confirmed" in l]
+    assert recs and {t for r in recs for t in r["targets"]} >= {"127.0.0.1", "127.0.0.2"} and all(r["authorized_by"] == "TICKET-CDN" for r in recs)
 
 
 # ------------------------------------------------------------------ audit follow-ups: spec-documented shapes and gaps
@@ -1067,3 +1067,100 @@ def test_sotoon_connector_reads_spec_shapes_and_stays_get_only(ws):
     with pytest.raises(CN.ConnectorError, match="None of the domains you listed"):
         k.fetch({"token": "st-token", "base_url": url, "workspace": "ws-1", "zones": "nope.example.org"})
     srv.shutdown()
+
+
+# --------------------------------------------------------- live progress: batched scans and batched adds (even for 2 targets)
+def test_scan_runs_in_batches_with_live_progress_and_cancel_stops_between_them(ws, monkeypatch):
+    """Even a handful of targets shows per-target progress (adaptive batches), results are ingested after each batch,
+    and Cancel stops between batches keeping what already landed."""
+    from pqc_atlas.hub import ingest as I
+    calls = []
+
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None):
+        calls.append({"hosts": list(hosts), "cidrs": list(cidrs), "label": label, "groups": groups})
+        time.sleep(0.15)
+        return {"assets": len(hosts), "findings": 1, "coverage": {"assessed": len(hosts)}}
+    monkeypatch.setattr(J, "active_scan", fake_scan)
+    items = [{"name": f"h{i}.example", "wtype": "domain", "attrs": {"ports": "443"}} for i in range(6)]
+    I._declare(ws, items, _mk_src(ws), "t")
+    ids = [r["id"] for r in ws.q("SELECT id FROM assets WHERE core_type='domain' AND archived=0")]
+    jobs = J.Jobs(ws, Vault(ws))
+    job = jobs.start({"asset_ids": ids, "authorized_by": "T", "confirm_authorized": True})
+    # let the first batch run, then cancel: the run must stop between batches, not abandon everything or run to the end
+    end = time.time() + 5
+    while time.time() < end and len(calls) < 1:
+        time.sleep(0.02)
+    job.cancel()
+    wait(job, "cancelled", t=30)
+    assert len(calls) < 6, "cancel must stop remaining batches"
+    assert job.progress is None                                        # no stale progress bar on a finished run
+    # the done path: all batches run, progress reported per batch, detail sums it up
+    calls.clear()
+    job2 = jobs.start({"asset_ids": ids, "authorized_by": "T", "confirm_authorized": True})
+    wait(job2, "done", t=60)
+    assert len(calls) == 6                                             # adaptive size: 6 hosts -> one per batch, live per-target progress
+    seen_hosts = sorted(h for c in calls for h in c["hosts"])
+    assert seen_hosts == sorted(f"h{i}.example" for i in range(6))     # every target exactly once
+    assert all(c["label"] == "assessment" for c in calls)
+    st = job2.steps[0]
+    assert st["status"] == "done" and "6 targets probed" in st["detail"] and "6 findings" in st["detail"]
+
+
+def test_scan_of_one_target_stays_a_single_run(ws, monkeypatch):
+    from pqc_atlas.hub import ingest as I
+    calls = []
+
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None):
+        calls.append(list(hosts))
+        return {"assets": 1, "findings": 0, "coverage": {"assessed": 1}}
+    monkeypatch.setattr(J, "active_scan", fake_scan)
+    I._declare(ws, [{"name": "one.example", "wtype": "domain", "attrs": {"ports": "443"}}], _mk_src(ws), "t")
+    ids = [r["id"] for r in ws.q("SELECT id FROM assets WHERE name='one.example'")]
+    jobs = J.Jobs(ws, Vault(ws))
+    job = jobs.start({"asset_ids": ids, "authorized_by": "T", "confirm_authorized": True})
+    wait(job, "done")
+    assert len(calls) == 1 and job.steps[0]["detail"] == "1 asset, 0 findings. 1 fully assessed."   # unchanged behaviour for one target
+
+
+def test_pasted_list_is_always_a_live_job_even_for_two_assets(ws, monkeypatch):
+    """A pasted list of ANY size becomes a background run with per-batch progress - even 2 hosts (never a silent blocking call)."""
+    from pqc_atlas.hub import ingest as I
+    seen_progress = []
+    orig_declare = I._declare
+
+    def spying_declare(wsr, items, src, label):
+        time.sleep(0.08)                                   # slow enough that the live progress is observable between batches
+        return orig_declare(wsr, items, src, label)
+    monkeypatch.setattr(I, "_declare", spying_declare)
+    jobs = J.Jobs(ws, Vault(ws))
+    job = jobs.start_bulk_add(I.items_from_hostlist("a.example\nb.example"))
+    end = time.time() + 10
+    while time.time() < end and job.status != "done":
+        if job.progress:
+            seen_progress.append((job.progress["done"], job.progress["total"], job.progress["unit"]))
+        time.sleep(0.005)
+    wait(job, "done")
+    assert job.steps[0]["status"] == "done" and "2 assets added" in job.steps[0]["detail"]
+    assert job.progress is None
+    assert {r["name"] for r in ws.q("SELECT name FROM assets WHERE archived=0")} == {"a.example", "b.example"}
+    assert seen_progress and all(t == 2 and u == "assets" for _, t, u in seen_progress)     # progress was live, unit = assets
+
+
+def test_inaccessible_is_failure_setting_decides_rollup_and_settings_route_recalculates(ws):
+    """Default: a host whose probed port could not be reached rolls up to 'assessment failed'. Settings > Assessment can
+    turn that off (it stays 'not assessed'); saving recalculates immediately, not at the next ingest."""
+    from pqc_atlas.hub import ingest as I
+    from pqc_atlas.hub import service as S, server as SRV
+    app = SRV.App(ws, Vault(ws), "TOK")
+    _mk_src(ws)
+    I._declare(ws, [{"name": "192.0.2.50", "wtype": "ip_address", "attrs": {"ports": "443"}}], "src-manual", "t")
+    ws.x("INSERT INTO assets(id,type,name,core_type,core_json,first_seen,last_seen,cov_status) VALUES('ne-x','endpoint','192.0.2.50:443','network_endpoint','{}','t','t','inaccessible')")
+    S.rollup(ws)
+    hid = ws.one("SELECT id FROM assets WHERE name='192.0.2.50'")["id"]
+    assert S.asset_detail(ws, hid)["coverage_status"] == "assessment_failed"          # default: not reachable = failed
+    got = app.get("/api/settings", {})
+    assert got["inaccessible_is_failure"] is True                                    # shown in Settings, default on
+    app.post("/api/settings", {"inaccessible_is_failure": False}, None, {})
+    assert S.asset_detail(ws, hid)["coverage_status"] == "not_assessed"              # off: stays not assessed, recalculated now
+    app.post("/api/settings", {"inaccessible_is_failure": True}, None, {})
+    assert S.asset_detail(ws, hid)["coverage_status"] == "assessment_failed"

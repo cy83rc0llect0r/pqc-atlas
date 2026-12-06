@@ -570,7 +570,10 @@ def _host_of(endpoint_name: str) -> str:
 def rollup(ws: Workspace):
     """Scanned 'host:port' endpoints become children of the asset the user declared for that host, and the declared asset's coverage is derived
     from its ports (so 443 being assessed is no longer shown as 'declared only'). 'Assessed' then means: every port you asked to check was assessed -
-    other ports were not probed, and the note says so."""
+    other ports were not probed, and the note says so. The inaccessible_is_failure setting decides whether ports that could not be reached
+    make the host 'assessment failed' (default) or leave it 'not assessed' - reachability depends on where this machine runs."""
+    strict = ws.get_setting("inaccessible_is_failure", True)
+    fail_states = ("assessment_failed", "inaccessible") if strict else ("assessment_failed",)
     hosts = {}
     for r in ws.q("SELECT id, name FROM assets WHERE archived=0 AND core_type NOT IN ('network_endpoint','certificate')"):
         hosts.setdefault(r["name"].lower(), r["id"])
@@ -591,7 +594,7 @@ def rollup(ws: Workspace):
             agg = "assessed"
         elif any(x in ("assessed", "partially_assessed") for x in sts):
             agg = "partially_assessed"
-        elif any(x in ("assessment_failed", "inaccessible") for x in sts):
+        elif any(x in fail_states for x in sts):
             agg = "assessment_failed"
         else:
             agg = "not_assessed"

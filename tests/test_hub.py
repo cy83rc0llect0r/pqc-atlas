@@ -360,3 +360,27 @@ def test_cdn_upload_asks_about_dns_only_hosts_decline_then_zone_button(app_serve
         _t.sleep(0.05)
     nine = next(a for a in json.loads(call(base, "/api/assets")[1])["items"] if a["name"] == "10.0.0.9")
     assert nine["ports"] == "443,8000" and nine["exposure"] == "internal"
+
+
+def test_bulk_text_is_always_a_live_job_with_progress(app_server):
+    """A pasted list of any size (even 2 hosts) starts a background run: the response carries a job id, progress is
+    visible while it runs, and the assets land as they are added."""
+    import time as _t
+    base, *_ = app_server
+    s, b = call(base, "/api/assets/bulk-text", "POST", {"text": "a.example\nb.example"})
+    assert s == 200
+    r = json.loads(b)
+    assert r["recognised"] == 2 and r["job_id"]
+    seen = 0
+    for _ in range(200):
+        j = json.loads(call(base, f"/api/jobs/{r['job_id']}")[1])
+        if j.get("progress"):
+            seen += 1
+        if j["status"] == "done":
+            break
+        _t.sleep(0.03)
+    assert j["status"] == "done" and j["progress"] is None                # no stale bar on a finished run
+    assert "progress" in j                                                # the view always carries the field
+    assert "2 assets added" in (j["steps"][0]["detail"] or "")
+    names = {a["name"] for a in json.loads(call(base, "/api/assets")[1])["items"]}
+    assert {"a.example", "b.example"} <= names

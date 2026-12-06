@@ -96,10 +96,17 @@ async function route() {
 window.addEventListener("hashchange", route);
 // Jobs run on the server, so leaving a page never stops them. This shows any that are still going (or waiting for an answer) on every page.
 async function watchJobs() {
+  // The top bar makes run state impossible to miss: a green pulsing light while something runs, a red one when a run
+  // waits for the user's answer or approval. Polls every 3s; progress numbers update live.
   try {
-    const live = (await api("/api/jobs")).jobs.filter((j) => j.status === "running" || j.status === "waiting_input");
-    $("#running").replaceChildren(...live.map((j) => h("button", { class: "runjob", onclick: () => go("#/job/" + j.id) },
-      j.status === "waiting_input" ? "Needs your answer: open the run" : "Running in the background: open the run")));
+    const jobs = (await api("/api/jobs")).jobs.filter((j) => j.status === "running" || j.status === "waiting_input");
+    $("#topbar").replaceChildren(...jobs.map((j) => {
+      const wait = j.status === "waiting_input", p = j.progress, u = p ? (p.unit || "targets") : "";
+      const live = p ? `${p.done} of ${p.total} ${u}` : "";
+      return h("button", { class: "runbar " + (wait ? "warn" : "ok"), onclick: () => go("#/job/" + j.id) },
+        h("span", { class: "dot" }),
+        wait ? `Needs your answer${live ? ` (paused at ${live})` : ""} — open the run` : `Running${live ? `: ${live}` : " in the background"} — open the run`);
+    }));
   } catch (e) { /* offline or restarting: try again on the next tick */ }
 }
 setInterval(watchJobs, 3000); watchJobs();
@@ -192,6 +199,8 @@ async function jobView(id) {
     if (!j.prompt) promptBox.replaceChildren(); else if (promptBox.dataset.pid !== j.prompt.id) { promptBox.dataset.pid = j.prompt.id; promptBox.replaceChildren(promptCard(j)); }
     top.replaceChildren(...[
       h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("h2", { style: "margin:0" }, "Status: ", badge(j.status)), active ? h("div", { class: "fix" }, h("button", { onclick: () => guard(async () => { await api(`/api/jobs/${id}/cancel`, { method: "POST", json: {} }); }) }, "Cancel")) : null),
+        j.progress ? [h("div", { class: "meter" }, h("div", { class: "l" }, badge("running", cap(j.progress.unit || "targets"))), h("div", { class: "t" }, h("i", { style: `width:${Math.min(100, Math.round(j.progress.done * 100 / Math.max(1, j.progress.total)))}%` })), h("div", { class: "v" }, `${j.progress.done}/${j.progress.total}`)),
+          h("p", { class: "help", style: "margin:4px 0 10px" }, `${j.progress.done} of ${j.progress.total} ${j.progress.unit || "targets"}${j.progress.findings != null ? ` · ${j.progress.findings} finding(s) so far` : ""}. Results are ingested batch by batch, so Assets, Findings and Coverage update while it runs.`)] : null,
         j.steps.map((s) => h("div", { class: "step" }, badge(s.status), h("div", {}, h("b", {}, s.label), s.detail ? h("div", { class: "muted small" }, s.detail) : null)))),
       ].filter(Boolean));
     rest.replaceChildren(...[
@@ -282,9 +291,10 @@ function hostsTab(kind) {
     if (!names.length) return toast("Enter at least one value", true);
     const text = names.map((n) => (pp && !/:\d/.test(n) && !/^https?:\/\//i.test(n) ? `${n}:${pp}` : n)).join("\n");   // URLs and explicit ports are left alone: the backend reads the port from the text
     const r = await api("/api/assets/bulk-text", { method: "POST", json: { text } });
-    out.replaceChildren(h("div", { class: "note ok" }, `Added ${r.result.declared} new (${r.result.already_known} already known). `, h("a", { href: "#/inventory" }, "Go to Assets"), kind === "ssh" ? " and choose Assess, with SSH ticked, to log in." : " to assess them."),
-      notes.length ? h("div", { class: "note" }, notes.join(" · "), sub ? h("div", { class: "help" }, "Subdomains come from public certificate logs, so only names that ever had a logged certificate appear. The list is never complete.") : null) : null);
     ta.value = "";
+    watchJobInline(r.job_id, out, (done) => out.replaceChildren(h("div", { class: "note ok" }, done + ".", " ", h("button", { onclick: () => go("#/inventory") }, "Go to Assets"),
+      " ", kind === "ssh" ? h("span", { class: "help" }, "Choose Assess there, with SSH ticked, to log in.") : h("span", { class: "help" }, "Choose Assess there to probe them."))));
+    if (notes.length) out.append(h("div", { class: "note" }, notes.join(" · "), sub ? h("div", { class: "help" }, "Subdomains come from public certificate logs, so only names that ever had a logged certificate appear. The list is never complete.") : null));
   });
   return h("div", { class: "card" }, h("label", {}, L[0], h("br"), h("small", {}, L[1])), ta,
     h("label", {}, kind === "ssh" ? "SSH port" : "Ports ", h("small", {}, kind === "ssh" ? " (default 22)" : " (optional: with none, 443 is used when you assess)")), ports,
@@ -333,10 +343,30 @@ function proposalCard(p) {
   }
   return box;
 }
+function watchJobInline(id, out, after) {
+  // Live progress for a background run shown right where the user is (an add box, not the run page): a bar that
+  // moves after every batch and the final line when it ends. The job keeps running on the server either way.
+  const bar = h("i", { style: "width:0%" }), val = h("span", { class: "v" }, "0%");
+  const txt = h("div", {}, "Starting…");
+  out.replaceChildren(h("div", { class: "note ok" }, txt, h("div", { class: "meter" }, h("div", { class: "t" }, bar), val),
+    h("div", { style: "margin-top:6px" }, h("button", { onclick: () => go("#/job/" + id) }, "Open the run"))));
+  const tick = setInterval(() => guard(async () => {
+    const j = await api("/api/jobs/" + id);
+    const p = j.progress, pct = p ? Math.round((p.done * 100) / Math.max(1, p.total)) : (j.status === "done" ? 100 : 0);
+    bar.style.width = pct + "%";
+    val.textContent = pct + "%";
+    if (p) txt.textContent = `${p.done} of ${p.total} ${p.unit || "targets"} so far`;
+    if (!["running", "waiting_input"].includes(j.status)) {
+      clearInterval(tick);
+      if (j.status === "done") (after || (() => {}))((j.steps[0] && j.steps[0].detail) || "Finished.");
+      else txt.textContent = j.status === "cancelled" ? "Stopped." : "Failed: open the run for the reason.";
+    }
+  }), 700);
+}
 function pasteTab() {
   const ta = h("textarea", { rows: 9, placeholder: "example.com\nwww.example.com\n192.0.2.10\n192.0.2.0/24\nhttps://api.example.com/v1\nexample.com:443,8443" }), out = h("div", {});
   return h("div", { class: "card" }, h("label", {}, "One host, domain, IP, range or URL per line", h("br"), h("small", {}, "The type is worked out from each value. Add ports after a colon (example.com:443,8443): the same host with several ports stays one asset.")), ta,
-    h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/assets/bulk-text", { method: "POST", json: { text: ta.value } }); out.replaceChildren(h("div", { class: "note ok" }, `Added ${r.result.declared} new (${r.result.already_known} already known). `, h("a", { href: "#/inventory" }, "Assess them"), ".")); ta.value = ""; }) }, "Add")), out);
+    h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/assets/bulk-text", { method: "POST", json: { text: ta.value } }); ta.value = ""; watchJobInline(r.job_id, out, (done) => out.replaceChildren(h("div", { class: "note ok" }, done + ".", " ", h("button", { onclick: () => go("#/inventory") }, "Go to Assets")))); }) }, "Add")), out);
 }
 function oneTab() {
   const f = { name: h("input", { type: "text" }), type: h("select", {}, h("option", { value: "" }, "Work it out from the name")), owner: h("input", { type: "text" }), team: h("input", { type: "text" }), crit: h("select", {}, ["", "low", "medium", "high", "critical"].map((x) => h("option", { value: x }, x ? cap(x) : "Not set"))), ports: h("input", { type: "text", placeholder: "443, 8443" }) };
@@ -360,16 +390,23 @@ async function inventoryView() {
   const f = { q: h("input", { type: "text", placeholder: "Search assets" }), type: h("select", {}, h("option", { value: "" }, "All types"), types.map((t) => h("option", { value: t.id }, `${t.label} (${t.assets})`))), cov: h("select", {}, h("option", { value: "" }, "Any coverage"), h("option", { value: "gaps", selected: pre.coverage === "gaps" }, "Not fully checked"), COV.map((c) => h("option", { value: c, selected: pre.coverage === c }, cap(c)))) };
   const holder = h("div", {}), selbar = h("div", {}), picked = new Map(); let last = [];
   const kids = h("input", { type: "checkbox" });
+  const selAll = h("input", { type: "checkbox", title: "Select all shown", onclick: () => {
+    last.forEach((a) => (selAll.checked ? picked.set(a.id, a) : picked.delete(a.id)));   // like other apps: the header box selects what is shown
+    drawSel(); load();
+  } });
   const drawSel = () => selbar.replaceChildren(picked.size ? h("div", { class: "sel" }, h("b", {}, `${picked.size} selected`), h("button", { class: "pri", onclick: () => assessDialog([...picked.values()]) }, "Assess…"),
     h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${picked.size} asset${picked.size > 1 ? "s" : ""}, their ports and findings? This cannot be undone.`)) return; const r = await api("/api/assets/bulk-delete", { method: "POST", json: { ids: [...picked.keys()] } }); toast(r.deleted + " deleted"); picked.clear(); load(); }) }, "Delete…"), h("button", { onclick: () => { picked.clear(); load(); } }, "Clear")) : "");
   const load = () => guard(async () => {
     const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, children: kids.checked ? "1" : "" })); last = d.items;
-    holder.replaceChildren(table(["", "Name", "Type", "Coverage", "Open findings", "Owner"], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }), h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—"] })), (r) => go("#/asset/" + enc(r.id))));
+    holder.replaceChildren(table([selAll, "Name", "Type", "Coverage", "Open findings", "Owner"], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }), h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—"] })), (r) => go("#/asset/" + enc(r.id))));
+    selAll.checked = last.length > 0 && last.every((a) => picked.has(a.id));
+    selAll.indeterminate = !selAll.checked && last.some((a) => picked.has(a.id));
     drawSel();
   });
   [f.q].forEach((e) => e.addEventListener("input", load)); [f.type, f.cov, kids].forEach((e) => e.addEventListener("change", load));
   page("Assets", "Everything discovered or declared, with how much of it was actually checked.", addBtn(),
-    h("div", { class: "bar" }, f.q, f.type, f.cov, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" }), h("button", { onclick: () => { last.filter((a) => a.coverage === "not_assessed" && SCANNABLE.has(a.type)).forEach((a) => picked.set(a.id, a)); load(); } }, "Select unchecked")), selbar, holder);
+    h("div", { class: "bar" }, f.q, f.type, f.cov, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" })),
+    selbar, holder);
   load();
 }
 async function assetView(id) {
@@ -541,8 +578,10 @@ async function reportsView() {
 }
 async function settingsView() {
   const t = (await api("/api/types")).types;
+  const cfg = await api("/api/settings");
   const f = { id: h("input", { type: "text", placeholder: "For example payment_terminal" }), label: h("input", { type: "text", placeholder: "Label" }), parent: h("select", {}, h("option", { value: "" }, "No parent"), t.map((x) => h("option", { value: x.id }, x.label))), attrs: h("input", { type: "text", placeholder: "Optional attributes, comma separated" }) };
   const L = await api("/api/llm"), lc = L.config;
+  const inc = h("input", { type: "checkbox", checked: cfg.inaccessible_is_failure !== false });
   const lf = { on: h("input", { type: "checkbox", checked: lc.enabled }), prov: h("select", {}, Object.entries(L.providers).map(([k, v]) => h("option", { value: k, selected: k === lc.provider }, v.label))), model: h("input", { type: "text", value: lc.model, placeholder: "Exactly as the endpoint expects, e.g. vendor/model-name" }), base: h("input", { type: "text", value: lc.base_url, placeholder: "" }), mt: h("input", { type: "text", value: String(lc.max_tokens || 8000) }), key: h("input", { type: "password", autocomplete: "off", placeholder: lc.has_key ? "A key is stored. Type to replace it." : "API key" }) };
   const defs = () => { const d = L.providers[lf.prov.value]; lf.model.placeholder = d.model; lf.base.placeholder = d.base_url; }; lf.prov.addEventListener("change", defs); defs();
   const saveLlm = (extra) => api("/api/llm", { method: "PUT", json: { enabled: lf.on.checked, provider: lf.prov.value, max_tokens: lf.mt.value, model: lf.model.value, base_url: lf.base.value, api_key: lf.key.value || undefined, ...extra } });
@@ -552,6 +591,10 @@ async function settingsView() {
       h("div", { class: "row" }, h("div", {}, h("label", {}, "Provider"), lf.prov), h("div", {}, h("label", {}, "Model ", h("small", {}, "(required for a custom endpoint)")), lf.model)), h("label", {}, "Endpoint ", h("small", {}, "(optional)")), lf.base, h("label", {}, "Max output tokens ", h("small", {}, "(reasoning models need a lot; raise it if reports come back empty)")), lf.mt, h("label", {}, "API key"), lf.key,
       h("div", { class: "row", style: "margin-top:12px" }, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => guard(async () => { await saveLlm({}); toast("Saved"); settingsView(); }) }, "Save"), " ",
         h("button", { onclick: () => guard(async () => { await saveLlm({}); toast("Testing…"); const r = await api("/api/llm/test", { method: "POST", json: {} }); toast("Works: " + r.model + " answered"); }) }, "Test connection"), lc.has_key ? h("button", { class: "dng", onclick: () => guard(async () => { if (confirm("Delete the stored API key?")) { await saveLlm({ delete_key: true }); toast("Key deleted"); settingsView(); } }) }, "Delete key") : null)), h("p", { class: "help" }, "Reports are written per run (Assess dialog) and kept under Reports.")),
+    h("div", { class: "card" }, h("h2", {}, "Assessment"),
+      h("label", { class: "inl" }, inc, h("span", {}, "Count 'not reachable' as failed",
+        h("div", { class: "help" }, "On: a host whose saved ports were probed but could not be reached is shown as assessment failed. Off: it stays not assessed. Reachability depends on where this machine runs (for example a VPN), so neither state says anything about the cryptography itself."))),
+      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/settings", { method: "POST", json: { inaccessible_is_failure: inc.checked } }); toast("Saved. Coverage was recalculated."); }) }, "Save"))),
     h("div", { class: "card" }, h("h2", {}, "Add an asset type"), h("div", { class: "row" }, f.id, f.label, f.parent), h("label", {}, "Attributes"), f.attrs, h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/types", { method: "POST", json: { id: f.id.value, label: f.label.value || f.id.value, group: "custom", parent: f.parent.value, attrs: f.attrs.value.split(",").map((s) => s.trim()).filter(Boolean).map((n) => ({ name: n, label: n })) } }); toast("Type added"); settingsView(); }) }, "Add type"))),
     h("details", {}, h("summary", {}, `All asset types (${t.length})`), h("div", {}, table(["Type", "Group", "Assets"], t.map((x) => ({ cells: [x.label, cap(x.group), x.assets || "—"] }))))));
 }

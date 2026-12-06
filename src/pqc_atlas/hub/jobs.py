@@ -39,6 +39,20 @@ def summary_line(r: dict) -> str:
 
 SCANNABLE = S.SCANNABLE_TYPES
 PROMPT_TIMEOUT = 24 * 3600
+SCAN_BATCH_HOSTS = 200        # hosts per ingested scan batch: on a huge assessment, results land after each batch, not after the whole run
+DECLARE_BATCH = 500           # pasted assets per ingested batch of a bulk add
+
+
+def _batches(groups: list, size: int | None = None):
+    """Yield scan-group batches of at most `size` hosts. A host's own ports and SNI names always stay together, so a
+    batch is exactly equivalent to a smaller scan of the same targets."""
+    size = size or SCAN_BATCH_HOSTS
+    flat = [{"host": h, "ports": g["ports"], "sni": (g.get("sni") or {}).get(h) or []} for g in groups for h in g["hosts"]]
+    for i in range(0, len(flat), size):
+        by_ports: dict = {}
+        for x in flat[i:i + size]:
+            by_ports.setdefault(tuple(x["ports"]), []).append(x)
+        yield [{"hosts": [x["host"] for x in xs], "ports": list(ps), "sni": {x["host"]: x["sni"] for x in xs if x["sni"]}} for ps, xs in by_ports.items()]
 
 
 def _split_host(n: str) -> tuple[str, list[int]]:
@@ -157,11 +171,13 @@ class Job:
         self.title, self.status, self.steps, self.log = title, "running", [], []
         self.prompt = None
         self.report = None
+        self.progress = None          # {"done": n, "total": m, "unit": "targets|assets", "findings": k} while a long step runs
         self.created, self.finished = now_iso(), None
         self._ev, self._answer, self._cancel = threading.Event(), None, False
 
     def view(self) -> dict:
-        return {"id": self.id, "title": self.title, "status": self.status, "steps": self.steps, "prompt": self.prompt, "log": self.log[-40:], "created": self.created, "finished": self.finished, "report": self.report}
+        return {"id": self.id, "title": self.title, "status": self.status, "steps": self.steps, "prompt": self.prompt, "log": self.log[-40:],
+                "created": self.created, "finished": self.finished, "report": self.report, "progress": self.progress}
 
     def note(self, msg: str):
         self.log.append(f"{time.strftime('%H:%M:%S')} {msg}")
@@ -172,6 +188,12 @@ class Job:
         s = {"label": label, "status": "pending", "detail": ""}
         self.steps.append(s)
         return s
+
+    def throw_if_cancelled(self):
+        """Long loops call this between units of work (scan batches, add batches) so a big run stops between them,
+        not only between steps; partial results ingested so far are kept."""
+        if self._cancel:
+            raise Cancelled()
 
     def ask(self, prompt: dict):
         """Block until the user answers. Returns the answer dict, or None when skipped."""
@@ -236,6 +258,49 @@ class Jobs:
         threading.Thread(target=self._run, args=(job, req, net, conns), daemon=True).start()
         return job
 
+    def start_bulk_add(self, items: list) -> Job:
+        """A pasted list (of any size) becomes a background run: assets land in batches with live progress, instead of
+        one long request with nothing updating - even for a handful of hosts the progress is visible."""
+        job = Job(f"Add {plural(len(items), 'asset')}")
+        self.jobs[job.id] = job
+        threading.Thread(target=self._bulk_add, args=(job, items), daemon=True).start()
+        return job
+
+    def _bulk_add(self, job: Job, items: list):
+        st = job.step(f"Add {plural(len(items), 'asset')}")
+        try:
+            st["status"] = "running"
+            src = "src-manual"
+            if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+                self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "manual", "Manual entry", now_iso()))
+            total, new, known = len(items), 0, 0
+            size = max(1, min(DECLARE_BATCH, -(-total // 20)))         # ~20 progress steps however big the list is
+            for i in range(0, total, size):
+                job.throw_if_cancelled()
+                r = I._declare(self.ws, items[i:i + size], src, "pasted list")
+                new += r["declared"]
+                known += r["already_known"]
+                done = min(i + size, total)
+                job.progress = {"done": done, "total": total, "unit": "assets"}
+                st["detail"] = f"{done} of {total} added ({new} new, {known} already known)"
+            job.progress = None
+            st["status"], st["detail"] = "done", f"{plural(new, 'asset')} added ({known} already known)"
+            job.status = "done"
+            job.note("Finished. Added assets stay not assessed until you assess them.")
+        except Cancelled:
+            job.status = "cancelled"
+            for s in job.steps:
+                if s["status"] in ("pending", "running"):
+                    s["status"], s["detail"] = "cancelled", s["detail"] or "Stopped by you"
+        except Exception as e:  # noqa: BLE001
+            job.status = "failed"
+            job.note(f"Unexpected error: {type(e).__name__}")
+        finally:
+            job.progress = None
+            job.finished = now_iso()
+            job.prompt = None
+            self._remember(job)
+
     # ---------------------------------------------------------------------------------------------- steps
     def _run(self, job: Job, req: dict, net: list, conns: list):
         try:
@@ -269,6 +334,7 @@ class Jobs:
         finally:
             job.finished = now_iso()
             job.prompt = None
+            job.progress = None
             self._remember(job)
 
     def _authorize(self, job: Job, why: str, req_auth: dict | None, targets: dict) -> str | None:
@@ -293,14 +359,58 @@ class Jobs:
         if not by:
             st["status"], st["detail"] = "skipped", "Not authorised: these assets stay not assessed"
             return
-        groups = t["groups"]                                 # built with the dialog's ports as the default for hosts that have none
-        ports = sorted(set(t["ports"]) | set(extra)) or ([443] if t["cidrs"] else [])
+        cidr_ports = sorted(set(t["ports"]) | set(extra)) or ([443] if t["cidrs"] else [])
+        self._scan_batches(job, st, by, t["groups"], t["cidrs"], cidr_ports, int(req.get("rate") or 10), req.get("excluded"), "assessment")
+
+    def _scan_batches(self, job: Job, st: dict, by: str, groups: list, cidrs: list, cidr_ports: list, rate: int, excluded, label: str):
+        """Run the authorised scan in batches and ingest each batch as it finishes, so findings, coverage and the
+        dashboard update after every batch instead of after the whole run, and Cancel stops between batches keeping
+        what was already ingested. The batch size adapts so even a 2-target scan shows per-target progress, while a
+        90000-target run stays bounded. Each batch's allow-list contains only that batch's targets: never wider than
+        what was authorised."""
+        total = sum(len(g["hosts"]) for g in groups) + len(cidrs)
+        unit_groups = list(_batches(groups, max(1, min(SCAN_BATCH_HOSTS, -(-total // 20))))) if groups else []
         st["status"] = "running"
-        try:
-            r = active_scan(self.ws, by, t["hosts"], t["cidrs"], ports or [443], int(req.get("rate") or 10), req.get("excluded"), "assessment", groups)
-            st["status"], st["detail"] = "done", summary_line(r)
-        except (ScopeError, ValueError) as e:
-            st["status"], st["detail"] = "failed", str(e)
+        if len(unit_groups) <= 1 and len(cidrs) <= 1:                  # one batch total: one run, one ingest (as before)
+            try:
+                r = active_scan(self.ws, by, [h for g in groups for h in g["hosts"]], cidrs, cidr_ports or [443], rate, excluded, label, groups)
+                st["status"], st["detail"] = "done", summary_line(r)
+            except (ScopeError, ValueError) as e:
+                st["status"], st["detail"] = "failed", str(e)
+            return
+
+        def report(done, findings):
+            job.progress = {"done": done, "total": total, "unit": "targets", "findings": findings}
+            st["detail"] = f"{done} of {total} targets probed ({done * 100 // total}%), {findings} finding(s) so far"
+
+        done = findings = errors = 0
+        err_first = ""
+        for gs in unit_groups:
+            job.throw_if_cancelled()
+            n = sum(len(g["hosts"]) for g in gs)
+            try:
+                r = active_scan(self.ws, by, [h for g in gs for h in g["hosts"]], [], [], rate, excluded, label, gs)
+                findings += r.get("findings", 0)
+            except (ScopeError, ValueError) as e:                      # one bad batch does not sink the rest
+                errors += 1
+                err_first = err_first or str(e)
+                job.note(f"a batch of {n} target(s) failed: {e}")
+            done += n
+            report(done, findings)
+        for c in cidrs:                                                # each range is its own unit of progress
+            job.throw_if_cancelled()
+            try:
+                r = active_scan(self.ws, by, [], [c], cidr_ports or [443], rate, excluded, label)
+                findings += r.get("findings", 0)
+            except (ScopeError, ValueError) as e:
+                errors += 1
+                err_first = err_first or str(e)
+                job.note(f"range {c} failed: {e}")
+            done += 1
+            report(done, findings)
+        job.progress = None
+        st["status"] = "done"
+        st["detail"] = f"{plural(total, 'target')} probed, {plural(findings, 'finding')}" + (f"; {errors} batch(es) failed ({err_first})" if errors else "")
 
     def _ssh(self, job: Job, net: list, req: dict):
         hosts = [a for a in net if a["type"] != "ip_range" and not a["name"].startswith("*.")]
@@ -488,6 +598,7 @@ class Jobs:
         finally:
             job.finished = now_iso()
             job.prompt = None
+            job.progress = None
             self._remember(job)
 
     def _adopt_discovered(self, job: Job, targets: list, confirmed: bool = False):
@@ -538,10 +649,5 @@ class Jobs:
         if not by:
             st["status"], st["detail"] = "skipped", "Not authorised: they stay not assessed"
             return
-        st["status"] = "running"
-        try:
-            r = active_scan(self.ws, by, t["hosts"], t["cidrs"], t["ports"] or [443], 5, None, "cdn discovered hosts", t["groups"])
-            st["status"], st["detail"] = "done", summary_line(r)
-        except (ScopeError, ValueError) as e:
-            st["status"], st["detail"] = "failed", str(e)
+        self._scan_batches(job, st, by, t["groups"], t["cidrs"], t["ports"] or [443], 5, None, "cdn discovered hosts")
 

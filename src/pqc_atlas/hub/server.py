@@ -76,6 +76,8 @@ class App:
             return {"jobs": ws.get_setting("job_history", [])[::-1]}
         if path == "/api/llm":
             return {"config": LLM.config(ws), "providers": LLM.PROVIDERS, "reports": LLM.reports(ws)}
+        if path == "/api/settings":
+            return {"inaccessible_is_failure": ws.get_setting("inaccessible_is_failure", True), "hndl_horizon_years": ws.get_setting("hndl_horizon_years", 10)}
         if path == "/api/summary":
             return S.dashboard(ws) | {"version": __version__, "vault_mode": self.vault.mode}
         if path == "/api/assets":
@@ -191,10 +193,10 @@ class App:
             items = I.items_from_hostlist(body.get("text", ""))
             if not items:
                 raise ApiError(400, "no hosts, domains, IPs or URLs recognised")
-            src = "src-manual"
+            src = "src-manual"                                       # a run of any size, so live progress is always visible
             if not ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
                 ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "manual", "Manual entry", S.now_iso()))
-            return {"result": I._declare(ws, items, src, "pasted list"), "recognised": len(items)}
+            return {"job_id": self.jobs.start_bulk_add(items).id, "recognised": len(items)}
         if path == "/api/subdomains":
             from . import subdomains as SD
             try:
@@ -255,6 +257,9 @@ class App:
             for k in ("hndl_horizon_years",):
                 if k in body:
                     ws.set_setting(k, int(body[k]))
+            if "inaccessible_is_failure" in body:
+                ws.set_setting("inaccessible_is_failure", bool(body["inaccessible_is_failure"]))
+                S.rollup(ws)            # host statuses are re-derived now, not only at the next ingest
             return {"ok": True}
         raise ApiError(404, "not found")
 
