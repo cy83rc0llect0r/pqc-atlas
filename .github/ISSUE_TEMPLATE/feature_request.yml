@@ -1,0 +1,26 @@
+name: Feature request
+description: An idea for the tool, the UI, the reports or the exports
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: What were you trying to do when you missed the feature?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should it do instead?
+    validations:
+      required: true
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Ground rules
+      options:
+        - label: It keeps the tool read-only toward targets (no config changes, no key rotation, nothing deployed)
+          required: true
+        - label: It does not need customer data to be attached to this issue
+          required: true

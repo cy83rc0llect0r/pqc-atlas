@@ -1,0 +1,49 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use UTC.
+
+## [Unreleased]
+
+### Added
+- Live **Sotoon CDN** connector over the documented delivery API v2.1 (`api.sotoon.ir`, tag "CDN and DNS (v2.1"): websites (CDN configs) with per-hostname TLS settings, DNS zones with QuickCDN-flagged records, and upstream origin servers. Bearer token + workspace UUID. Untested against the real service (no account); the file-import path still works.
+- Cloudflare: reads `security_header` (HSTS), `origin_tls_client_auth` (authenticated origin pulls) and the origin key-exchange policy settings `auto_origin_tls_kex` and `origin_tls_compliance_modes`. A `pqh` (post-quantum hybrid) compliance mode becomes a hybrid-KEX finding; its absence is an explicit gap, not proof of classical-only key exchange.
+- Cloudflare: certificate packs and per-hostname TLS settings are now read across **all pages** (they are paginated; the connector previously saw only the first page).
+- ArvanCloud: reads `hsts_status`, `https_redirect` and `quic_status`; a Bearer (user JWT) token is now sent as `Bearer`, not wrapped in `Apikey`.
+- Edge findings for HSTS disabled and for plain HTTP not being redirected to HTTPS (low severity), from the shared settings keys.
+- A 403 from Cloudflare now names the permission the failed endpoint needs (per endpoint, not a generic hint).
+
+### Fixed
+- ArvanCloud: record contents for TXT (`text`), SRV (`target`) and ANAME (`location`) value objects were dropped (became null); only A/AAAA/CNAME/NS/MX values were read. Record values are now read by the keys the published 4.0 OpenAPI spec documents.
+- ArvanCloud: the "0 domains" hint suggested a base URL that does not exist; it now names the alternative servers from the API's own specification.
+- Error bodies of the form `{"message": "..."}` (ArvanCloud, and others) are now reduced to the text message instead of dumping raw JSON into the error.
+
+### Changed
+- Cloudflare requests are paced at 0.30 s to stay under the documented account-wide limit of 1200 requests per 5 minutes (429 with `Retry-After` is still retried with backoff).
+
+## [1.0.0] - 2026-12-06
+
+Initial public release.
+
+### Core
+- Read-only post-quantum cryptography inventory: network endpoints (TLS handshake probing, SSH banners/host keys), domains (with optional subdomain discovery from public certificate logs), SSH hosts via allow-listed read-only SFTP, CDN zones and hostnames.
+- Coverage honesty model: every asset is *assessed* / *partially assessed* / *inaccessible* / *failed*; partial evidence never becomes "assessed"; **nothing is ever labelled "quantum-safe"**.
+- Separate classical risk, quantum risk, HNDL exposure, migration readiness, evidence quality and confidence — no single magic score.
+- Advisory migration roadmap (P1–P4).
+
+### Sources (live, read-only)
+- Cloudflare and ArvanCloud CDN connectors (GET-only API reads).
+- Importers: FortiGate/FortiOS config, AWS KMS/ACM, GCP KMS, Azure Key Vault exports, kubectl lists and K8s export archives, CycloneDX/SPDX SBOMs, host filesystem and repository archives, nginx/apache/haproxy/sshd/IPsec/OpenVPN/WireGuard configs, PEM files.
+- AWS, Azure, GCP and Kubernetes/OpenShift live collectors exist in the code base (not shown in the web UI, not validated against real accounts — experimental).
+
+### Interface and exports
+- Local web workspace (loopback, token cookie, CSP, encrypted credential vault) and a CLI (`scan`, `query`, `report`, `diff`, `merge`, `serve`).
+- Evidence-backed findings workflow (group, filter, assign, status, notes, activity history).
+- Exports: printable HTML, Markdown, CSV (inventory, coverage, CMDB), SARIF 2.1.0, CycloneDX 1.6 CBOM, SIEM JSONL.
+- Optional per-run LLM plain-language report (off by default; no secrets sent).
+
+<!--
+Once a 1.0.0 tag/release exists, add the reference links at the bottom (Keep a Changelog style):
+[Unreleased]: https://github.com/cy83rc0llect0r/PQS-Atlas/compare/1.0.0...HEAD
+[1.0.0]: https://github.com/cy83rc0llect0r/PQS-Atlas/releases/tag/1.0.0
+-->
+

@@ -185,6 +185,9 @@ _a("IKEV1-AGGRESSIVE-MODE", "IPSEC", "protocol", "protocol", "n/a", "acceptable"
    notes="IKEv1 aggressive mode exposes peer identity and PSK-derived hash material to passive/active attackers.", migration="Use IKEv2 or IKEv1 main mode with certificates or strong PSKs.")
 _a("PLAINTEXT-TRANSPORT", "PLAINTEXT", "protocol", "protocol", "n/a", "deprecated", "n/a", "none",
    notes="A network path that carries data with no transport encryption (no TLS/SSH/IPsec).", migration="Enable TLS (or equivalent) on this path.")
+_a("HSTS", "TLS", "protocol", "protocol", "n/a", "acceptable", "RFC 6797", "standardized",
+   notes="HTTP Strict Transport Security: a response-header policy that pins clients to HTTPS. Not a cryptographic primitive; the risk of disabling it is downgrade and session stripping on first contact.",
+   migration="Enable the Strict-Transport-Security header with an explicit long max-age; consider includeSubDomains and preload.")
 _a("INTERNAL-PLAINTEXT-HOP", "PLAINTEXT", "protocol", "protocol", "n/a", "acceptable", "n/a", "none",
    notes="An intra-environment hop that is not encrypted by the component itself (e.g. TLS terminated at an ingress, no overlay encryption). May be protected by a mesh/CNI/network controls that were not observed.",
    migration="Re-encrypt to the backend or enable mesh/overlay encryption where the threat model requires it.")

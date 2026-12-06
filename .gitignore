@@ -37,6 +37,10 @@ kubernetes-*.json
 /out/
 /reports/
 
+# Vendor API specification copies kept for reference during audits
+# (never commit: they belong to the vendors)
+/vendor-specs/
+
 # Secrets
 .env
 *.key

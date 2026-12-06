@@ -37,7 +37,7 @@ Encryption is stdlib-only (no AES in the standard library): HMAC-SHA256 counter-
 Binds 127.0.0.1; per-start token; Host must be loopback (DNS rebinding); mutating requests need same-origin Origin and JSON (CSRF); strict CSP and no HTML-string rendering in the UI (XSS); size limits; archive extraction rejects traversal, links and devices; errors never include tracebacks. No TLS and no accounts: do not expose it beyond localhost without an authenticated reverse proxy.
 
 ## Not implemented / honest limits
-Multi-user/RBAC, live AWS/Azure/GCP API collection (import exports instead), a Sotoon live connector, PDF generation (use the browser's Print -> Save as PDF), runtime instrumentation. Assets from uploads of single files are always *partially assessed* (the running system was not observed).
+Multi-user/RBAC, live AWS/Azure/GCP API collection (import exports instead), PDF generation (use the browser's Print -> Save as PDF), runtime instrumentation. Sotoon has a live connector, but it is untested against the real service. Assets from uploads of single files are always *partially assessed* (the running system was not observed).
 
 
 ## Ports, roll-up, deletion

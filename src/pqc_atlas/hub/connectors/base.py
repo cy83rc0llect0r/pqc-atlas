@@ -74,9 +74,13 @@ class Http:
                     continue
                 try:
                     raw = e.read(2000).decode("utf-8", "replace")
-                    try:                                                     # {"errors":[{"message":...}]} (Cloudflare) -> just the messages
-                        msgs = [str(x.get("message")) for x in (json.loads(raw).get("errors") or []) if isinstance(x, dict) and x.get("message")]
-                    except (ValueError, AttributeError):
+                    try:                                                     # {"errors":[{"message":...}]} (Cloudflare) or {"message": ...} (Arvan) -> just the messages
+                        j = json.loads(raw)
+                        errs = j.get("errors") if isinstance(j, dict) else None
+                        msgs = [str(x.get("message")) for x in (errs if isinstance(errs, list) else []) if isinstance(x, dict) and x.get("message")]
+                        if not msgs and isinstance(j, dict) and j.get("message"):
+                            msgs = [str(j["message"])]
+                    except (ValueError, TypeError, AttributeError):
                         msgs = []
                     body = self._scrub(("; ".join(msgs) if msgs else raw[:300]).replace("\n", " ").strip())
                 except Exception:

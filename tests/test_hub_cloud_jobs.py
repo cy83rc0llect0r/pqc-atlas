@@ -804,3 +804,266 @@ def test_adopt_yes_scan_now_asks_authorisation_before_probing(ws, tls_servers):
     # the confirmed private targets are in the audit log with the authorisation reference
     rec = [json.loads(l) for l in (Path(ws.dir) / "audit.jsonl").read_text().splitlines() if l.strip() and "private_targets_confirmed" in l][0]
     assert "127.0.0.1" in rec["targets"] and "127.0.0.2" in rec["targets"] and rec["authorized_by"] == "TICKET-CDN"
+
+
+# ------------------------------------------------------------------ audit follow-ups: spec-documented shapes and gaps
+def _titles(ws, like=""):
+    return [r["title"] for r in ws.q("SELECT title FROM findings WHERE LOWER(title) LIKE ?", (f"%{like.lower()}%",))]
+
+
+def test_arvan_record_values_txt_srv_aname_and_both_auth_schemes(ws):
+    """Record-value keys and auth schemes straight from the published 4.0 spec: A uses 'ip', TXT 'text', SRV 'target',
+    ANAME 'location', MX 'host'; Apikey for machine-user keys, Bearer for user JWTs; 403 body is {"message": ...}."""
+    from urllib.parse import urlparse
+    seen = {}
+
+    class AR(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def _j(self, o, code=200):
+            b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        def do_GET(self):
+            p = urlparse(self.path).path
+            seen[p] = self.headers.get("Authorization")
+            if seen[p] != "Apikey k-1" and seen[p] != "Bearer jwt-1":
+                return self._j({"message": "Access denied."}, 401)
+            if p == "/domains":
+                return self._j({"data": [{"id": "1", "name": "example.net", "status": "active"}], "meta": {"last_page": 1, "total": 1}})
+            if p == "/domains/example.net/dns-records":
+                return self._j({"data": [
+                    {"type": "a", "name": "@", "cloud": True, "upstream_https": "https", "value": [{"ip": "198.51.100.7", "port": 443, "weight": 100}]},
+                    {"type": "txt", "name": "_acme-challenge", "cloud": False, "upstream_https": "default", "value": {"text": "validation-token"}},
+                    {"type": "srv", "name": "_sip._tcp", "cloud": False, "upstream_https": "default", "value": {"target": "sip.example.net", "port": 5060, "priority": 10, "weight": 5}},
+                    {"type": "aname", "name": "@", "cloud": True, "upstream_https": "https", "value": {"location": "origin.example.net", "host_header": "source"}},
+                    {"type": "mx", "name": "@", "cloud": False, "upstream_https": "default", "value": {"host": "mail.example.net", "priority": 10}}],
+                    "meta": {"last_page": 1}})
+            if p == "/domains/example.net/ssl":
+                return self._j({"data": {"ssl_status": True, "tls_version": "TLSv1.2", "hsts_status": False, "https_redirect": False, "quic_status": False,
+                                         "certificates": [{"id": "c1", "type": "acme", "key_type": "rsa", "domain_names": ["example.net"], "issuer": "let's encrypt", "expiry_date": "2030-01-01T00:00:00Z"}]}})
+            self._j({"message": "not found"}, 404)
+    srv, url = serve(AR)
+    d = CN.REGISTRY["arvancloud"].fetch({"token": "Apikey k-1", "base_url": url})     # pasted with its own prefix
+    z = d["zones"][0]
+    by = {(r["type"].upper(), r["name"]): r["content"] for r in z["records"]}
+    assert by[("A", "example.net")] == "198.51.100.7"                    # spec: A value is an array of {ip, port, weight}
+    assert by[("TXT", "_acme-challenge.example.net")] == "validation-token"      # spec: TXT value is {text: ...}, NOT null
+    assert by[("SRV", "_sip._tcp.example.net")] == "sip.example.net"              # spec: SRV value is {target, port, ...}
+    assert by[("ANAME", "example.net")] == "origin.example.net"                   # spec: ANAME value is {location, host_header}
+    assert by[("MX", "example.net")] == "mail.example.net"                        # spec: MX value is {host, priority}
+    assert z["settings"]["hsts"] is False and z["settings"]["https_redirect"] is False
+    assert z["settings"]["http3"] == "off"                                  # Arvan's QUIC switch, in Cloudflare's key name
+    assert z["edge_to_origin"] == "https_unvalidatable"                    # both proxied records use https upstreams
+    assert seen["/domains"] == "Apikey k-1"                               # the pasted 'Apikey ' prefix was stripped
+    # a user token (bearer JWT) is sent as Bearer, per the spec's second scheme
+    d2 = CN.REGISTRY["arvancloud"].fetch({"token": "Bearer jwt-1", "base_url": url})
+    assert d2["format"] == "pqc-atlas-cdn/1"
+    assert seen["/domains"] in ("Apikey k-1", "Bearer jwt-1")
+    # a 403 body {"message": ...} becomes a readable reason, no raw JSON in it
+    class AR403(AR):
+        def do_GET(self):
+            return self._j({"message": "You are not allowed to access this resource."}, 403)
+    srv2, url2 = serve(AR403)
+    with pytest.raises(CN.ConnectorError) as e:
+        CN.REGISTRY["arvancloud"].fetch({"token": "k-2", "base_url": url2})
+    assert "You are not allowed to access this resource" in str(e.value) and "{" not in str(e.value) and e.value.auth
+    srv2.shutdown()
+    # the ingest of the spec-shaped export produces the HSTS and redirect findings
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "arvan.json", json.dumps(d).encode())
+    r = I.execute(ws, p["id"], p["chosen"])["result"]
+    assert any("HSTS is off" in t for t in _titles(ws))                    # low transport-policy finding
+    assert any("not redirected to HTTPS" in t for t in _titles(ws))
+    srv.shutdown()
+
+
+def test_cloudflare_hsts_origin_kex_and_paginated_packs_and_hostname_settings(ws, monkeypatch):
+    """New settings from the API reference (security_header, auto_origin_tls_kex, origin_tls_compliance_modes,
+    origin_tls_client_auth) and the pagination the reference documents (certificate_packs max 50/page,
+    per-hostname settings up to 1000/page)."""
+    from pqc_atlas.hub.connectors import cdn as CDNC
+    monkeypatch.setattr(CDNC, "CF_INTERVAL", 0.01)
+    from urllib.parse import urlparse, parse_qs
+    paths = []
+
+    class CF(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def ok(self, res, info=None):
+            b = json.dumps({"success": True, "errors": [], "result": res, "result_info": info or {"page": 1, "total_pages": 1}}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        def do_GET(self):
+            u = urlparse(self.path); p, q = u.path, parse_qs(u.query); paths.append(p)
+            pg = int((q.get("page") or ["1"])[0])
+            if p == "/zones":
+                return self.ok([{"id": "z1", "name": "example.net", "status": "active", "plan": {"name": "Enterprise"}},
+                                {"id": "z2", "name": "example.org", "status": "active", "plan": {"name": "Free"}}])
+            zid = p.split("/")[2]
+            if "/hostnames/settings/min_tls_version" in p:
+                # two pages of per-hostname overrides (per_page caps at 1000 per the reference);
+                # checked BEFORE the plain settings paths: '/settings/min_tls_version' is a suffix of this path too
+                return self.ok([{"hostname": f"n{i}.example.{('net' if zid == 'z1' else 'org')}", "value": "1.3", "status": "active"} for i in (pg, pg + 2)],
+                               {"page": pg, "total_pages": 2})
+            if p.endswith("/settings/ssl"):
+                return self.ok({"id": "ssl", "value": "full"})
+            if p.endswith("/settings/min_tls_version"):
+                return self.ok({"id": "min_tls_version", "value": "1.2"})
+            if p.endswith("/settings/security_header") and zid == "z1":
+                return self.ok({"id": "security_header", "value": {"strict_transport_security": {"enabled": False, "max_age": 0, "include_subdomains": False, "preload": False, "nosniff": True}}})
+            if p.endswith("/settings/security_header"):
+                return self.ok({"id": "security_header", "value": {"strict_transport_security": {"enabled": True, "max_age": 31536000, "include_subdomains": True, "preload": False, "nosniff": True}}})
+            if p.endswith("/settings/auto_origin_tls_kex") and zid == "z1":
+                return self.ok({"id": "auto_origin_tls_kex", "enabled": True})
+            if p.endswith("/settings/auto_origin_tls_kex"):
+                return self.ok({"id": "auto_origin_tls_kex", "enabled": False})
+            if p.endswith("/settings/origin_tls_compliance_modes") and zid == "z1":
+                return self.ok({"id": "origin_tls_compliance_modes", "value": ["pqh"]})
+            if p.endswith("/settings/origin_tls_compliance_modes"):
+                return self.ok({"id": "origin_tls_compliance_modes", "value": []})
+            if p.endswith("/origin_tls_client_auth/settings"):
+                return self.ok({"enabled": True}, {"page": 1, "total_pages": 1})
+            if p.endswith("/ssl/certificate_packs") and zid == "z1":
+                if pg == 1:
+                    return self.ok([{"id": "p1", "type": "universal", "hosts": ["example.net"], "status": "active", "certificates": [
+                        {"id": "c1", "hosts": ["example.net"], "issuer": "Google Trust Services", "signature": "ECDSAWithSHA256", "expires_on": "2030-01-01T00:00:00Z"}]}],
+                               {"page": 1, "total_pages": 2, "per_page": 50})
+                return self.ok([{"id": "p2", "type": "total_tls", "hosts": ["example.net", "*.example.net"], "status": "active", "certificates": [
+                    {"id": "c2", "hosts": ["example.net"], "issuer": "Google Trust Services", "signature": "SHA256WithRSA", "expires_on": "2030-01-01T00:00:00Z"}]}],
+                           {"page": 2, "total_pages": 2, "per_page": 50})
+            if p.endswith("/ssl/certificate_packs"):
+                return self.ok([], {"page": 1, "total_pages": 1})
+            if p.endswith("/dns_records"):
+                return self.ok([{"type": "A", "name": "www.example.net", "content": "198.51.100.7", "proxied": True}] if zid == "z1" else [], {"page": 1, "total_pages": 1})
+            self.send_response(404); self.end_headers()
+    srv, url = serve(CF)
+    d = CN.REGISTRY["cloudflare"].fetch({"token": "tok-1", "base_url": url})
+    z1, z2 = d["zones"]
+    # HSTS from security_header, AOP from origin_tls_client_auth, both KEX settings
+    assert z1["settings"]["hsts"] is False and z1["settings"]["hsts_max_age"] == 0
+    assert z1["settings"]["origin_tls_compliance_modes"] == ["pqh"] and z1["settings"]["auto_origin_tls_kex"] is True
+    assert z1["settings"]["origin_pulls_client_auth"] is True
+    assert z2["settings"]["hsts"] is True and z2["settings"]["auto_origin_tls_kex"] is False
+    # certificate packs: page 2 was followed (max per_page is 50, so this needs the loop)
+    assert [c["id"] for c in z1["certificates"]] == ["c1", "c2"] and z2["certificates"] == []
+    # per-hostname settings: both pages followed (2 per page, 4 total, no per_page truncation at the default 50)
+    assert sorted(h["hostname"] for h in z1["hostname_settings"]) == ["n1.example.net", "n2.example.net", "n3.example.net", "n4.example.net"]
+    assert z1["hostname_settings"][0]["min_tls_version"] == "1.3"
+    # every request stayed a GET
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "cf.json", json.dumps(d).encode())
+    I.execute(ws, p["id"], p["chosen"])
+    ts = _titles(ws)
+    assert any("post-quantum hybrid" in t.lower() for t in ts)                     # pqh mode observed on z1 -> a hybrid-KEX finding
+    # z2 (auto kex off, no pqh) keeps an explicit gap, never a silent absence
+    zid2 = ws.one("SELECT id FROM assets WHERE name='cloudflare:example.org'")["id"]
+    assert any("does not require post-quantum hybrid" in g["gap"] for g in S.asset_detail(ws, zid2)["visibility_gaps"])
+    # z1 has HSTS off while a hostname is proxied -> the low transport-policy finding
+    assert any("HSTS is off" in t for t in ts)
+    srv.shutdown()
+
+
+def test_cloudflare_403_hint_names_the_permission_of_the_endpoint_it_failed_on(ws, monkeypatch):
+    from pqc_atlas.hub.connectors import cdn as CDNC
+    monkeypatch.setattr(CDNC, "CF_INTERVAL", 0.01)
+
+    class CF(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def _j(self, o, code=200):
+            b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        def do_GET(self):
+            p = self.path.split("?")[0]
+            if p == "/zones":
+                return self._j({"success": True, "result": [{"id": "z1", "name": "example.net", "status": "active", "plan": {"name": "Free"}}], "result_info": {"total_pages": 1}})
+            if p.endswith("/settings/tls_1_3"):
+                return self._j({"success": False, "errors": [{"code": 9109, "message": "Unauthorized to access requested resource"}], "result": None}, 403)
+            if p.endswith("/certificate_packs"):
+                return self._j({"success": False, "errors": [{"code": 9109, "message": "Unauthorized to access requested resource"}], "result": None}, 403)
+            if p.endswith("/dns_records"):
+                return self._j({"success": True, "result": [], "result_info": {"total_pages": 1}})
+            self._j({"success": True, "result": None}, 200)
+    srv, url = serve(CF)
+    z = CN.REGISTRY["cloudflare"].fetch({"token": "tok", "base_url": url})["zones"][0]
+    reasons = {u["what"]: u["reason"] for u in z["unavailable"]}
+    assert "Zone > Zone Settings > Read" in reasons["setting tls_1_3"]           # the hint matches the endpoint
+    assert "Zone > SSL and Certificates > Read" in reasons["certificate packs"]
+    srv.shutdown()
+
+
+def test_sotoon_connector_reads_spec_shapes_and_stays_get_only(ws):
+    """Sotoon delivery API v2.1 shapes from its published OpenAPI (api.sotoon.ir/redoc): cdns hold per-hostname TLS,
+    domainzones hold the records (arrays keyed by subdomain, quickcdn flag), upstreams name the origin servers."""
+    seen = []
+
+    class ST(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def _j(self, o, code=200):
+            b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        def do_GET(self):
+            from urllib.parse import urlparse
+            seen.append((self.command, urlparse(self.path).path, self.headers.get("Authorization")))
+            if self.headers.get("Authorization") != "Bearer st-token":
+                self.send_response(401); self.end_headers(); self.wfile.write(b'{"message":"unauthorized"}'); return
+            p = urlparse(self.path).path
+            if p.endswith("/cdns"):
+                return self._j({"items": [
+                    {"apiVersion": "delivery/v2.1", "kind": "CDN", "metadata": {"name": "site-example-org", "uid": "u-1"},
+                     "spec": {"hostname": "example.org", "tls": {"enabled": True, "auto": True, "forced": False, "minVersion": "TLSv1.2"},
+                              "upstreams": [{"name": "main", "scheme": "https", "servers": [{"host": "203.0.113.10", "port": 443}]}]},
+                     "status": {"status": "Ready"}},
+                    {"apiVersion": "delivery/v2.1", "kind": "CDN", "metadata": {"name": "site-www", "uid": "u-2"},
+                     "spec": {"hostname": "www.example.org", "tls": {"enabled": True, "forced": True, "minVersion": "TLSv1.3"},
+                              "upstreams": [{"name": "www", "scheme": "https", "servers": [{"host": "203.0.113.10", "port": 443}]}]},
+                     "status": {"status": "Ready"}}]})
+            if p.endswith("/domainzones"):
+                return self._j({"items": [
+                    {"apiVersion": "delivery/v2.1", "kind": "DomainZone", "metadata": {"name": "dz-example-org", "uid": "dz-1"},
+                     "spec": {"origin": "example.org", "records": {
+                         "@": [{"A": ["192.0.2.10", "192.0.2.11"], "AAAA": ["2001:db8::10"], "quickcdn": True, "ttl": 360}],
+                         "api": [{"A": ["192.0.2.20"], "quickcdn": False}, {"TXT": "v=spf1 include:example.org", "quickcdn": False}],
+                         "mail": [{"MX": {"host": "mail.example.org", "priority": 10}, "quickcdn": False}],
+                         "*": [{"A": ["192.0.2.30"], "quickcdn": False}]}},
+                     "status": {"status": "Active"}}]})
+            self._j({"message": "not found"}, 404)
+    srv, url = serve(ST)
+    k = CN.REGISTRY["sotoon"]
+    # no token / no workspace -> a named error, not a traceback
+    with pytest.raises(CN.ConnectorError, match="API token"):
+        k.fetch({"base_url": url, "workspace": "ws-1"})
+    with pytest.raises(CN.ConnectorError, match="workspace"):
+        k.fetch({"base_url": url, "token": "st-token"})
+    d = k.fetch({"token": "st-token", "base_url": url, "workspace": "ws-1"})
+    assert all(m == "GET" for m, _, _ in seen)
+    assert len(d["zones"]) == 1                                       # both websites share one DNS zone: one entry, per-hostname overrides
+    z = d["zones"][0]
+    assert z["name"] == "example.org" and z["settings"]["min_tls_version"] == "TLSv1.2" and z["settings"]["ssl"] is True
+    assert z["settings"]["https_redirect"] is False and z["settings"]["tls_certificate"] == "managed"
+    hs = {h["hostname"]: h for h in z["hostname_settings"]}
+    assert hs["www.example.org"]["min_tls_version"] == "TLSv1.3" and hs["www.example.org"]["https_redirect"] is True
+    recs = {(r["type"], r["name"]): r for r in z["records"]}
+    assert len([r for r in z["records"] if r["type"] == "A" and r["name"] == "example.org"]) == 2      # one entry per address
+    assert "192.0.2.10" in {r["content"] for r in z["records"] if r["name"] == "example.org"}
+    assert recs[("AAAA", "example.org")]["content"] == "2001:db8::10" and recs[("AAAA", "example.org")]["proxied"]
+    assert recs[("A", "api.example.org")]["proxied"] is False and recs[("TXT", "api.example.org")]["content"] == "v=spf1 include:example.org"
+    assert recs[("MX", "mail.example.org")]["content"] == "mail.example.org"
+    assert recs[("A", "*.example.org")]["content"] == "192.0.2.30"
+    assert z["origins"] == [{"address": "203.0.113.10", "port": 443}]
+    assert z["edge_to_origin"] == "https_unvalidatable"                # upstream scheme is https; origin validation is not exposed
+    assert any(u["what"] == "certificate details" for u in z["unavailable"])   # no invented certificates
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "sotoon.json", json.dumps(d).encode())
+    r = I.execute(ws, p["id"], p["chosen"])["result"]
+    assert r["assets"] > 1
+    assert any("not redirected to HTTPS" in t for t in _titles(ws))    # forced=False on the apex website -> low finding
+    zone = ws.one("SELECT id FROM assets WHERE core_type='cdn_zone'")["id"]
+    assert S.asset_detail(ws, zone)["visibility_gaps"]                 # the zone explains what it could not see
+    # the zone filter still finds a website by hostname
+    d2 = k.fetch({"token": "st-token", "base_url": url, "workspace": "ws-1", "zones": "www.example.org"})
+    assert [z2["name"] for z2 in d2["zones"]] == ["example.org"]
+    with pytest.raises(CN.ConnectorError, match="None of the domains you listed"):
+        k.fetch({"token": "st-token", "base_url": url, "workspace": "ws-1", "zones": "nope.example.org"})
+    srv.shutdown()

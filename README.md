@@ -8,14 +8,22 @@
 
 Find every place your estate uses cryptography, see what is **quantum-vulnerable**, and get an evidence-backed **migration roadmap** — without touching a single system.
 
-[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![CI](https://github.com/cy83rc0llect0r/PQS-Atlas/actions/workflows/ci.yml/badge.svg)](https://github.com/cy83rc0llect0r/PQS-Atlas/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Made with Python](https://img.shields.io/badge/made%20with-Python-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Read-only](https://img.shields.io/badge/targets-read--only-success)](#-security-model)
 [![Offline](https://img.shields.io/badge/works-offline-informational)](#-security-model)
 [![No LLM required](https://img.shields.io/badge/LLM-optional-lightgrey)](#-optional-plain-language-report)
 [![CBOM](https://img.shields.io/badge/export-CycloneDX%20CBOM%20%7C%20SARIF-orange)](#-exports)
+[![GitHub stars](https://img.shields.io/github/stars/cy83rc0llect0r/PQS-Atlas?style=social)](https://github.com/cy83rc0llect0r/PQS-Atlas/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/cy83rc0llect0r/PQS-Atlas?style=social)](https://github.com/cy83rc0llect0r/PQS-Atlas/forks)
+[![GitHub issues](https://img.shields.io/github/issues/cy83rc0llect0r/PQS-Atlas)](https://github.com/cy83rc0llect0r/PQS-Atlas/issues)
+[![GitHub pull requests](https://img.shields.io/github/issues-pr/cy83rc0llect0r/PQS-Atlas)](https://github.com/cy83rc0llect0r/PQS-Atlas/pulls)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
+[![Last commit](https://img.shields.io/github/last-commit/cy83rc0llect0r/PQS-Atlas)](https://github.com/cy83rc0llect0r/PQS-Atlas/commits/main)
 
-**[Quick start](#-quick-start-2-minutes)** · **[Features](#-features)** · **[Connectors](#-connectors)** · **[CLI](#-command-line)** · **[Docs](#-documentation)**
+**[Quick start](#-quick-start-2-minutes)** · **[Features](#-features)** · **[Documentation](#-documentation)** · **[Issues](https://github.com/cy83rc0llect0r/PQS-Atlas/issues)** · **[Contributing](CONTRIBUTING.md)** · **[Security policy](SECURITY.md)** · **[Changelog](CHANGELOG.md)**
 
 <img src="docs/img/overview.png" alt="PQC Atlas overview dashboard" width="900">
 
@@ -42,7 +50,7 @@ Most open-source PQC tools scan *source code*. PQC Atlas is built for the part t
 | ⚖️ **No single magic score** | Classical risk, quantum risk, HNDL exposure, migration readiness, evidence quality and confidence stay separate. |
 | 🔎 **Findings workflow** | Group by asset, filter, assign owner/team, set status, add notes. Every change is kept in an activity history. |
 | 🛣️ **Migration roadmap** | Advisory, prioritised plan (P1–P4). Nothing is applied for you. |
-| 🔌 **Sources** | IP and port, Domain (+ subdomains), SSH (read-only SFTP), CDN: ArvanCloud and Cloudflare by API key, Sotoon by import. |
+| 🔌 **Sources** | IP and port, Domain (+ subdomains), SSH (read-only SFTP), CDN: ArvanCloud, Cloudflare and Sotoon by read-only API key/token. |
 | 🧾 **Reports & exports** | Printable HTML report, Markdown, CSV, SARIF 2.1.0, CycloneDX 1.6 CBOM, SIEM JSONL, CMDB CSV. |
 | 🤖 **Optional LLM report** | Tick a box per run to get a plain-language summary. Only counts, asset names and finding titles are sent — **never secrets**. |
 | 🔒 **Encrypted vault** | Credentials stored encrypted, replaceable and deletable. Or keep nothing and enter keys per run. |
@@ -134,7 +142,7 @@ flowchart TD
 | 🌍 **IP and port** | Probes TLS (and SSH banners) on the ports you give; ranges (CIDR) supported | Network handshakes only |
 | 🔗 **Domain (+ subdomains)** | Same, for domains. Optionally adds subdomains found in public certificate-transparency logs | Handshakes; one public log lookup |
 | 🖥️ **SSH** | Host key and `sshd` crypto settings through an allow-listed, read-only SFTP read | Read-only login; you confirm the host-key fingerprint |
-| 🌐 **CDN** | **ArvanCloud** and **Cloudflare** via read-only API key; **Sotoon** via zone-export import. Reads zones, edge TLS settings, DNS records, edge-to-origin mode | Read-only API key |
+| 🌐 **CDN** | **ArvanCloud**, **Cloudflare** and **Sotoon** via a read-only API key/token: zones, edge TLS settings (incl. HSTS and, on Cloudflare, the origin KEX policy), DNS records, edge-to-origin mode | Read-only API key |
 
 AWS, Azure, GCP and Kubernetes/OpenShift collectors exist in the code base, but they are **not available in the web UI** and have not been validated against real accounts yet, so treat them as experimental. Details: [docs/CONNECTORS.md](docs/CONNECTORS.md).
 
@@ -212,7 +220,15 @@ python -m pytest
 
 ## 🤝 Contributing
 
-Issues and pull requests are welcome — new connectors, asset types, rule updates and docs. Please keep the core read-only, library-only (no OS programs required) and honest about coverage.
+Issues and pull requests are welcome — new connectors, asset types, rule updates and docs. Please keep the core read-only, library-only (no OS programs required) and honest about coverage. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, ground rules and how to add a connector, and [CHANGELOG.md](CHANGELOG.md) for what changed.
+
+## ⭐ Support the project
+
+* **Star this repo** — [cy83rc0llect0r/PQS-Atlas](https://github.com/cy83rc0llect0r/PQS-Atlas), it helps others find it.
+* **Report a bug** — [open a bug issue](https://github.com/cy83rc0llect0r/PQS-Atlas/issues/new?template=bug_report.yml) (never paste API keys or real exports; redact domains and IPs).
+* **Request a feature** — [open a feature request](https://github.com/cy83rc0llect0r/PQS-Atlas/issues/new?template=feature_request.yml).
+* **Request a connector** — [open a connector request](https://github.com/cy83rc0llect0r/PQS-Atlas/issues/new?template=connector_request.yml) with a link to the provider's API documentation.
+* **Found something that should be a finding?** Open an issue — the rules are in [CONTRIBUTING.md](CONTRIBUTING.md); for vulnerabilities, follow [SECURITY.md](SECURITY.md) instead.
 
 ## 📄 License
 

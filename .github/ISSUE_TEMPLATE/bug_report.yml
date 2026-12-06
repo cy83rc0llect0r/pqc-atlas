@@ -1,0 +1,44 @@
+name: Bug report
+description: Something is wrong, inaccurate or misleading
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste API keys, tokens or real exports** — redact domains and IP addresses before posting.
+  - type: input
+    id: version
+    attributes:
+      label: pqc-atlas version
+      description: Output of `pqc-atlas --version`
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      placeholder: "3.11"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, and what happened?
+      description: Steps to reproduce, what you expected, what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or screenshots (redacted)
+      description: Remove secrets, real domains and real IPs first.
+    validations:
+      required: false

@@ -1,0 +1,41 @@
+name: Connector request
+description: Ask for a new (or upgraded) read-only connector
+labels: ["connector"]
+body:
+  - type: input
+    id: provider
+    attributes:
+      label: Provider / product
+      placeholder: "ExampleCDN, Example KMS, ..."
+    validations:
+      required: true
+  - type: textarea
+    id: api
+    attributes:
+      label: Where is the API documented?
+      description: Link the official API reference. Without public documentation we can only build an import path, not a verified live connector.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: What should it read?
+      options:
+        - label: Zones / domains and DNS records
+        - label: TLS settings and certificates
+        - label: Keys (KMS / HSM)
+        - label: Something else (describe below)
+  - type: textarea
+    id: auth
+    attributes:
+      label: What read-only credential does it use?
+      description: The least-privilege key or role, if the docs say. Never paste a real key here.
+    validations:
+      required: false
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Ground rules
+      options:
+        - label: I understand the connector will be GET-only and read-only, and that failures become explicit coverage gaps, never silent skips
+          required: true

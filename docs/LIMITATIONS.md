@@ -36,10 +36,10 @@ These are properties of the tool, not bugs; each is also surfaced in reports as 
 
 
 ## Web workspace limits
-No multi-user/RBAC; no TLS (localhost only); credential vault uses a stdlib-only HMAC construction rather than AES-GCM (see PLATFORM.md); AWS/Azure/GCP live connectors are tested against local fakes only; GCP needs an access token you provide; no SSH/agent-based host collection (upload configs or a filesystem snapshot instead); no Sotoon live connector; ArvanCloud SSL endpoint unverified; PDF via browser print. Uploaded single files are never "assessed".
+No multi-user/RBAC; no TLS (localhost only); credential vault uses a stdlib-only HMAC construction rather than AES-GCM (see PLATFORM.md); AWS/Azure/GCP live connectors are tested against local fakes only; GCP needs an access token you provide; no SSH/agent-based host collection (upload configs or a filesystem snapshot instead); the Sotoon live connector follows the published API description but **has not been tested against the real service**; PDF via browser print. Uploaded single files are never "assessed".
 
 - SSH inspection (paramiko) reads only an allow-listed set of files; it cannot see running processes, loaded libraries or anything outside that list.
 - Kubernetes by API token: what is visible depends on the token's RBAC; forbidden or unserved resources are recorded as gaps. With TLS verification turned off the server identity is unauthenticated.
-- Sotoon has no confirmed public CDN API in this version, so it stays import-only.
+- Sotoon now has a live connector over its documented delivery API v2.1, but it is not verified against a real account: shapes follow the vendor's published OpenAPI, certificate details are not exposed by that API and stay an explicit gap, and the import path in the generic CDN format still works.
 - Host coverage derived from ports covers only the ports probed.
 - The report writer sends a summary to a third-party provider if you enable it; it is a rewriting aid, not an assessment.

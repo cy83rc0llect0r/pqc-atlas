@@ -16,6 +16,9 @@ test = ["pytest>=7"]
 [project.urls]
 Homepage = "https://github.com/cy83rc0llect0r/PQS-Atlas"
 Issues = "https://github.com/cy83rc0llect0r/PQS-Atlas/issues"
+Source = "https://github.com/cy83rc0llect0r/PQS-Atlas"
+Documentation = "https://github.com/cy83rc0llect0r/PQS-Atlas/tree/main/docs"
+Changelog = "https://github.com/cy83rc0llect0r/PQS-Atlas/blob/main/CHANGELOG.md"
 
 [project.scripts]
 pqc-atlas = "pqc_atlas.cli:main"

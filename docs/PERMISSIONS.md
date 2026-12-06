@@ -12,6 +12,9 @@ Principle: least privilege, read-only, nothing granted "just in case". Whatever 
 | Kubernetes / OpenShift — **export mode** | Nothing for the scanner. An operator runs `examples/collect_k8s_export.sh` with their own read access | Recommended for sensitive clusters and air-gapped use |
 | Kubernetes / OpenShift — **live mode** | `deploy/kubernetes/rbac-readonly.yaml` (get/list on the listed kinds + 2 non-resource URLs) and `authorization.kubernetes_api = true` | **No cluster-admin.** No create/update/patch/delete/exec/proxy |
 | Cloud (AWS/GCP/Azure) | A read-only identity used by a human or CI step to produce an export (`kms:ListKeys`, `kms:DescribeKey`, `acm:ListCertificates` …) | pqc_atlas itself makes no cloud API calls today (offline exports only) |
+| CDN — ArvanCloud | Machine-user API key with **view** access to the CDN service and its domains | `Apikey` header (or `Bearer` for a user JWT). GET only: `/domains`, `/domains/{domain}/dns-records`, `/ssl`, `/ssl/certificates`. Details: [CONNECTORS.md](CONNECTORS.md) |
+| CDN — Cloudflare | API token with **Zone > Zone > Read**, **Zone > Zone Settings > Read**, **Zone > DNS > Read**, **Zone > SSL and Certificates > Read** | GET only; a 403 names the permission the failed endpoint needs. Requests are paced under Cloudflare's account-wide 1200-per-5-minutes limit |
+| CDN — Sotoon | API token (bearer) with read access to the workspace's delivery resources | GET only: `/cdns`, `/domainzones` under `/delivery/v2.1/global/workspaces/{uuid}`. Not tested against a live account |
 
 ## Kubernetes: what the read-only role grants and does not
 

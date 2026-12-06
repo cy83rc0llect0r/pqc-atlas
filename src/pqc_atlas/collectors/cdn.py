@@ -111,6 +111,26 @@ def analyze(ctx: Ctx, data: dict, source: str):
             gaps.append({"scope": dom, "gap": "edge cipher list is empty, meaning the provider default", "impact": "the accepted cipher suites are not stated by the API, so none are assessed here"})
         if st.get("ciphers"):
             _ciphers(e, "settings.ciphers", list(st["ciphers"]), "Edge")
+        # ---- transport policy switches (values normalised by the connectors to the same keys) ------------------------
+        ssl_on = not (st.get("ssl") is False or str(st.get("ssl") or "").lower() in ("off", "none", ""))
+        proxied_any = any(r.get("proxied") for r in (z.get("records") or []))
+        if st.get("hsts") is False and proxied_any:
+            e("settings.hsts", "protocol", "HSTS", f"{dom}: HSTS is off at the edge while hostnames are proxied through it", api="cdn.edge_hsts_off",
+              flags=[("low", "HSTS off: a client's first request (or any downgraded request) can be kept on plaintext HTTP; no Strict-Transport-Security header pins the client to HTTPS")])
+        redirect = st.get("https_redirect")
+        if redirect is None and isinstance(st.get("always_use_https"), str):
+            redirect = st.get("always_use_https").lower() == "on"          # Cloudflare's name for the same switch
+        if redirect is False and ssl_on and proxied_any:
+            e("settings.https_redirect", "protocol", "PLAINTEXT-TRANSPORT", f"{dom}: plain HTTP is not redirected to HTTPS at the edge", api="cdn.edge_https_redirect_off",
+              flags=[("low", "an active attacker can keep a client on the plaintext leg: the edge sends no 301 to HTTPS")])
+        oke = st.get("origin_tls_compliance_modes")
+        if isinstance(oke, list) and any(str(m).lower() == "pqh" for m in oke):
+            e("settings.origin_tls_compliance_modes", "key_establishment", "HYBRID-UNSPECIFIED", f"{dom}: edge-to-origin TLS key exchange is constrained to post-quantum hybrid mode (pqh)", api="cdn.origin_pqh",
+              attrs={"modes": [str(m) for m in oke]},
+              lim=["the API states the policy, not the negotiated group: which hybrid key exchange actually runs toward the origin is only observable by an authorised probe of the origin"])
+        elif isinstance(oke, list) or st.get("auto_origin_tls_kex") is not None:
+            gaps.append({"scope": dom, "gap": "edge-to-origin key-exchange policy does not require post-quantum hybrid (pqh) mode",
+                         "impact": "not proof that classical-only groups are used: whether the edge negotiates a hybrid key exchange with this origin is not exposed by the provider API"})
         for hs in z.get("hostname_settings") or []:
             h = hs.get("hostname", "?")
             if hs.get("min_tls_version"):
