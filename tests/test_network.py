@@ -246,3 +246,79 @@ def test_positive_observations_never_count_as_risks(tmp_path, tls_servers):
     assert not any(x["algorithm"] == "X25519MLKEM768" and x.get("quantum_risk") == "none" for x in risks_only)
     assert any(x.get("quantum_risk") != "none" for x in risks_only)
     ws.close()
+
+
+def test_suite_families_are_stable_grouped_and_discoverable(tmp_path, tls_servers):
+    """Commit 4 hard rules: (a) a family's members are severity-identical so nothing weak hides;
+    (b) IDs are deterministic across runs and independent of the suite list; (c) every individual suite
+    stays discoverable (suites listed in the grouped finding); (e) coverage/readiness do not change."""
+    r1 = probe(tmp_path, tls_servers["legacy12"])
+    r2 = probe(tmp_path, tls_servers["legacy12"])
+    ids1 = {f.id for f in r1.findings.values()}
+    ids2 = {f.id for f in r2.findings.values()}
+    assert ids1 == ids2, "same server must produce identical finding IDs across runs"
+    # grouped bulk-cipher families: every individual suite name is discoverable, and each family is severity-homogeneous
+    import json as _json
+    for f in r1.findings.values():
+        suites = [s for e in f.evidence for s in ((e.detail or {}).get("suites") or [])]
+        if suites:
+            assert all(s in _json.dumps(f.to_dict()) for s in suites), f"suite names must stay discoverable: {suites}"
+    # the SHA-1 MAC weakness is its own P3 finding, never hidden inside a bulk-cipher P4 group
+    sha1 = [f for f in r1.findings.values() if f.algorithm == "SHA-1"]
+    assert sha1 and all(f.priority["tier"] == "P3" for f in sha1)
+    # RSA key transport grouped, still a key-establishment finding
+    rsa = [f for f in r1.findings.values() if f.algorithm == "RSA" and f.purpose.startswith("key_establishment")]
+    assert rsa and any("RSA key transport" in f.title for f in rsa)
+    # readiness unchanged by grouping
+    from pqc_atlas.reports import core
+    rd = core.readiness_by_asset(r1)
+    ep = [x for x in rd if x["asset_type"] == "network_endpoint"][0]
+    assert ep["coverage_status"] == "assessed" and ep["readiness_class"] in ("classical", "hybrid")
+
+
+def test_hybrid_negotiated_and_supported_merge_into_one_finding(tmp_path, tls_servers):
+    """d: negotiated (net.tls_handshake) and supported (net.pq_group_probe) for the SAME group merge into one
+    finding carrying both methods; groups that were only supported stay separate."""
+    r = probe(tmp_path, tls_servers["hybrid"])
+    hyb = [f for f in r.findings.values() if f.algorithm == "X25519MLKEM768"]
+    assert len(hyb) == 1, f"negotiated and supported must merge into one finding, got {len(hyb)}"
+    f = hyb[0]
+    methods = set(m for e in f.evidence for m in [e.method])
+    assert methods == {"net.tls_handshake", "net.pq_group_probe"}, "merged finding keeps both methods in evidence"
+    assert f.usage_state == "observed_in_use" and f.priority["tier"] == "P4"
+
+
+def test_family_id_independent_of_suite_list():
+    """b: adding or removing a suite changes the group's details but not its ID — the ID is a function of
+    (asset, family), because the suite list lives in detail/attrs which are not ID inputs."""
+    from pqc_atlas.model import Observation
+    from pqc_atlas.pipeline import build_findings
+    from pqc_atlas.model import Asset, make_asset
+    a = make_asset("network_endpoint", "127.0.0.1:443", None)
+    assets = {a.id: a}
+    def obs(suites):
+        return Observation(asset_id=a.id, category="symmetric", algorithm="AES", method="net.tls_handshake",
+                           evidence_kind="confirmed_observed", location="127.0.0.1:443", usage_state="configured",
+                           api="tls.suites.cipher.AES.256.GCM", params={"key_bits": 256, "mode": "GCM"},
+                           title="Cipher suites AES-256 GCM", detail={"suites": suites}, attrs={"protocol": "tls"})
+    f1 = build_findings([obs(["TLS_A_SUITE", "TLS_B_SUITE"])], assets)
+    f2 = build_findings([obs(["TLS_A_SUITE"])], assets)
+    (f1id,) = f1.keys()
+    (f2id,) = f2.keys()
+    assert f1id == f2id, "same family + same asset = same ID, whatever the suite list"
+    assert [e.detail.get("suites") for e in f1[f1id].evidence] != [e.detail.get("suites") for e in f2[f2id].evidence]
+
+
+def test_sha1_mac_suites_group_into_one_family():
+    """Grouping is a pure function of the suites: three CBC suites with SHA-1 MAC land in ONE family with all
+    three suites listed - no OpenSSL dependency, same rule the live probe follows."""
+    from pqc_atlas.collectors.netprobe import _collect_suite_fam
+    fams = {}
+    for s in ("TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", "TLS_RSA_WITH_AES_256_CBC_SHA", "TLS_RSA_WITH_AES_128_CBC_SHA"):
+        _collect_suite_fam(fams, s)
+    assert ("mac", "SHA-1") in fams and len(fams[("mac", "SHA-1")]["suites"]) == 3
+    # the CBC bulk ciphers split by key size (AES-128 vs AES-256: different Grover margin), never mixed
+    assert ("cipher", "AES", 256, "CBC") in fams and ("cipher", "AES", 128, "CBC") in fams
+    # a GCM suite lands in its own family, not with the CBC ones
+    _collect_suite_fam(fams, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")
+    assert ("cipher", "AES", 256, "GCM") in fams

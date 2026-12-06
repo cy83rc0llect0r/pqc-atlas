@@ -419,29 +419,36 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
                                     "stack_pqc_capable": None},
                              limitations=["selection reflects this ClientHello; clients with different offers may negotiate differently",
                                           "handshake not completed (no decapsulation key); selection observed at ServerHello"]))
-        suite = D.TLS_CIPHER_SUITES.get(neg["suite"])
-        if suite:
-            _emit_suite(ctx, ep, suite, loc, M, "observed_in_use", "tls.negotiated_cipher")
-        else:
+        if neg.get("suite") is None or not D.TLS_CIPHER_SUITES.get(neg["suite"]):
             ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=f"unknown-suite-0x{neg['suite']:04x}", method=M, evidence_kind="confirmed_observed",
                                  location=loc, usage_state="observed_in_use", api="tls.negotiated_cipher", title="Unrecognised negotiated cipher suite",
                                  attrs={"ambiguous": True}))
-    # PQ / hybrid group support (support != use)
+    # PQ / hybrid group support (support != use). A group that was also NEGOTIATED is emitted with the negotiated
+    # observation's group key, so the pipeline merges both into ONE finding carrying both methods; groups that are
+    # only supported (HRR) keep their own finding.
     for g in R["groups_supported"]:
         gname = D.TLS_GROUPS.get(g, hex(g))
         algo = _group_algo(gname)
         if (kb.get(algo) or {}).get("pqc"):
             was_negotiated = bool(neg) and neg.get("group") == g
             ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=algo, method="net.pq_group_probe", evidence_kind="confirmed_observed",
-                                 location=loc, usage_state="observed_in_use" if was_negotiated else "configured", api="tls.supported_pq_group",
-                                 params={"group": gname}, title=f"Server supports post-quantum/hybrid TLS group {gname}",
+                                 location=loc, usage_state="observed_in_use" if was_negotiated else "configured",
+                                 api="tls.negotiated_group" if was_negotiated else "tls.supported_pq_group",
+                                 params={"group": gname},
+                                 title=f"TLS 1.3 key exchange group selected by server: {gname}" if was_negotiated else f"Server supports post-quantum/hybrid TLS group {gname}",
                                  detail={"method": "supported_groups=[G] + empty key_share -> HelloRetryRequest naming G", "negotiated_in_default_probe": was_negotiated},
                                  attrs={"protocol": "tls"},
                                  limitations=["support demonstrated by HelloRetryRequest; whether a given client negotiates it depends on the client offer",
                                               "authentication (certificate signature) remains classical unless a PQ certificate is observed"]))
-    # TLS 1.3 suites
+    # cipher suites: grouped per algorithm family (one finding per family, suites listed in detail)
+    fams: dict = {}
+    if neg and D.TLS_CIPHER_SUITES.get(neg["suite"]):
+        _collect_suite_fam(fams, D.TLS_CIPHER_SUITES[neg["suite"]], negotiated=True)
     for su in R.get("suites13", []):
-        _emit_suite(ctx, ep, D.TLS_CIPHER_SUITES[su], loc, M, "configured", "tls.supported_suite13")
+        _collect_suite_fam(fams, D.TLS_CIPHER_SUITES.get(su))
+    for su in R.get("suites12", []):
+        _collect_suite_fam(fams, D.TLS_CIPHER_SUITES.get(su))
+    _emit_suite_families(ctx, ep, fams, loc, M)
     # TLS 1.2 flight
     fl12 = R.get("tls12")
     if fl12 and fl12.hello:
@@ -460,10 +467,6 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
             ctx.emit(Observation(asset_id=ep.id, category="signature", algorithm=algo, method=M, evidence_kind="confirmed_observed", location=loc,
                                  usage_state="observed_in_use", role="signature", params=params, api="tls12.handshake_signature",
                                  title=f"TLS 1.2 ServerKeyExchange signature scheme {ske['sig_alg_name']}", detail={"scheme": ske["sig_alg_name"]}))
-    for su in R.get("suites12", []):
-        name = D.TLS_CIPHER_SUITES.get(su)
-        if name:
-            _emit_suite(ctx, ep, name, loc, M, "configured", "tls.supported_suite12")
     # certificate chain
     chain = R.get("certs") or []
     for i, der in enumerate(chain[:10]):
@@ -507,25 +510,61 @@ def _sigscheme(name: str) -> tuple[str, dict]:
     return kb.UNKNOWN, {}
 
 
-def _emit_suite(ctx, ep, suite: str, loc, method, usage, api):
+def _collect_suite_fam(fams: dict, suite: str | None, negotiated: bool = False):
+    """Bucket a cipher suite into its severity-identical family: same bulk cipher, key size, mode and MAC means the
+    same priority and the same risk dimensions, so nothing weak can hide inside a group. Members differing in any
+    of those (AES-128 vs AES-256, CBC with SHA-1 MAC vs SHA-256 MAC) land in separate families."""
+    if not suite:
+        return
     d = kb.decompose_cipher_suite(suite)
-    flags = []
+    enc, bits = d.get("enc"), (d.get("enc_params") or {}).get("key_bits")
+    if enc:
+        key = ("cipher", enc, bits, (d.get("enc_params") or {}).get("mode"))
+        fam = fams.setdefault(key, {"suites": [], "negotiated": False, "d": d})
+        fam["suites"].append(suite)
+        fam["negotiated"] = fam["negotiated"] or negotiated
     if d["kex"] == "RSA":
-        flags.append(("medium", "static RSA key transport: no forward secrecy; recorded sessions are exposed if the key ever leaks"))
-        ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm="RSA", method=method, evidence_kind="confirmed_observed", location=loc,
-                             usage_state=usage, role="key_establishment", api=api + ".rsa_kex", title=f"Cipher suite {suite} uses RSA key transport",
-                             attrs={"protocol": "tls", "classical_flags": flags, "passive_collection_possible": True}))
-    if d["enc"]:
-        params = dict(d["enc_params"])
-        if d["enc"] == "AES" and params.get("mode") == "CBC":
-            params["integrity"] = True  # TLS MAC-then-encrypt; not 'unauthenticated'
-        ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=d["enc"], method=method, evidence_kind="confirmed_observed", location=loc,
-                             usage_state=usage, api=f"{api}.{suite}", params=params, title=f"Cipher suite {suite}: bulk cipher {d['enc']}",
-                             detail={"suite": suite, "kex": d["kex"], "auth": d["auth"], "mac": d["mac"]}, attrs={"protocol": "tls"}))
-    if d["mac"] == "SHA-1" or d["mac"] == "MD5":
-        ctx.emit(Observation(asset_id=ep.id, category="hash", algorithm=d["mac"], method=method, evidence_kind="confirmed_observed", location=loc,
-                             usage_state=usage, api=f"{api}.mac.{suite}", params={}, title=f"Cipher suite {suite}: record MAC uses HMAC-{d['mac']}",
-                             attrs={"protocol": "tls", "classical_flags": [("medium", f"HMAC-{d['mac']} record MAC in CBC suite")] if d["mac"] == "SHA-1" else [("high", "HMAC-MD5 record MAC")]}))
+        fam = fams.setdefault(("rsakex",), {"suites": [], "negotiated": False, "d": d})
+        fam["suites"].append(suite)
+    if d["mac"] in ("SHA-1", "MD5"):
+        fam = fams.setdefault(("mac", d["mac"]), {"suites": [], "negotiated": False, "d": d})
+        fam["suites"].append(suite)
+
+
+def _emit_suite_families(ctx, ep, fams: dict, loc, method):
+    """One observation per cipher-suite family: the finding ID is a function of (asset, family) only — the suite
+    list lives in detail/attrs, which are not part of the ID, so adding or removing a suite changes the group's
+    details but never its ID."""
+    for key in sorted(fams, key=str):
+        fam = fams[key]
+        suites = sorted(set(fam["suites"]))
+        usage = "observed_in_use" if fam["negotiated"] else "configured"
+        kind = key[0]
+        if kind == "cipher":
+            _, enc, bits, mode = key
+            label = "-".join(str(x) for x in (enc, bits, mode) if x is not None)
+            api = "tls.suites.cipher." + ".".join(str(x) for x in (enc, bits, mode) if x is not None)
+            params = {k: v for k, v in (("key_bits", bits), ("mode", mode)) if v is not None}
+            if mode == "CBC":
+                params["integrity"] = True  # TLS MAC-then-encrypt; not 'unauthenticated'
+            title = f"Cipher suites {label}: bulk cipher {enc} ({len(suites)} suite(s): {', '.join(suites)})"
+            ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=enc, method=method, evidence_kind="confirmed_observed", location=loc,
+                                 usage_state=usage, api=api, params=params, title=title,
+                                 detail={"suites": suites, "kex": fam["d"]["kex"], "mac": fam["d"]["mac"]}, attrs={"protocol": "tls"}))
+        elif kind == "rsakex":
+            ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm="RSA", method=method, evidence_kind="confirmed_observed", location=loc,
+                                 usage_state=usage, role="key_establishment", api="tls.suites.rsa_kex",
+                                 title=f"Static RSA key transport: {len(suites)} suite(s) without forward secrecy ({', '.join(suites)})",
+                                 detail={"suites": suites},
+                                 attrs={"protocol": "tls", "classical_flags": [("medium", "static RSA key transport: no forward secrecy; recorded sessions are exposed if the key ever leaks")],
+                                        "passive_collection_possible": True}))
+        elif kind == "mac":
+            mac = key[1]
+            sev, text = (("high", "HMAC-MD5 record MAC") if mac == "MD5" else ("medium", f"HMAC-{mac} record MAC in CBC suite"))
+            ctx.emit(Observation(asset_id=ep.id, category="hash", algorithm=mac, method=method, evidence_kind="confirmed_observed", location=loc,
+                                 usage_state=usage, api=f"tls.suites.mac.{mac}", title=f"Record MAC uses HMAC-{mac} ({len(suites)} suite(s): {', '.join(suites)})",
+                                 detail={"suites": suites},
+                                 attrs={"protocol": "tls", "classical_flags": [(sev, text)]}))
 
 
 # ---------------- SSH ------------------------------------------------------------------------

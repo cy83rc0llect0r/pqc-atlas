@@ -20,6 +20,10 @@ All notable changes to this project are documented in this file. The format is b
 - Findings page: a "Show positive observations" filter (on by default, nothing hidden unless you untick it) and a distinct green "Observed" badge for such findings.
 - Finding caveats (e.g. "handshake not completed (no decapsulation key)") now travel into every export: a `limitations` property in SARIF, a `limitations` column in findings.csv, a Caveats column in the report's Top-findings table, and a per-asset caveats note in the printable report.
 
+### Changed
+- TLS cipher-suite findings are grouped per algorithm family (one finding per cipher/size/mode, e.g. "AES-256-GCM", with every suite name listed in the finding), instead of one finding per suite — a fully checked TLS host now reports ~15 findings instead of ~31. The SHA-1-MAC and static-RSA-key-transport weaknesses stay in their own severity-separated findings, so a weak suite can never hide inside a good-looking group. Finding IDs are stable per family across runs and do not change when suites are added or removed.
+- The hybrid key-exchange findings "negotiated" and "supported" for the same group merge into one finding carrying both probe methods; groups that are supported but never negotiated stay separate.
+
 ### Fixed
 - ArvanCloud: record contents for TXT (`text`), SRV (`target`) and ANAME (`location`) value objects were dropped (became null); only A/AAAA/CNAME/NS/MX values were read. Record values are now read by the keys the published 4.0 OpenAPI spec documents.
 - ArvanCloud: the "0 domains" hint suggested a base URL that does not exist; it now names the alternative servers from the API's own specification.
