@@ -219,3 +219,30 @@ def test_hybrid_caveats_reach_every_export(tmp_path, tls_servers):
     p = printable(ws)
     assert "handshake not completed" in p and "selection reflects this ClientHello" in p
     ws.close()
+
+
+def test_positive_observations_never_count_as_risks(tmp_path, tls_servers):
+    """The Open-findings split: observations (quantum risk AND hndl both "none") are never Risks and never
+    enter hndl_high. The filter hides them on demand; unknown levels always stay visible (counted as risks)."""
+    from pqc_atlas.hub import service as S
+    from pqc_atlas.hub.db import Workspace
+    r = probe(tmp_path, tls_servers["hybrid"])
+    ws = Workspace(tmp_path / "ws")
+    S.ingest_run(ws, r, "src-t", "scan", "t")
+    d = S.dashboard(ws)
+    assert d["hndl_high"] == 0, "a positive observation must never inflate the HNDL headline count"
+    assert d["open_observations"] > 0 and d["open_risks"] > 0
+    assert d["open_risks"] + d["open_observations"] == sum(d["open_by_priority"].values())   # additive split, raw total kept
+    hyb_risk_rows = ws.q("SELECT id FROM findings WHERE status IN ('open','triaged','in_progress','mitigated') "
+                         "AND NOT (json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none') "
+                         "AND algorithm='X25519MLKEM768'")
+    assert hyb_risk_rows == [], "the hybrid observation must sit in Observations, never in Risks"
+    # AES-256 (quantum risk none) is an observation; AES-128 (grover-reduced margin) and SHA-1 are risks
+    aes256 = ws.one("SELECT COUNT(*) n FROM findings WHERE algorithm='AES' AND status NOT IN ('resolved') AND json_extract(row_json,'$.quantum_risk')='none'")
+    assert aes256["n"] > 0
+    all_obs = S.list_findings(ws, page_by_group=True)["items"]
+    assert any(x["algorithm"] == "X25519MLKEM768" for x in all_obs)
+    risks_only = S.list_findings(ws, page_by_group=True, include_observations=False)["items"]
+    assert not any(x["algorithm"] == "X25519MLKEM768" and x.get("quantum_risk") == "none" for x in risks_only)
+    assert any(x.get("quantum_risk") != "none" for x in risks_only)
+    ws.close()

@@ -93,7 +93,7 @@ class App:
             return {"types": ws.list_types()}
         if path == "/api/findings":
             return S.list_findings(ws, q("q"), q("status"), q("priority"), q("track"), q("asset"), q("owner"), q("team"), q("confidence"), q("usage_state"),
-                                  int(q("limit", "500")), int(q("offset", "0")), q("closed") == "1", page_by_group=True)
+                                  int(q("limit", "500")), int(q("offset", "0")), q("closed") == "1", page_by_group=True, include_observations=q("observations", "1") != "0")
         m = re.fullmatch(r"/api/findings/([\w.:-]+)", path)
         if m:
             try:

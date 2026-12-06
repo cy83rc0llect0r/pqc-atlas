@@ -16,6 +16,8 @@ All notable changes to this project are documented in this file. The format is b
 - A 403 from Cloudflare now names the permission the failed endpoint needs (per endpoint, not a generic hint).
 
 ### Added
+- The "Open findings" tile is split into **Risks** and **Observations**: findings whose quantum risk and HNDL are both "none" (hybrid/PQC in use, strong ciphers, protocol versions) are positive observations, not risks. The split is also recorded in metrics; the raw total stays in the per-priority counts.
+- Findings page: a "Show positive observations" filter (on by default, nothing hidden unless you untick it) and a distinct green "Observed" badge for such findings.
 - Finding caveats (e.g. "handshake not completed (no decapsulation key)") now travel into every export: a `limitations` property in SARIF, a `limitations` column in findings.csv, a Caveats column in the report's Top-findings table, and a per-asset caveats note in the printable report.
 
 ### Fixed

@@ -264,10 +264,14 @@ def _descendants(ws: Workspace, ids: list[str]) -> set:
 
 
 def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = "", track: str = "", asset_id: str = "", owner: str = "", team: str = "",
-                  confidence: str = "", usage_state: str = "", limit: int = 500, offset: int = 0, include_closed: bool = False, page_by_group: bool = False) -> dict:
+                  confidence: str = "", usage_state: str = "", limit: int = 500, offset: int = 0, include_closed: bool = False, page_by_group: bool = False,
+                  include_observations: bool = True) -> dict:
     where, args = [], []
     if not status and not include_closed:
         where.append("f.status NOT IN ('resolved')")
+    if not include_observations:
+        # observations = positive/informational findings (quantum risk AND hndl both "none"); unknown levels stay visible
+        where.append("(COALESCE(json_extract(f.row_json,'$.quantum_risk'),'') != 'none' OR COALESCE(json_extract(f.row_json,'$.hndl'),'') != 'none')")
     if asset_id:
         asset_id = ",".join(sorted(_descendants(ws, [a for a in asset_id.split(",") if a])))
     for col, val in (("f.status", status), ("f.priority", priority), ("f.track", track), ("f.asset_id", asset_id), ("f.owner", owner), ("f.team", team),
@@ -371,12 +375,19 @@ def explain(f: dict, row: dict) -> dict:
 
 # ------------------------------------------------------------------------------------------------------------- metrics
 def snapshot_metrics(ws: Workspace, run_id: str = "", label: str = ""):
+    active = "('open','triaged','in_progress','mitigated')"
     by_status = {r["status"]: r["n"] for r in ws.q("SELECT status, COUNT(*) n FROM findings GROUP BY status")}
-    by_prio = {r["priority"]: r["n"] for r in ws.q("SELECT priority, COUNT(*) n FROM findings WHERE status IN ('open','triaged','in_progress','mitigated') GROUP BY priority")}
-    by_track = {r["track"]: r["n"] for r in ws.q("SELECT track, COUNT(*) n FROM findings WHERE status IN ('open','triaged','in_progress','mitigated') GROUP BY track")}
+    by_prio = {r["priority"]: r["n"] for r in ws.q(f"SELECT priority, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY priority")}
+    by_track = {r["track"]: r["n"] for r in ws.q(f"SELECT track, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY track")}
     cov = {r["cov_status"]: r["n"] for r in ws.q("SELECT cov_status, COUNT(*) n FROM assets WHERE archived=0 AND parent_id IS NULL GROUP BY cov_status")}
-    ws.x("INSERT INTO metrics(ts,run_id,label,json) VALUES(?,?,?,?)", (now_iso(), run_id, label, json.dumps({"findings_by_status": by_status, "open_by_priority": by_prio, "open_by_track": by_track, "coverage": cov})))
-
+    # additive split: positive/informational observations (quantum risk AND hndl both "none") vs everything else;
+    # open_by_priority still carries the raw total
+    is_obs = "(json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none')"
+    open_observations = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND {is_obs}")["n"]
+    open_risks = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND NOT {is_obs}")["n"]
+    ws.x("INSERT INTO metrics(ts,run_id,label,json) VALUES(?,?,?,?)", (now_iso(), run_id, label,
+          json.dumps({"findings_by_status": by_status, "open_by_priority": by_prio, "open_by_track": by_track, "coverage": cov,
+                      "open_risks": open_risks, "open_observations": open_observations})))
 
 def trend(ws: Workspace) -> list[dict]:
     return [{"ts": r["ts"], "run_id": r["run_id"], "label": r["label"], **json.loads(r["json"])} for r in ws.q("SELECT * FROM metrics ORDER BY id")]
@@ -396,8 +407,15 @@ def dashboard(ws: Workspace) -> dict:
     gaps = ws.q("SELECT id, name, type, cov_status FROM assets WHERE archived=0 AND parent_id IS NULL AND cov_status NOT IN ('assessed') ORDER BY cov_status LIMIT 8")
     unassigned = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND owner='' AND team=''")["n"]
     hndl = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND json_extract(row_json,'$.hndl') IN ('high','critical')")["n"]
+    # Risks vs Observations: a finding whose quantum risk AND hndl are both "none" is a positive/informational
+    # observation (hybrid/PQC in use, strong ciphers, protocol versions), not something to fix. Unknown levels
+    # count as risks: missing evidence is never presented as "fine".
+    is_obs = "(json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none')"
+    observations = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND {is_obs}")["n"]
+    risks = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND NOT {is_obs}")["n"]
     return {"assets_top_level": len(top_assets), "assets_total": ws.one("SELECT COUNT(*) n FROM assets WHERE archived=0")["n"], "coverage": dict(cov),
             "readiness": dict(Counter(r["readiness_class"] for r in rd)), "findings_by_status": fst, "open_by_priority": prio, "open_by_track": tracks,
+            "open_risks": risks, "open_observations": observations,
             "asset_types": types, "least_covered": gaps, "unassigned_open_findings": unassigned, "hndl_high": hndl, "pending_proposals": ws.one("SELECT COUNT(*) n FROM proposals WHERE status='pending'")["n"],
             "sources": ws.one("SELECT COUNT(*) n FROM sources")["n"], "trend": trend(ws)[-30:],
             "statement": "No asset is ever labelled 'ready'. Readiness classes describe evidence, not safety; unassessed or partially assessed assets are listed under coverage."}
