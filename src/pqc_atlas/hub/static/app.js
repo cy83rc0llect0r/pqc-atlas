@@ -1,0 +1,543 @@
+"use strict";
+// All data is rendered via textContent and setAttribute only (no HTML-string APIs), so asset names, file names and scanned values cannot inject markup.
+const $ = (s, r = document) => r.querySelector(s);
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "value") e.value = v;
+    else if (k === "checked") e.checked = !!v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat(9)) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+}
+const ACR = /\b(ip|kms|hsm|cdn|waf|vpn|dns|tls|ssl|sbom|vm|api|pki|ssh|csv|json|pqc|hndl|ca)\b/gi;
+const cap = (s) => { s = String(s ?? "").replace(/_/g, " ").trim().replace(ACR, (m) => m.toUpperCase()); return s ? s[0].toUpperCase() + s.slice(1) : s; };
+const badge = (v, label) => h("span", { class: "badge b-" + String(v).replace(/[^\w]/g, "_") }, label || cap(v) || "—");
+const fmtT = (s) => (s ? s.replace("T", " ").replace("Z", "") : "—");
+let toastT;
+function toast(msg, err) { const t = $("#toast"); t.textContent = msg; t.className = err ? "err" : ""; t.style.display = "block"; clearTimeout(toastT); toastT = setTimeout(() => (t.style.display = "none"), err ? 7000 : 3000); }
+async function api(path, opt = {}) {
+  const o = { method: opt.method || "GET", headers: {} };
+  if (opt.json !== undefined) { o.body = JSON.stringify(opt.json); o.headers["Content-Type"] = "application/json"; }
+  if (opt.raw) { o.body = opt.raw; o.headers["X-Filename"] = opt.filename; o.headers["Content-Type"] = "application/octet-stream"; }
+  const r = await fetch(path, o);
+  const t = await r.text(); let d; try { d = JSON.parse(t); } catch { d = { error: t }; }
+  if (!r.ok) throw new Error(d.error || "Request failed (" + r.status + ")");
+  return d;
+}
+const qs = (o) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
+const go = (p) => (location.hash = p);
+const enc = encodeURIComponent;
+async function guard(fn) { try { return await fn(); } catch (e) { toast(e.message, true); } }
+let poller = null;
+function page(title, sub, action, ...body) {
+  clearInterval(poller);
+  $("#main").replaceChildren(h("div", { class: "head" }, h("div", {}, h("h1", {}, title), sub ? h("p", {}, sub) : null), action ? h("div", {}, action) : null), ...body.flat().filter(Boolean));
+  window.scrollTo(0, 0);
+}
+function inlineMd(t) {
+  const out = [], re = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\s][^*]*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g; let last = 0, m;
+  while ((m = re.exec(t))) {
+    if (m.index > last) out.push(t.slice(last, m.index));
+    const x = m[0];
+    if (x.startsWith("**")) out.push(h("strong", {}, x.slice(2, -2)));
+    else if (x.startsWith("`")) out.push(h("code", {}, x.slice(1, -1)));
+    else if (x.startsWith("[")) { const k = x.indexOf("]("); out.push(h("a", { href: x.slice(k + 2, -1), target: "_blank", rel: "noopener noreferrer" }, x.slice(1, k))); }
+    else out.push(h("em", {}, x.slice(1, -1)));
+    last = m.index + x.length;
+  }
+  if (last < t.length) out.push(t.slice(last));
+  return out;
+}
+function md(text) {
+  const root = h("div", { class: "md" }), lines = String(text || "").replace(/\r/g, "").split("\n"); let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (!l.trim()) { i++; continue; }
+    let m;
+    if (/^```/.test(l)) { const buf = []; i++; while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]); i++; root.append(h("pre", {}, buf.join("\n"))); continue; }
+    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { root.append(h("h" + Math.min(m[1].length + 1, 5), {}, inlineMd(m[2]))); i++; continue; }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(l)) { root.append(h("hr")); i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "")) {
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim()); const head = cells(l); i += 2; const rows = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
+      root.append(h("table", {}, h("thead", {}, h("tr", {}, head.map((c) => h("th", {}, inlineMd(c))))), h("tbody", {}, rows.map((r) => h("tr", {}, r.map((c) => h("td", {}, inlineMd(c))))))));
+      continue;
+    }
+    if (/^\s*([-*+]|\d+[.)])\s+/.test(l)) {
+      const ordered = /^\s*\d+[.)]/.test(l), items = [];
+      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) items.push(h("li", {}, inlineMd(lines[i++].replace(/^\s*([-*+]|\d+[.)])\s+/, ""))));
+      root.append(h(ordered ? "ol" : "ul", { class: "tight" }, items)); continue;
+    }
+    const para = []; while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```|\s*([-*+]|\d+[.)])\s)/.test(lines[i])) para.push(lines[i++]);
+    root.append(h("p", {}, inlineMd(para.join(" "))));
+  }
+  return root;
+}
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+const addBtn = () => h("button", { class: "pri", onclick: () => go("#/add") }, "Add assets");
+function modal(...content) { const m = $("#modal"); m.replaceChildren(h("div", { class: "modal", onclick: (e) => e.target.classList.contains("modal") && closeModal() }, h("div", { class: "card" }, ...content))); }
+const closeModal = () => $("#modal").replaceChildren();
+
+const NAV = [["", "Overview"], ["inventory", "Assets"], ["findings", "Findings"], ["coverage", "Coverage"], ["migration", "Roadmap"], ["connections", "Connections"], ["activity", "Activity"], ["export", "Reports"], ["settings", "Settings"]];
+const PARENT = { asset: "inventory", add: "inventory", job: "inventory" };
+async function route() {
+  const [, a, b] = (location.hash || "#/").split("/");
+  const k = (a || "").split("?")[0];
+  $("#links").replaceChildren(...NAV.map(([r, l]) => h("a", { href: "#/" + r, class: (PARENT[k] || k) === r ? "on" : "" }, l)));
+  closeModal();
+  const V = { "": overview, add: addView, inventory: inventoryView, findings: findingsView, coverage: coverageView, migration: roadmapView, connections: connectionsView, export: reportsView, activity: activityView, settings: settingsView, asset: () => assetView(decodeURIComponent(b || "")), job: () => jobView(b) };
+  await guard(() => (V[k] || overview)());
+}
+window.addEventListener("hashchange", route);
+// Jobs run on the server, so leaving a page never stops them. This shows any that are still going (or waiting for an answer) on every page.
+async function watchJobs() {
+  try {
+    const live = (await api("/api/jobs")).jobs.filter((j) => j.status === "running" || j.status === "waiting_input");
+    $("#running").replaceChildren(...live.map((j) => h("button", { class: "runjob", onclick: () => go("#/job/" + j.id) },
+      j.status === "waiting_input" ? "Needs your answer: open the run" : "Running in the background: open the run")));
+  } catch (e) { /* offline or restarting: try again on the next tick */ }
+}
+setInterval(watchJobs, 3000); watchJobs();
+
+// ------------------------------------------------------------------------------------------------------------ shared widgets
+const SCANNABLE = new Set(["domain", "subdomain", "ip_address", "ip_range", "endpoint", "server", "vm", "web_server", "load_balancer", "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "service"]);
+function meters(obj, order, color) {
+  const keys = (order || Object.keys(obj)).filter((k) => obj[k]), mx = Math.max(1, ...keys.map((k) => obj[k]));
+  if (!keys.length) return h("p", { class: "muted" }, "Nothing yet.");
+  return h("div", {}, keys.map((k) => h("div", { class: "meter" }, h("div", { class: "l" }, badge(k)), h("div", { class: "t" }, h("i", { style: `width:${(obj[k] / mx) * 100}%` })), h("div", { class: "v" }, obj[k]))));
+}
+function table(head, rows, onclick, isSel) {
+  return h("table", {}, h("thead", {}, h("tr", {}, head.map((x) => h("th", {}, x)))), h("tbody", {}, rows.length ? rows.map((r) => h("tr", { class: (onclick ? "click" : "") + (isSel && isSel(r) ? " on" : ""), onclick: onclick ? () => onclick(r) : null }, r.cells.map((c) => h("td", {}, c)))) : h("tr", {}, h("td", { colspan: head.length, class: "n" }, "Nothing here yet."))));
+}
+const list = (items) => h("ul", { class: "tight" }, (items || []).map((x) => h("li", {}, x)));
+function spark(points, w = 260, hh = 46) {
+  const ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg");
+  s.setAttribute("viewBox", `0 0 ${w} ${hh}`); s.setAttribute("width", w); s.setAttribute("height", hh);
+  if (points.length < 2) { const t = document.createElementNS(ns, "text"); t.setAttribute("y", 24); t.setAttribute("fill", "currentColor"); t.textContent = "Needs two or more runs"; s.append(t); return s; }
+  const mx = Math.max(...points, 1), st = (w - 6) / (points.length - 1), p = document.createElementNS(ns, "polyline");
+  p.setAttribute("points", points.map((v, i) => `${3 + i * st},${hh - 4 - (v / mx) * (hh - 8)}`).join(" ")); p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor"); p.setAttribute("stroke-width", 2); s.append(p); return s;
+}
+const MLABEL = { "runtime.observation": "Running system not observed", "appliance.negotiation": "Live behaviour not tested", "cdn.origin_tls": "Origin side not checked", "cdn.origin_discovery": "Origins not fully identified", "cdn.edge_config": "Edge settings incomplete", "cdn.origin_probe": "Origin not probed", "artifact.parse": "File could not be read", "cloud.inventory": "Cloud inventory incomplete" };
+const mlabel = (m) => MLABEL[m] || cap(String(m).replace(/[._]/g, " "));
+// How to get an asset out of a "not assessed" state: what is missing -> what to do about it.
+function remedy(method) {
+  const m = String(method);
+  if (/origin/.test(m)) return { text: "Probe the origin address directly", act: "assess-origin" };
+  if (/runtime|tls|network|negotiation|handshake|ssh/.test(m)) return { text: "Probe it over the network (needs your authorisation)", act: "assess" };
+  if (/^cloud\./.test(m)) return { text: "Connect the cloud account or import an export", act: "route", to: "#/connections" };
+  if (/^k8s\./.test(m)) return { text: "Connect the cluster or import an export", act: "route", to: "#/connections" };
+  if (/cdn\./.test(m)) return { text: "Connect the CDN account", act: "route", to: "#/connections" };
+  return { text: "Add the missing data source", act: "route", to: "#/add" };
+}
+
+// ------------------------------------------------------------------------------------------------------------ assess dialog + jobs
+async function assessDialog(items) {
+  const conns = (await api("/api/connectors")).connectors.filter((c) => c.live && c.category === "cdn");
+  const creds = (await api("/api/credentials")).credentials;
+  const net = items.filter((a) => SCANNABLE.has(a.type));
+  const by = h("input", { type: "text", placeholder: "Ticket ID or approver name", value: lastAuth }), ok = h("input", { type: "checkbox" });
+  const ports = h("input", { type: "text", placeholder: "For example 443, 22. Leave empty to use 443." });
+  const noPorts = net.filter((a) => !a.ports), withPorts = net.filter((a) => a.ports);
+  const caps = await api("/api/capabilities"), L = (await api("/api/llm")).config, llmOk = L.enabled && L.has_key;
+  const ssh = h("input", { type: "checkbox", disabled: !caps.ssh }), llm = h("input", { type: "checkbox", disabled: !llmOk });
+  const start = h("button", { class: "pri" }, "Start");
+  const rows = [];
+  conns.forEach((c) => { const mine = creds.filter((x) => x.kind === c.kind); if (c.kind === "kubernetes" && mine.length) mine.forEach((x) => rows.push({ label: x.label, badge: true, body: { credential_ids: [x.id] }, box: h("input", { type: "checkbox" }) })); else rows.push({ label: c.label, badge: mine.length > 0, body: { connectors: [c.kind] }, box: h("input", { type: "checkbox" }) }); });
+  const gate = () => { start.disabled = net.length > 0 && !(by.value.trim() && ok.checked) && !rows.some((r) => r.box.checked) ? true : net.length > 0 && !(by.value.trim() && ok.checked); };
+  by.addEventListener("input", gate); ok.addEventListener("change", gate); gate();
+  start.addEventListener("click", () => guard(async () => {
+    lastAuth = by.value.trim();
+    const body = { asset_ids: items.map((a) => a.id), authorized_by: lastAuth, confirm_authorized: ok.checked, ssh: ssh.checked, llm_report: llm.checked, ports: ports.value.split(/[\s,]+/).map(Number).filter(Boolean), connectors: [], credential_ids: [] };
+    rows.filter((r) => r.box.checked).forEach((r) => { (r.body.connectors || []).forEach((k) => body.connectors.push(k)); (r.body.credential_ids || []).forEach((k) => body.credential_ids.push(k)); });
+    const j = await api("/api/jobs", { method: "POST", json: body });
+    go("#/job/" + j.id);
+  }));
+  modal(h("h2", {}, "Assess"),
+    net.length ? h("div", {}, h("p", {}, `Probe ${net.length} asset${net.length > 1 ? "s" : ""} over the network. This sends TLS and SSH handshakes only, with no logins and no application data.`),
+      h("p", { class: "small muted" }, net.slice(0, 6).map((a) => a.name + (a.ports ? " (port " + a.ports + ")" : "")).join(", ") + (net.length > 6 ? ` and ${net.length - 6} more` : "")),
+      h("label", {}, "Authorisation reference ", h("small", {}, "(required, written to the audit log)")), by,
+      noPorts.length ? [h("label", {}, `Ports for ${noPorts.length === net.length ? "these assets" : noPorts.slice(0, 3).map((a) => a.name).join(", ") + (noPorts.length > 3 ? " and others" : "")}`, h("small", {}, " (they have none saved; empty uses 443)")), ports] : h("p", { class: "help" }, "Each asset is probed only on the ports saved on it."),
+      withPorts.length && noPorts.length ? h("p", { class: "help" }, `${withPorts.length} asset${withPorts.length > 1 ? "s have" : " has"} ports saved and will be probed only on those.`) : null,
+      h("label", { class: "inl" }, ok, "I am authorised to test these targets"),
+      h("label", { class: "inl" }, ssh, h("span", {}, "Also log in over SSH, read-only, to inspect configuration files", h("div", { class: "help" }, caps.ssh ? "Without a login only what the server advertises can be seen. You will be asked for a username and a password or key for each host." : "Not available: this needs the paramiko library (pip install paramiko), then restart."))))
+      : h("p", { class: "muted" }, "None of the selected assets can be probed over the network."),
+    h("label", { class: "inl" }, llm, h("span", {}, "Write a plain-language report when this run finishes", h("div", { class: "help" }, llmOk ? `Sends a summary (counts, asset names, finding titles, priorities, coverage) to ${L.provider}.` : "Not set up. Choose a provider and key in Settings first."))),
+    rows.length ? h("div", {}, h("h3", {}, "Also refresh connected sources"), rows.map((r) => h("label", { class: "inl" }, r.box, h("span", {}, r.label, " ", r.badge ? badge("connected") : h("small", {}, "(you will be asked for a key)"))))) : null,
+    h("div", { class: "row", style: "margin-top:16px;justify-content:flex-end" }, h("div", { class: "fix" }, h("button", { onclick: closeModal }, "Cancel"), " ", start)));
+}
+async function startJob(body) { const j = await api("/api/jobs", { method: "POST", json: body }); go("#/job/" + j.id); }
+let actTab = "runs";
+async function activityView() {
+  const [jobs, ch] = await Promise.all([api("/api/jobs/history"), api("/api/changes")]);
+  const tabs = h("div", { class: "tabs" }), body = h("div", {});
+  const runs = () => jobs.jobs.length ? jobs.jobs.map((j) => h("details", {}, h("summary", {}, h("b", {}, fmtT(j.created)), "  ", badge(j.status), j.report ? " " : "", j.report ? badge("confirmed", "Report written") : null),
+    h("div", {}, (j.steps || []).map((x) => h("div", { class: "step" }, badge(x.status), h("div", {}, h("b", {}, x.label), x.detail ? h("div", { class: "muted small" }, x.detail) : null))), h("p", {}, h("a", { href: "#/job/" + j.id }, "Open this run"))))) : [h("div", { class: "card muted" }, "Nothing has run yet.")];
+  const WHAT = { deleted: "Deleted", archived: "Archived", status: "Status changed", replaced: "Key replaced", ingested: "Imported", created: "Created" };
+  const changes = () => ch.changes.length ? [table(["When", "What", "Item", "Who", "Detail"], ch.changes.map((e) => ({ cells: [fmtT(e.ts), WHAT[e.kind] || cap(e.kind), e.name || cap(e.entity), e.actor || "—", e.field ? `${cap(e.field)}: ${e.old || "—"} → ${e.new || "—"}` : (e.note || "")] })))] : [h("div", { class: "card muted" }, "No changes recorded yet.")];
+  const draw = () => { tabs.replaceChildren(...[["runs", "Assessments"], ["changes", "Changes"]].map(([k, l]) => h("button", { class: actTab === k ? "on" : "", onclick: () => { actTab = k; draw(); } }, l))); body.replaceChildren(...(actTab === "runs" ? runs() : changes())); };
+  page("Activity", "What ran, why anything failed or was skipped, and what was changed by people. Kept after you leave the page or restart.", null, tabs, body); draw();
+}
+async function jobView(id) {
+  const top = h("div", {}), promptBox = h("div", {}), rest = h("div", {}), body = h("div", {}, top, promptBox, rest);
+  page("Assessment", "Steps run one after another. If something is needed, it asks here and then carries on.", null, body);
+  const draw = async () => {
+    const j = await api("/api/jobs/" + id);
+    const active = j.status === "running" || j.status === "waiting_input";
+    // the question card is only rebuilt when the question changes, so typing and pasting are never interrupted
+    if (!j.prompt) promptBox.replaceChildren(); else if (promptBox.dataset.pid !== j.prompt.id) { promptBox.dataset.pid = j.prompt.id; promptBox.replaceChildren(promptCard(j)); }
+    top.replaceChildren(...[
+      h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("h2", { style: "margin:0" }, "Status: ", badge(j.status)), active ? h("div", { class: "fix" }, h("button", { onclick: () => guard(async () => { await api(`/api/jobs/${id}/cancel`, { method: "POST", json: {} }); }) }, "Cancel")) : null),
+        j.steps.map((s) => h("div", { class: "step" }, badge(s.status), h("div", {}, h("b", {}, s.label), s.detail ? h("div", { class: "muted small" }, s.detail) : null)))),
+      ].filter(Boolean));
+    rest.replaceChildren(...[
+      j.report ? h("div", { class: "card" }, h("h2", {}, "Plain-language report"), h("p", { class: "help" }, `Written by ${j.report.model} (${j.report.provider}). Sent: ${j.report.sent}. It rewrites the findings; it is not an assessment.`), md(j.report.text), h("p", {}, h("button", { onclick: () => navigator.clipboard.writeText(j.report.text).then(() => toast("Copied")) }, "Copy"))) : null,
+      !active ? h("div", { class: "card" }, h("p", {}, j.status === "done" ? "Finished. Anything skipped or failed stays visible as a gap." : "Stopped."), h("a", { href: "#/inventory" }, "Assets"), " · ", h("a", { href: "#/findings" }, "Findings"), " · ", h("a", { href: "#/coverage" }, "Coverage")) : null,
+      j.log.length ? h("details", {}, h("summary", {}, "Activity log"), h("div", {}, h("pre", { class: "small", style: "white-space:pre-wrap;margin:0" }, j.log.join("\n")))) : null].filter(Boolean));
+    if (!active) clearInterval(poller);
+  };
+  await draw();
+  poller = setInterval(() => guard(draw), 1200);
+}
+function fieldInput(f) {
+  if (f.options && f.options.length) return h("select", {}, f.options.map((o) => h("option", { value: o, selected: o === (f.default || f.options[0]) }, o)));
+  if (f.multiline) return h("textarea", { rows: 6, autocomplete: "off", spellcheck: "false", class: "mono" + (f.secret ? " mask" : ""), placeholder: f.help || "" });
+  return h("input", { type: f.secret ? "password" : "text", autocomplete: "off", value: f.default || "", placeholder: f.help || "" });
+}
+const fieldRow = (f, i) => [h("label", {}, f.label, f.required === false ? h("small", {}, " (optional)") : null), i, f.help && (f.default || (f.options || []).length) ? h("div", { class: "help" }, f.help) : null];
+function promptCard(j) {
+  const p = j.prompt, inputs = {};
+  const save = h("input", { type: "checkbox", checked: true }), conf = h("input", { type: "checkbox" });
+  const answer = (extra) => guard(async () => { await api(`/api/jobs/${j.id}/answer`, { method: "POST", json: { prompt_id: p.id, ...extra } }); });
+  const fields = p.fields.map((f) => { const i = fieldInput(f); inputs[f.name] = i; return fieldRow(f, i); });
+  const collect = () => Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.value]));
+  if (inputs.authorized_by && lastAuth) inputs.authorized_by.value = lastAuth;
+  return h("div", { class: "card", "data-prompt": p.id, style: "border-color:var(--acc)" }, h("h2", {}, p.title), p.error ? h("div", { class: "note err" }, p.error) : null, h("p", {}, p.why),
+    p.targets ? h("p", { class: "small" }, h("b", {}, "Targets: "), p.targets) : null, fields,
+    p.type === "credentials" && p.no_store ? h("p", { class: "help" }, "These values are used once, in memory, and are not stored.") : p.type === "credentials" ? h("label", { class: "inl" }, save, "Store this encrypted so I don't ask again (you can replace or delete it in Connections)") : h("label", { class: "inl" }, conf, p.confirm_label),
+    h("div", { class: "row", style: "margin-top:10px" }, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => answer({ values: collect(), save: save.checked, confirm: conf.checked }) }, "Continue"), " ", p.can_skip ? h("button", { onclick: () => answer({ skip: true }) }, "Skip this step") : null)));
+}
+
+// ------------------------------------------------------------------------------------------------------------ overview
+async function overview() {
+  const d = await api("/api/summary"), conns = (await api("/api/credentials")).credentials, hist = (await api("/api/jobs/history")).jobs.slice(0, 5);
+  const cov = d.coverage, open = Object.values(d.open_by_priority).reduce((a, b) => a + b, 0), notAss = (cov.not_assessed || 0) + (cov.inaccessible || 0) + (cov.unknown || 0);
+  const next = [];
+  if (!d.assets_total) next.push(["Add your first assets", "Upload files, paste a list, or connect a source.", h("button", { class: "pri", onclick: () => go("#/add") }, "Add assets")]);
+  const gapN = notAss + (cov.partially_assessed || 0);
+  if (gapN) next.push([`${gapN} asset${gapN > 1 ? "s are" : " is"} not fully checked`, "Open them to see what is missing and how to close it.", h("button", { onclick: () => go("#/inventory?coverage=gaps") }, "Review")]);
+  if (!conns.length) next.push(["Connect a CDN account", "Read-only keys, stored encrypted, to see what you can't probe from outside.", h("button", { onclick: () => go("#/connections") }, "Connect")]);
+  if ((d.open_by_priority.P1 || 0) + (d.open_by_priority.P0 || 0)) next.push([`${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0)} high-priority finding${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0) > 1 ? "s" : ""}`, "Start with these.", h("button", { onclick: () => go("#/findings?priority=P0,P1") }, "Open")]);
+  if (d.unassigned_open_findings) next.push([`${d.unassigned_open_findings} open finding${d.unassigned_open_findings > 1 ? "s have" : " has"} no owner`, "Assign them so they get fixed.", h("button", { onclick: () => go("#/findings") }, "Assign")]);
+  page("Overview", "Where your cryptography stands, how much of it was actually checked, and what to do next.", addBtn(),
+    h("div", { class: "tiles" }, [[d.assets_top_level, "Assets"], [open, "Open findings"], [cov.assessed || 0, "Fully assessed"], [notAss + (cov.partially_assessed || 0), "Not fully assessed"]].map(([n, l]) => h("div", { class: "tile" }, h("b", {}, n), h("span", {}, l)))),
+    next.length ? h("div", { class: "card" }, h("h2", {}, "What to do next"), next.slice(0, 4).map(([t, s, b]) => h("div", { class: "step" }, h("div", {}, h("b", {}, t), h("div", { class: "muted small" }, s)), b))) : null,
+    hist.length ? h("div", { class: "card" }, h("h2", {}, "Recent assessments"), hist.map((j) => { const bad = (j.steps || []).filter((x) => x.status === "failed" || x.status === "skipped"); return h("div", { class: "step" }, h("div", {}, h("a", { href: "#/job/" + j.id }, fmtT(j.created)), bad.length ? h("div", { class: "muted small" }, bad.map((x) => `${x.label}: ${cap(x.status)}${x.detail ? " — " + x.detail : ""}`).join(" · ")) : null), badge(j.status)); })) : null,
+    h("div", { class: "two" }, h("div", { class: "card" }, h("h2", {}, "Open findings by priority"), meters(d.open_by_priority, ["P0", "P1", "P2", "P3", "P4"])), h("div", { class: "card" }, h("h2", {}, "How much was actually checked"), meters(cov, ["assessed", "partially_assessed", "not_assessed", "inaccessible", "unknown"]))));
+}
+
+// ------------------------------------------------------------------------------------------------------------ add assets
+let lastAuth = "";
+let addTab = "ip";
+async function addView() {
+  const props = await api("/api/proposals");
+  const body = h("div", {}), tabs = h("div", { class: "tabs" });
+  const T = [["ip", "IP and port", () => hostsTab("ip")], ["domain", "Domain", () => hostsTab("domain")], ["ssh", "SSH", () => hostsTab("ssh")], ["cdn", "CDN", cdnTab]];
+  const draw = () => { tabs.replaceChildren(...T.map(([k, l]) => h("button", { class: addTab === k ? "on" : "", onclick: () => { addTab = k; draw(); } }, l))); body.replaceChildren(T.find((t) => t[0] === addTab)[2]()); };
+  page("Add assets", "Everything you add keeps its source. Added assets stay not assessed until you assess them.", null,
+    props.pending.length ? h("div", {}, h("h2", {}, "Waiting for your confirmation"), props.pending.map((p) => proposalCard(p))) : null, tabs, body,
+    null);
+  draw();
+}
+
+function hostsTab(kind) {
+  const L = { ip: ["IP addresses", "One per line. Ranges such as 10.0.0.0/24 work too.", "192.0.2.10\n192.0.2.11:8443\n198.51.100.0/24"], domain: ["Domains", "One per line, for example example.com.", "example.com\napi.example.com"], ssh: ["SSH servers", "One host name or IP per line.", "192.0.2.10\nserver.example.com"] }[kind];
+  const ta = h("textarea", { rows: 6, placeholder: L[2] }), ports = h("input", { type: "text", placeholder: kind === "ssh" ? "22" : "443, 8443", value: kind === "ssh" ? "22" : "" }), out = h("div", {});
+  const sub = kind === "domain" ? h("input", { type: "checkbox" }) : null;
+  const go1 = () => guard(async () => {
+    const pp = ports.value.replace(/\s+/g, "");
+    let names = ta.value.split(/\n/).map((x) => x.trim()).filter(Boolean), notes = [];
+    if (sub && sub.checked) {
+      for (const d of [...names]) {
+        try { const r = await api("/api/subdomains", { method: "POST", json: { domain: d } }); names.push(...r.names); notes.push(`${d}: ${r.names.length} subdomain${r.names.length === 1 ? "" : "s"} found`); }
+        catch (e) { notes.push(`${d}: ${e.message || e}`); }
+      }
+    }
+    names = [...new Set(names)];
+    if (!names.length) return toast("Enter at least one value", true);
+    const text = names.map((n) => (pp && !/:\d/.test(n.replace(/^https?:\/\//, "")) ? `${n}:${pp}` : n)).join("\n");
+    const r = await api("/api/assets/bulk-text", { method: "POST", json: { text } });
+    out.replaceChildren(h("div", { class: "note ok" }, `Added ${r.result.declared} new (${r.result.already_known} already known). `, h("a", { href: "#/inventory" }, "Go to Assets"), kind === "ssh" ? " and choose Assess, with SSH ticked, to log in." : " to assess them."),
+      notes.length ? h("div", { class: "note" }, notes.join(" · "), sub ? h("div", { class: "help" }, "Subdomains come from public certificate logs, so only names that ever had a logged certificate appear. The list is never complete.") : null) : null);
+    ta.value = "";
+  });
+  return h("div", { class: "card" }, h("label", {}, L[0], h("br"), h("small", {}, L[1])), ta,
+    h("label", {}, kind === "ssh" ? "SSH port" : "Ports ", h("small", {}, kind === "ssh" ? " (default 22)" : " (optional: with none, 443 is used when you assess)")), ports,
+    sub ? h("label", { class: "inl" }, sub, h("span", {}, "Also add subdomains", h("div", { class: "help" }, "Looked up from public certificate logs. Nothing is sent to your domain."))) : null,
+    kind === "ssh" ? h("p", { class: "help" }, "The login (username and password or key) is asked for when you assess, and is never stored unless you choose to.") : null,
+    h("p", {}, h("button", { class: "pri", onclick: go1 }, "Add")), out);
+}
+function cdnTab() {
+  const out = h("div", {}), sel = h("select", {}, [["arvancloud", "ArvanCloud"], ["cloudflare", "Cloudflare"], ["sotoon", "Sotoon"]].map(([v, l]) => h("option", { value: v }, l)));
+  const draw = () => guard(async () => {
+    const c = await api("/api/connectors"), k = c.connectors.find((x) => x.kind === sel.value), have = c.credentials.find((x) => x.kind === sel.value);
+    out.replaceChildren(h("p", { class: "muted" }, k.description),
+      k.live ? h("div", { class: "fix" }, have ? [h("button", { class: "pri", onclick: () => startJob({ connectors: [k.kind] }) }, "Fetch now"), h("button", { onclick: () => connectDialog(k, have) }, "Replace key")] : h("button", { class: "pri", onclick: () => connectDialog(k, null) }, "Connect with an API key"))
+        : [h("p", {}, "There is no public API documentation to build a live connection from, so upload the zone export instead."), uploadTab()]);
+  });
+  sel.addEventListener("change", draw); draw();
+  return h("div", { class: "card" }, h("label", {}, "CDN provider"), sel, out);
+}
+function uploadTab() {
+  const out = h("div", {}), inp = h("input", { type: "file", multiple: true, style: "display:none" });
+  const send = async (files) => { for (const f of files) await guard(async () => { out.prepend(proposalCard(await api("/api/upload", { method: "POST", raw: f, filename: f.name }))); }); };
+  const dz = h("div", { class: "drop", onclick: () => inp.click() }, h("b", {}, "Drop files here, or click to choose"), h("div", { style: "margin-top:6px" }, "Host lists, CSV inventories, certificates, server and firewall configs, CDN and cloud exports, SBOMs, Kubernetes output, archives."));
+  dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("over"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+  dz.addEventListener("drop", (e) => { e.preventDefault(); dz.classList.remove("over"); send([...e.dataTransfer.files]); });
+  inp.addEventListener("change", () => { send([...inp.files]); inp.value = ""; });
+  return h("div", {}, dz, inp, h("div", { style: "margin-top:16px" }, out));
+}
+function proposalCard(p) {
+  const box = h("div", { class: "card" }), chosen = p.candidates.find((c) => c.id === p.chosen);
+  const run = (choice, type) => guard(async () => {
+    const r = await api(`/api/proposals/${p.id}/confirm`, { method: "POST", json: { choice, type } });
+    const res = r.result, n = res.assets ?? res.declared;
+    box.replaceChildren(h("b", {}, p.artifact.filename), h("div", { class: "note ok" }, res.note || `Imported${n != null ? ": " + n + " asset" + (n === 1 ? "" : "s") : ""}${res.findings != null ? ", " + res.findings + " finding" + (res.findings === 1 ? "" : "s") : ""}.`), h("a", { href: "#/inventory" }, "View assets"), " · ", h("a", { href: "#/findings" }, "View findings"));
+  });
+  const head = h("div", {}, h("b", {}, p.artifact.filename), " ", h("span", { class: "muted small" }, `${(p.artifact.size / 1024).toFixed(1)} KB`));
+  if (p.needs_confirmation) {
+    let sel = null;
+    box.append(head, h("div", { class: "note warn" }, p.question?.text || "Please confirm what this is."), (p.question?.options || []).map((o) => h("label", { class: "inl" }, h("input", { type: "radio", name: "q" + p.id, onchange: () => (sel = o.id) }), h("span", {}, o.label, o.hint ? h("div", { class: "help" }, o.hint) : null))), p.extra?.error ? h("div", { class: "note err" }, p.extra.error) : null,
+      h("button", { class: "pri", onclick: () => (sel ? run(sel) : toast("Choose one option", true)) }, "Confirm and import"));
+  } else {
+    const types = ["", "web_server", "load_balancer", "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "server", "database", "certificate", "config_file"];
+    const ty = h("select", {}, types.map((t) => h("option", { value: t }, t ? "Change type to " + cap(t).toLowerCase() : "Type: " + cap(chosen.wtype || "detected automatically"))));
+    box.append(head, h("p", {}, "Looks like: ", h("b", {}, chosen.label), " ", badge(chosen.conf >= 0.9 ? "confirmed" : "inferred", Math.round(chosen.conf * 100) + "% sure")), h("div", { class: "help" }, chosen.reason),
+      h("div", { class: "row", style: "margin-top:12px" }, ty, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => run(chosen.id, ty.value) }, "Import"), " ", h("button", { onclick: () => run("ignore") }, "Keep as evidence only"))));
+  }
+  return box;
+}
+function pasteTab() {
+  const ta = h("textarea", { rows: 9, placeholder: "example.com\nwww.example.com\n192.0.2.10\n192.0.2.0/24\nhttps://api.example.com/v1\nexample.com:443,8443" }), out = h("div", {});
+  return h("div", { class: "card" }, h("label", {}, "One host, domain, IP, range or URL per line", h("br"), h("small", {}, "The type is worked out from each value. Add ports after a colon (example.com:443,8443): the same host with several ports stays one asset.")), ta,
+    h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/assets/bulk-text", { method: "POST", json: { text: ta.value } }); out.replaceChildren(h("div", { class: "note ok" }, `Added ${r.result.declared} new (${r.result.already_known} already known). `, h("a", { href: "#/inventory" }, "Assess them"), ".")); ta.value = ""; }) }, "Add")), out);
+}
+function oneTab() {
+  const f = { name: h("input", { type: "text" }), type: h("select", {}, h("option", { value: "" }, "Work it out from the name")), owner: h("input", { type: "text" }), team: h("input", { type: "text" }), crit: h("select", {}, ["", "low", "medium", "high", "critical"].map((x) => h("option", { value: x }, x ? cap(x) : "Not set"))), ports: h("input", { type: "text", placeholder: "443, 8443" }) };
+  api("/api/types").then((r) => r.types.forEach((t) => f.type.append(h("option", { value: t.id }, `${t.label}`))));
+  const out = h("div", {});
+  return h("div", { class: "card" }, h("label", {}, "Name or address"), f.name, h("label", {}, "Type"), f.type, h("label", {}, "Ports ", h("small", {}, "(optional, for hosts and IPs: 443, 8443)")), f.ports, h("div", { class: "row" }, h("div", {}, h("label", {}, "Owner"), f.owner), h("div", {}, h("label", {}, "Team"), f.team), h("div", {}, h("label", {}, "Business criticality"), f.crit)),
+    h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/assets", { method: "POST", json: { name: f.name.value, type: f.type.value, owner: f.owner.value, team: f.team.value, criticality: f.crit.value, attrs: f.ports.value.trim() ? { ports: f.ports.value } : {} } }); out.replaceChildren(h("div", { class: "note ok" }, `Added as ${cap(r.type).toLowerCase()}${r.ports ? " with ports " + r.ports : ""} (${r.classification}: ${r.reason}). `, h("a", { href: "#/asset/" + enc(r.id) }, "Open")), needsCard(r.needs, SCANNABLE.has(r.type) ? "Next: select it under Assets and choose Assess." : "")); f.name.value = ""; f.ports.value = ""; }) }, "Add asset")), out);
+}
+
+// ------------------------------------------------------------------------------------------------------------ assets
+function needsCard(needs, extra) {
+  if (!needs || !needs.length) return extra ? h("div", { class: "note" }, extra) : null;
+  const slot = h("div", {});
+  return h("div", { class: "note warn" }, h("b", {}, "Nothing can be assessed yet. This asset needs data:"),
+    h("ul", { class: "tight" }, needs.map((n) => h("li", {}, n.text, " ", n.to === "connections" ? h("a", { href: "#/connections" }, "Connect") : h("a", { href: "#", onclick: (e) => { e.preventDefault(); slot.replaceChildren(uploadTab()); } }, "Upload here")))), slot, extra ? h("div", {}, extra) : null);
+}
+const COV = ["assessed", "partially_assessed", "not_assessed", "inaccessible", "unknown"];
+async function inventoryView() {
+  const pre = Object.fromEntries(new URLSearchParams((location.hash.split("?")[1] || "")));
+  const types = (await api("/api/types")).types.filter((t) => t.assets);
+  const f = { q: h("input", { type: "text", placeholder: "Search assets" }), type: h("select", {}, h("option", { value: "" }, "All types"), types.map((t) => h("option", { value: t.id }, `${t.label} (${t.assets})`))), cov: h("select", {}, h("option", { value: "" }, "Any coverage"), h("option", { value: "gaps", selected: pre.coverage === "gaps" }, "Not fully checked"), COV.map((c) => h("option", { value: c, selected: pre.coverage === c }, cap(c)))) };
+  const holder = h("div", {}), selbar = h("div", {}), picked = new Map(); let last = [];
+  const kids = h("input", { type: "checkbox" });
+  const drawSel = () => selbar.replaceChildren(picked.size ? h("div", { class: "sel" }, h("b", {}, `${picked.size} selected`), h("button", { class: "pri", onclick: () => assessDialog([...picked.values()]) }, "Assess…"),
+    h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${picked.size} asset${picked.size > 1 ? "s" : ""}, their ports and findings? This cannot be undone.`)) return; const r = await api("/api/assets/bulk-delete", { method: "POST", json: { ids: [...picked.keys()] } }); toast(r.deleted + " deleted"); picked.clear(); load(); }) }, "Delete…"), h("button", { onclick: () => { picked.clear(); load(); } }, "Clear")) : "");
+  const load = () => guard(async () => {
+    const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, children: kids.checked ? "1" : "" })); last = d.items;
+    holder.replaceChildren(table(["", "Name", "Type", "Coverage", "Open findings", "Owner"], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }), h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—"] })), (r) => go("#/asset/" + enc(r.id))));
+    drawSel();
+  });
+  [f.q].forEach((e) => e.addEventListener("input", load)); [f.type, f.cov, kids].forEach((e) => e.addEventListener("change", load));
+  page("Assets", "Everything discovered or declared, with how much of it was actually checked.", addBtn(),
+    h("div", { class: "bar" }, f.q, f.type, f.cov, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" }), h("button", { onclick: () => { last.filter((a) => a.coverage === "not_assessed" && SCANNABLE.has(a.type)).forEach((a) => picked.set(a.id, a)); load(); } }, "Select unchecked")), selbar, holder);
+  load();
+}
+async function assetView(id) {
+  const a = await api("/api/assets/" + enc(id)), types = (await api("/api/types")).types, reload = () => assetView(id);
+  const open = a.findings.filter((f) => ["open", "triaged", "in_progress"].includes(f.status));
+  const sel = h("select", { onchange: (e) => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { type: e.target.value } }); toast("Type changed"); reload(); }) }, types.map((t) => h("option", { value: t.id, selected: t.id === a.type }, t.label)));
+  const m = { owner: h("input", { type: "text", value: a.owner || "" }), team: h("input", { type: "text", value: a.team || "" }), criticality: h("select", {}, ["", "low", "medium", "high", "critical"].map((x) => h("option", { value: x, selected: x === (a.criticality || "") }, x ? cap(x) : "Not set"))), exposure: h("select", {}, ["unknown", "external", "internal"].map((x) => h("option", { value: x, selected: x === a.exposure }, cap(x)))) };
+  const gaps = a.visibility_gaps || [], missing = a.coverage_detail.missing_methods || [], probs = a.coverage_records.filter((c) => c.result !== "success");
+  const fixes = [...new Map([...missing, ...probs.map((p) => p.method)].map((mth) => [remedy(mth).text, remedy(mth)])).values()];
+  const fields = a.fields.map((fv) => { const inp = h("input", { type: "text", value: fv.value == null ? "" : typeof fv.value === "object" ? JSON.stringify(fv.value) : fv.value }); const setf = (state) => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { fields: { [fv.name]: { value: state === "not_applicable" ? null : inp.value, state } } } }); toast("Saved"); reload(); }); return { cells: [fv.label || cap(fv.name), badge(fv.state), inp, h("span", { class: "noprint" }, h("button", { class: "lnk", onclick: () => setf("confirmed") }, "Confirm"), h("button", { class: "lnk", onclick: () => setf("not_applicable") }, "Not applicable"))] }; });
+  page(a.name, `${cap(a.type)} · ${a.class_state === "confirmed" ? "type confirmed" : "type inferred"}${a.class_reason ? " (" + a.class_reason + ")" : ""}`, h("div", { class: "fix" }, SCANNABLE.has(a.type) ? h("button", { class: "pri", onclick: () => assessDialog([a]) }, "Assess…") : null, h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${a.name}${a.children?.length ? " and its " + a.children.length + " sub-items" : ""}, with their findings? This cannot be undone.`)) return; await api("/api/assets/" + enc(id), { method: "DELETE" }); toast("Deleted"); go("#/inventory"); }) }, "Delete")),
+    h("p", {}, h("a", { href: "#/inventory" }, "← Assets")), needsCard(a.needs),
+    h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("div", {}, "Coverage ", badge(a.coverage_status)), h("div", {}, `${open.length} open finding${open.length === 1 ? "" : "s"}`), h("div", {}, "Last assessed ", fmtT(a.last_assessed))), h("p", { class: "muted", style: "margin-bottom:0" }, a.statement)),
+    fixes.length ? h("div", { class: "card" }, h("h2", {}, "To check more of this asset"), fixes.map((r) => h("div", { class: "step" }, h("div", {}, r.text), r.act === "route" ? h("button", { onclick: () => go(r.to) }, "Go") : r.act === "assess" ? h("button", { onclick: () => assessDialog([a]) }, "Assess…") : null))) : null,
+    a.children?.length ? h("details", {}, h("summary", {}, `Ports and sub-items (${a.children.length})`), h("div", {}, table(["Name", "Type", "Coverage"], a.children.map((c) => ({ id: c.id, cells: [c.name, cap(c.type), badge(c.coverage)] })), (r) => go("#/asset/" + enc(r.id))))) : null,
+    h("details", {}, h("summary", {}, `Findings (${a.findings.length})`, a.findings.length ? h("a", { href: "#/findings?asset=" + enc(id), style: "margin-left:12px;font-weight:400", onclick: (e) => e.stopPropagation() }, "Open in Findings") : null), h("div", {}, table(["Priority", "Finding", "Status"], a.findings.map((f) => ({ id: f.id, cells: [badge(f.priority), f.title, badge(f.status)] })), (r) => go("#/findings/" + r.id)))),
+    gaps.length ? h("details", {}, h("summary", {}, `What could not be seen (${gaps.length})`), h("div", {}, table(["Scope", "Gap", "Why it matters"], gaps.map((g) => ({ cells: [g.scope, g.gap, g.impact] }))))) : null,
+    h("details", {}, h("summary", {}, "What was checked"), h("div", {}, table(["Check", "Result", "Detail"], a.coverage_records.map((c) => ({ cells: [mlabel(c.method) + (c.scope ? " (" + c.scope + ")" : ""), badge(c.result), c.reason] })).concat(missing.map((x) => ({ cells: [mlabel(x), badge("not_assessed"), "Required for this type, not run"] })))))),
+    h("details", {}, h("summary", {}, "Details and ownership"), h("div", {}, h("div", { class: "row" }, h("div", {}, h("label", {}, "Type"), sel), h("div", {}, h("label", {}, "Owner"), m.owner), h("div", {}, h("label", {}, "Team"), m.team), h("div", {}, h("label", {}, "Criticality"), m.criticality), h("div", {}, h("label", {}, "Exposure"), m.exposure)),
+      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { owner: m.owner.value, team: m.team.value, criticality: m.criticality.value, exposure: m.exposure.value } }); toast("Saved"); reload(); }) }, "Save")),
+      h("h3", {}, "Fields (confirmed, inferred, missing or not applicable)"), table(["Field", "State", "Value", ""], fields))),
+    h("details", {}, h("summary", {}, `Relationships (${a.relationships.length})`), h("div", {}, table(["From", "Relation", "To"], a.relationships.map((r) => ({ id: r.from === id ? r.to : r.from, cells: [r.from_name, cap(r.kind), r.to_name] })), (r) => go("#/asset/" + enc(r.id))))));
+}
+
+// ------------------------------------------------------------------------------------------------------------ findings
+const STATUSES = ["open", "triaged", "in_progress", "mitigated", "resolved", "accepted_risk", "false_positive"];
+async function findingsView() {
+  const pre = Object.fromEntries(new URLSearchParams((location.hash.split("?")[1] || "")));
+  const owners = await api("/api/owners");
+  const f = { q: h("input", { type: "text", placeholder: "Search findings" }), st: h("select", {}, h("option", { value: "" }, "Active"), STATUSES.map((s) => h("option", { value: s }, cap(s)))), pr: h("select", {}, h("option", { value: pre.priority || "" }, pre.priority ? "Priority " + pre.priority.replace(",", " and ") : "Any priority"), ["P0", "P1", "P2", "P3", "P4"].map((s) => h("option", { value: s }, s))), tr: h("select", {}, h("option", { value: "" }, "Any track"), ["classical_hygiene", "quantum_migration", "visibility_gap", "informational", "needs_investigation"].map((s) => h("option", { value: s }, cap(s)))), ow: h("input", { type: "text", placeholder: "Owner", list: "ol" }), tm: h("input", { type: "text", placeholder: "Team", list: "tl" }) };
+  const sel = new Set(), holder = h("div", {}), selbar = h("div", {});
+  const assets = (await api("/api/assets?limit=2000")).items, byName = new Map(assets.map((a) => [a.name, a.id]));
+  let assetId = pre.asset || "";
+  f.as = h("input", { type: "text", placeholder: "Asset", list: "al", value: assets.find((a) => a.id === assetId)?.name || "" });
+  f.as.addEventListener("input", () => { assetId = byName.get(f.as.value.trim()) || (f.as.value.trim() ? "none" : ""); load(); });
+  let openId = null;
+  const drawer = h("aside", { class: "drawer", style: "display:none", role: "dialog", "aria-label": "Finding details" });
+  const closeF = () => { openId = null; drawer.style.display = "none"; drawer.replaceChildren(); holder.classList.remove("shrunk"); };
+  const bulk = { st: h("select", {}, h("option", { value: "" }, "Set status…"), STATUSES.map((s) => h("option", { value: s }, cap(s)))), ow: h("input", { type: "text", placeholder: "Owner" }), tm: h("input", { type: "text", placeholder: "Team" }) };
+  const drawSel = () => selbar.replaceChildren(sel.size ? h("div", { class: "sel noprint" }, h("b", {}, `${sel.size} selected`), bulk.st, bulk.ow, bulk.tm, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/findings/bulk", { method: "POST", json: { ids: [...sel], status: bulk.st.value || null, owner: bulk.ow.value || null, team: bulk.tm.value || null } }); toast(r.updated + " updated"); sel.clear(); load(); }) }, "Apply")) : "");
+  const load = () => guard(async () => {
+    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, owner: f.ow.value, team: f.tm.value }));
+    const groups = new Map(); d.items.forEach((x) => { const g = groups.get(x.group_id) || { name: x.group_name, items: [] }; g.items.push(x); groups.set(x.group_id, g); });
+    const rank = (g) => Math.min(...g.items.map((x) => String(x.priority).charCodeAt(1) || 9));
+    const sorted = [...groups.entries()].sort((a, b) => rank(a[1]) - rank(b[1]) || a[1].name.localeCompare(b[1].name));
+    // findings that differ only in their last value ("SSH host-key algorithm advertised: a" / ": b") are one row
+    const mergeRows = (items) => { const m = new Map(); items.forEach((x) => { const k = x.title.lastIndexOf(": "), val = k > 0 ? x.title.slice(k + 2) : ""; const key = k > 0 && val.length < 60 ? [x.title.slice(0, k), x.priority, x.status].join("|") : x.id; const g = m.get(key) || { pre: k > 0 && val.length < 60 ? x.title.slice(0, k) : x.title, vals: [], items: [] }; g.items.push(x); if (val && k > 0 && val.length < 60) g.vals.push(val); m.set(key, g); }); return [...m.values()]; };
+    const row = (g) => { const x = g.items[0], ids = g.items.map((i) => i.id); return { id: x.id, ids, group: g, cells: [h("input", { type: "checkbox", checked: ids.every((i) => sel.has(i)), onclick: (e) => { e.stopPropagation(); ids.forEach((i) => (e.target.checked ? sel.add(i) : sel.delete(i))); drawSel(); } }), badge(x.priority), g.items.length > 1 && g.vals.length ? h("span", {}, g.pre + ": ", h("b", {}, [...new Set(g.vals)].join(", "))) : x.title, badge(x.status), [x.owner, x.team].filter(Boolean).join(" / ") || "—"] }; };
+    holder.replaceChildren(...(sorted.length ? sorted.map(([gid, g], gi) => {
+      const cards = new Map(); g.items.forEach((x) => cards.set(x.card, [...(cards.get(x.card) || []), x]));
+      const counts = {}; g.items.forEach((x) => (counts[x.priority] = (counts[x.priority] || 0) + 1));
+      return h("details", { class: "grp", open: !!assetId && sorted.length === 1 || (openId && g.items.some((x) => x.id === openId)) }, h("summary", {}, h("b", {}, g.name), "  ", Object.entries(counts).sort().map(([p, n]) => h("span", { style: "margin-right:6px" }, badge(p, `${p} · ${n}`))), h("a", { href: "#/asset/" + enc(gid), class: "small", style: "margin-left:8px;font-weight:400", onclick: (e) => e.stopPropagation() }, "Open asset")),
+        h("div", {}, [...cards.entries()].map(([name, items]) => h("details", { class: "sub", open: !!openId && items.some((x) => x.id === openId) }, h("summary", {}, name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural(items.length, "finding")}`)), table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row), (r) => (openId === r.id ? closeF() : openF(r.id, r.group.items)), (r) => r.group.items.some((i) => i.id === openId))))));
+    }) : [h("div", { class: "card muted" }, "No findings match.")]));
+    drawSel();
+  });
+  const openF = (id, same) => guard(async () => { openId = id; drawer.style.display = "block"; holder.classList.add("shrunk");
+    const others = (same || []).length > 1 ? h("div", { class: "note" }, h("b", {}, `${same.length} values grouped here: `), same.map((x) => h("a", { href: "#", style: "margin-right:10px;" + (x.id === id ? "font-weight:700" : ""), onclick: (e) => { e.preventDefault(); openF(x.id, same); } }, x.title.slice(x.title.lastIndexOf(": ") + 2)))) : null;
+    drawer.replaceChildren(h("button", { class: "x", "aria-label": "Close", onclick: closeF }, "×"), ...(others ? [others] : []), findingPanel(await api("/api/findings/" + id), load, drawer)); load(); });
+  const onKey = (e) => { if (e.key === "Escape" && openId) closeF(); };
+  document.removeEventListener("keydown", window.__fk); window.__fk = onKey; document.addEventListener("keydown", onKey);
+  [f.q, f.ow, f.tm].forEach((e) => e.addEventListener("input", load)); [f.st, f.pr, f.tr].forEach((e) => e.addEventListener("change", load));
+  page("Findings", "Each finding is tied to an asset, its evidence, when it was observed, how it was found and how sure we are.", null,
+    h("datalist", { id: "al" }, assets.map((a) => h("option", { value: a.name }))), h("datalist", { id: "ol" }, owners.owners.map((o) => h("option", { value: o }))), h("datalist", { id: "tl" }, owners.teams.map((o) => h("option", { value: o }))),
+    h("div", { class: "bar" }, f.q, f.as, f.st, f.pr, h("details", { style: "border:0;margin:0;background:none" }, h("summary", { style: "padding:7px 4px" }, "More filters"), h("div", { style: "display:flex;gap:8px;padding:6px 0" }, f.tr, f.ow, f.tm))), selbar,
+    holder, drawer);
+  load();
+  const m = (location.hash.match(/findings\/([\w.:-]+)/) || [])[1]; if (m) openF(m);
+}
+function findingPanel(d, reload, host) {
+  const w = d.workflow, fi = d.finding, why = d.why_flagged;
+  const st = h("select", {}, STATUSES.map((s) => h("option", { value: s, selected: s === w.status }, cap(s))));
+  const ow = h("input", { type: "text", value: w.owner || "", placeholder: "Owner" }), tm = h("input", { type: "text", value: w.team || "", placeholder: "Team" }), note = h("textarea", { rows: 2, placeholder: "Add a note (kept in the history)" });
+  return h("div", {}, h("h2", {}, fi.title), h("div", {}, badge(fi.priority?.tier || fi.priority), " ", badge(w.status), " ", h("a", { href: "#/asset/" + enc(fi.asset_id) }, d.asset?.name || "Asset")),
+    h("h3", {}, "Why it was flagged"), list(why.why), h("h3", {}, "What is known"), list(why.known), h("h3", {}, "What is uncertain"), list(why.uncertain), h("h3", {}, "Recommended"), list(why.recommended),
+    h("p", { class: "help" }, `Evidence: ${cap(fi.evidence_quality)} · found by ${(fi.methods || []).join(", ")} · first seen ${fmtT(w.first_seen)} · last observed ${fmtT(w.last_seen)}`),
+    h("h3", {}, "Track this finding"), h("div", { class: "row" }, st, ow, tm), h("div", { style: "margin-top:8px" }, note),
+    h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/findings/" + fi.id, { method: "PATCH", json: { status: st.value, owner: ow.value, team: tm.value, note: note.value || null } }); toast("Saved"); reload(); host.replaceChildren(h("button", { class: "x", "aria-label": "Close", onclick: () => { host.style.display = "none"; host.replaceChildren(); } }, "×"), findingPanel(await api("/api/findings/" + fi.id), reload, host)); }) }, "Save")),
+    h("p", { class: "help" }, "Changes to this finding are listed under Activity."));
+}
+
+// ------------------------------------------------------------------------------------------------------------ coverage
+async function coverageView() {
+  const c = await api("/api/coverage");
+  const groups = [["Network and runtime", /runtime|tls|network|negotiation|handshake|ssh|origin/], ["Cloud, CDN and clusters", /cloud|cdn|k8s/], ["Files and code", /./]];
+  page("Coverage", c.confidence_note, null,
+    h("div", { class: "tiles" }, Object.entries(c.summary).slice(0, 4).map(([k, v]) => h("div", { class: "tile" }, h("b", {}, v), h("span", {}, cap(k))))),
+    h("div", { class: "card" }, h("h2", {}, "Assets that are not fully checked"), c.gaps.length ? table(["Asset", "Status", "What is missing", "How to close it"], c.gaps.map((g) => { const ms = [...new Set([...g.missing_methods, ...g.problems.map((p) => p.method)])]; const rs = ms.length ? [...new Map(ms.map((m) => [remedy(m).text, remedy(m)])).values()] : [{ text: "Nothing has been observed yet", act: "assess" }]; const asset = { id: g.asset_id, name: g.asset, type: g.type };
+      return { id: g.asset_id, cells: [g.asset, badge(g.status), h("div", {}, ms.length ? ms.slice(0, 3).map((m) => h("div", { class: "small" }, mlabel(m))) : h("div", { class: "small muted" }, "Declared only"), ms.length > 3 ? h("div", { class: "small muted" }, `and ${ms.length - 3} more`) : null),
+        h("div", {}, rs.slice(0, 2).map((r) => h("div", { class: "small", style: "margin-bottom:4px" }, r.text, " ", r.act === "assess" && (SCANNABLE.has(g.type) || /^origin:/.test(g.asset)) ? h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); assessDialog([asset]); } }, "Assess…") : r.act === "route" ? h("a", { href: r.to, onclick: (e) => e.stopPropagation() }, "Go") : null)))] }; }), (r) => go("#/asset/" + enc(r.id))) : h("p", { class: "muted" }, "Every asset is fully checked.")),
+    h("details", {}, h("summary", {}, "What this tool cannot see at all"), h("div", {}, h("p", { class: "help" }, "These are limits of the approach, not of a particular asset. Anything here that matters to you needs another tool alongside this one."), list(c.blind_spots.map((b) => b.description)))));
+}
+
+// ------------------------------------------------------------------------------------------------------------ roadmap
+async function roadmapView() {
+  const m = await api("/api/migration"), s = await api("/api/summary");
+  const PLAIN = { 0: "Fix weak classical settings first (old protocols, short keys, broken hashes). These are risky today, with or without quantum computers.", 1: "Close the blind spots: assets that could not be checked, so nothing can be said about them yet.",
+    2: "Protect data that must stay secret for years: move key exchange to hybrid post-quantum methods, starting with the longest-lived data.", 3: "Plan signature and certificate changes (these take the longest to roll out).",
+    4: "Items blocked by a vendor, a code change or a stack upgrade: raise them with the owners early.", 5: "Items nobody could identify yet: investigate what they are.", 6: "Keep checking: run assessments regularly and watch for regressions." };
+  const active = m.phases;
+  const pts = s.trend.map((t) => Object.values(t.open_by_priority || {}).reduce((a, b) => a + b, 0));
+  const none = !m.phases.some((p) => p.total);
+  page("Roadmap", "A suggested order for moving to post-quantum cryptography, built from your own findings. Each step shows how many findings belong to it and how many are done.", null,
+    none ? h("div", { class: "card muted" }, "Nothing to plan yet. Assess some assets first: the steps below fill in from what is found.") : null,
+    active.map((p, i) => h("details", { class: p.total ? "" : "idle" }, h("summary", { class: "plain" }, `${i + 1}. ${cap(p.name)}`, h("span", { class: "muted" }, p.total ? `  ·  ${p.done} of ${p.total} done` : "  ·  nothing found yet")),
+      h("div", {}, h("p", {}, PLAIN[p.phase] || ""), p.progress_pct != null ? h("div", { class: "meter" }, h("div", { class: "t" }, h("i", { style: `width:${p.progress_pct}%` }))) : null,
+        p.assets?.length ? table(["Asset", "Why"], p.assets.slice(0, 20).map((a) => ({ id: a.id, cells: [a.name, a.why] })), (r) => go("#/asset/" + enc(r.id))) : null,
+        h("details", {}, h("summary", {}, "Before you start and how to verify"), h("div", { class: "two" }, h("div", {}, h("h3", {}, "Before you start"), list(p.dependencies)), h("div", {}, h("h3", {}, "How to verify"), list(p.verification))))))),
+    pts.length >= 2 ? h("div", { class: "card" }, h("h2", {}, "Open findings over time"), spark(pts)) : null,
+    h("details", {}, h("summary", {}, "How to read this roadmap"), h("div", {}, h("p", {}, m.statement), h("h3", {}, "What it will never tell you to do"), list(m.never))));
+}
+
+// ------------------------------------------------------------------------------------------------------------ connections
+async function connectionsView() {
+  const [c, s] = await Promise.all([api("/api/connectors"), api("/api/sources")]);
+  const GROUPS = [["CDN", "cdn"]];
+  const vault = c.vault_mode === "passphrase" ? "Keys are encrypted with a key derived from your passphrase (not stored on disk)." : "Keys are encrypted with a key file in your data folder. Start with --passphrase-env for stronger protection.";
+  const row = (k) => {
+    const mine = c.credentials.filter((x) => x.kind === k.kind), have = mine[0];
+    const actions = h("div", { class: "fix", style: "display:flex;gap:8px;flex-wrap:wrap" });
+    if (k.kind === "kubernetes") {
+      const wrap = h("div", { style: "width:100%" });
+      mine.forEach((x) => wrap.append(h("div", { class: "step" }, h("div", {}, h("b", {}, x.label), h("div", { class: "help" }, `Updated ${fmtT(x.updated)} · last used ${fmtT(x.last_used)}`)), h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => guard(() => startJob({ credential_ids: [x.id] })) }, "Refresh"), h("button", { onclick: () => connectDialog(k, x) }, "Replace token"), h("button", { class: "dng", onclick: () => guard(async () => { if (confirm("Delete the stored token for this cluster?")) { await api("/api/credentials/" + x.id, { method: "DELETE" }); toast("Deleted"); connectionsView(); } }) }, "Remove")))));
+      wrap.append(h("div", { style: "margin-top:8px" }, h("button", { class: mine.length ? "" : "pri", onclick: () => connectDialog(k, null) }, "Add a cluster"), " ", h("button", { class: "lnk", onclick: (e) => { const sl = e.target.closest(".conn").querySelector(".imp"); sl.firstChild ? sl.replaceChildren() : sl.replaceChildren(uploadTab()); } }, "Import an export instead")), h("div", { class: "imp", style: "margin-top:10px" }));
+      return h("div", { class: "conn", style: "display:block" }, h("b", {}, k.label), " ", mine.length ? badge("connected", `${mine.length} stored`) : null, h("div", { class: "muted small", style: "margin-bottom:8px" }, k.description), wrap);
+    }
+    if (!k.live) actions.append(h("button", { onclick: () => go("#/add") }, "Import a file"));
+    else {
+      if (have) actions.append(h("button", { class: "pri", onclick: () => guard(() => startJob({ connectors: [k.kind] })) }, "Refresh"), h("button", { onclick: () => connectDialog(k, have) }, "Replace key"), h("button", { class: "dng", onclick: () => guard(async () => { if (confirm("Delete the stored key? This cannot be undone.")) { await api("/api/credentials/" + have.id, { method: "DELETE" }); toast("Key deleted"); connectionsView(); } }) }, "Remove"));
+      else actions.append(h("button", { class: "pri", onclick: () => connectDialog(k, null) }, "Connect"));
+      actions.append(h("button", { class: "lnk", onclick: (e) => { const sl = e.target.closest(".conn").querySelector(".imp"); sl.firstChild ? sl.replaceChildren() : sl.replaceChildren(uploadTab()); } }, "Import instead"));
+    }
+    return h("div", { class: "conn" }, h("div", {}, h("b", {}, k.label), " ", have ? badge("connected", "Key stored") : null, !k.live ? badge("unknown", "Import only") : null, h("div", { class: "muted small" }, k.description), have ? h("div", { class: "help" }, `Updated ${fmtT(have.updated)} · last used ${fmtT(have.last_used)}`) : null, h("div", { class: "imp", style: "margin-top:10px" })), actions);
+  };
+  page("Connections", "Read-only connections that fetch configuration for you. Keys are stored encrypted, never shown again, and you can replace or delete them at any time.", null,
+    h("div", { class: "note" }, vault), GROUPS.map(([t, key]) => c.connectors.some((k) => k.category === key) ? h("div", { class: "card" }, h("h2", {}, t), c.connectors.filter((k) => k.category === key).map(row)) : null),
+    h("details", {}, h("summary", {}, "History"), h("div", {}, table(["Source", "Last run", "Result"], s.sources.map((x) => ({ cells: [x.name, fmtT(x.last_run || x.created), x.last_status ? `${cap(x.last_status)} ${x.last_detail || ""}` : "Imported"] }))))));
+}
+function connectDialog(k, replacing) {
+  const inputs = {};
+  const fields = k.fields.map((f) => { const i = fieldInput(f); inputs[f.name] = i; return fieldRow(f, i); });
+  modal(h("h2", {}, replacing ? `Replace ${k.label} key` : `Connect ${k.label}`), h("p", { class: "muted" }, k.description), fields,
+    h("p", { class: "help" }, "The values are encrypted before they are stored and are never shown again."),
+    h("div", { class: "row", style: "margin-top:14px;justify-content:flex-end" }, h("div", { class: "fix" }, h("button", { onclick: closeModal }, "Cancel"), " ", h("button", { class: "pri", onclick: () => guard(async () => {
+      const vals = Object.fromEntries(Object.entries(inputs).map(([n, i]) => [n, i.value]).filter(([, v]) => v));
+      const miss = k.fields.filter((f) => f.required !== false && !vals[f.name]);
+      if (miss.length) return toast("Fill in: " + miss.map((f) => f.label).join(", "), true);
+      let cid = replacing?.id;
+      if (replacing) await api("/api/credentials/" + replacing.id, { method: "PUT", json: { fields: vals } });
+      else cid = (await api("/api/credentials", { method: "POST", json: { kind: k.kind, label: vals.name || k.label, fields: vals } })).id;
+      toast("Stored encrypted");
+      startJob(k.kind === "kubernetes" ? { credential_ids: [cid] } : { connectors: [k.kind] });
+    }) }, "Save and fetch"))));
+}
+
+// ------------------------------------------------------------------------------------------------------------ reports + settings
+async function reportsView() {
+  const reps = (await api("/api/llm")).reports || [];
+  const byDay = new Map(); reps.forEach((r) => { const d = (r.generated || "").slice(0, 10); byDay.set(d, [...(byDay.get(d) || []), r]); });
+  const G = [["Findings and assets", [["findings.csv", "Findings, with owner, team and status (CSV)"], ["inventory.csv", "Assets with readiness (CSV)"], ["coverage.csv", "Coverage (CSV)"], ["cmdb.csv", "CMDB import (CSV)"]]], ["Data and tooling", [["state.json", "Everything (JSON)"], ["roadmap.json", "Roadmap (JSON)"], ["sarif.json", "SARIF"], ["cbom.json", "CycloneDX CBOM"], ["siem.jsonl", "SIEM events (JSON lines)"], ["report.md", "Report (Markdown)"]]]];
+  page("Reports", "Built from the current state. Secrets are never included.", null,
+    G.map(([t, l]) => h("div", { class: "card" }, h("h2", {}, t), l.map(([f, n]) => h("div", { class: "step" }, h("div", {}, n), h("a", { href: "/api/export/" + f, download: f }, "Download"))))),
+    h("div", { class: "card" }, h("h2", {}, "Plain-language reports"), reps.length ? [...byDay.entries()].map(([day, list]) => h("div", {}, h("h3", {}, day), list.map((r) => h("details", {}, h("summary", {}, h("b", {}, `${(r.generated || "").slice(11, 16)} · ${r.scope || "All assets"}`), h("span", { class: "muted", style: "font-weight:400" }, `  ·  written by ${r.model}`)), h("div", {}, md(r.text), h("p", { class: "help" }, `Sent: ${r.sent}. It rewrites the findings; it is not an assessment.`), h("button", { onclick: () => navigator.clipboard.writeText(r.text).then(() => toast("Copied")) }, "Copy")))))) : h("p", { class: "muted" }, "None yet. Tick \"Write a plain-language report\" when you assess. Set up the provider in Settings.")),
+    h("div", { class: "card" }, h("h2", {}, "Printable report"), h("p", { class: "muted" }, "Opens a complete HTML report. To get a PDF, use your browser's Print and choose Save as PDF."), h("a", { href: "/api/export/report.html", target: "_blank", rel: "noopener" }, h("button", {}, "Open report"))));
+}
+async function settingsView() {
+  const t = (await api("/api/types")).types;
+  const f = { id: h("input", { type: "text", placeholder: "For example payment_terminal" }), label: h("input", { type: "text", placeholder: "Label" }), parent: h("select", {}, h("option", { value: "" }, "No parent"), t.map((x) => h("option", { value: x.id }, x.label))), attrs: h("input", { type: "text", placeholder: "Optional attributes, comma separated" }) };
+  const L = await api("/api/llm"), lc = L.config;
+  const lf = { on: h("input", { type: "checkbox", checked: lc.enabled }), prov: h("select", {}, Object.entries(L.providers).map(([k, v]) => h("option", { value: k, selected: k === lc.provider }, v.label))), model: h("input", { type: "text", value: lc.model, placeholder: "Exactly as the endpoint expects, e.g. vendor/model-name" }), base: h("input", { type: "text", value: lc.base_url, placeholder: "" }), mt: h("input", { type: "text", value: String(lc.max_tokens || 8000) }), key: h("input", { type: "password", autocomplete: "off", placeholder: lc.has_key ? "A key is stored. Type to replace it." : "API key" }) };
+  const defs = () => { const d = L.providers[lf.prov.value]; lf.model.placeholder = d.model; lf.base.placeholder = d.base_url; }; lf.prov.addEventListener("change", defs); defs();
+  const saveLlm = (extra) => api("/api/llm", { method: "PUT", json: { enabled: lf.on.checked, provider: lf.prov.value, max_tokens: lf.mt.value, model: lf.model.value, base_url: lf.base.value, api_key: lf.key.value || undefined, ...extra } });
+  page("Settings", "Asset types are data, not code: add one and it is available everywhere straight away.", null,
+    h("div", { class: "card" }, h("h2", {}, "Plain-language report (optional)"), h("p", { class: "muted" }, "Off by default. The assessment itself never uses an AI model. When on, a model only rewrites your findings as a readable briefing. Sent: counts, asset names and types, finding titles, priorities and coverage. Never keys, certificates' private material, configuration contents or raw evidence."),
+      h("label", { class: "inl" }, lf.on, "Make the report writer available"),
+      h("div", { class: "row" }, h("div", {}, h("label", {}, "Provider"), lf.prov), h("div", {}, h("label", {}, "Model ", h("small", {}, "(required for a custom endpoint)")), lf.model)), h("label", {}, "Endpoint ", h("small", {}, "(optional)")), lf.base, h("label", {}, "Max output tokens ", h("small", {}, "(reasoning models need a lot; raise it if reports come back empty)")), lf.mt, h("label", {}, "API key"), lf.key,
+      h("div", { class: "row", style: "margin-top:12px" }, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => guard(async () => { await saveLlm({}); toast("Saved"); settingsView(); }) }, "Save"), " ",
+        h("button", { onclick: () => guard(async () => { await saveLlm({}); toast("Testing…"); const r = await api("/api/llm/test", { method: "POST", json: {} }); toast("Works: " + r.model + " answered"); }) }, "Test connection"), lc.has_key ? h("button", { class: "dng", onclick: () => guard(async () => { if (confirm("Delete the stored API key?")) { await saveLlm({ delete_key: true }); toast("Key deleted"); settingsView(); } }) }, "Delete key") : null)), h("p", { class: "help" }, "Reports are written per run (Assess dialog) and kept under Reports.")),
+    h("div", { class: "card" }, h("h2", {}, "Add an asset type"), h("div", { class: "row" }, f.id, f.label, f.parent), h("label", {}, "Attributes"), f.attrs, h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/types", { method: "POST", json: { id: f.id.value, label: f.label.value || f.id.value, group: "custom", parent: f.parent.value, attrs: f.attrs.value.split(",").map((s) => s.trim()).filter(Boolean).map((n) => ({ name: n, label: n })) } }); toast("Type added"); settingsView(); }) }, "Add type"))),
+    h("details", {}, h("summary", {}, `All asset types (${t.length})`), h("div", {}, table(["Type", "Group", "Assets"], t.map((x) => ({ cells: [x.label, cap(x.group), x.assets || "—"] }))))));
+}
+route();

@@ -1,0 +1,85 @@
+# Read-only RBAC for pqc_atlas live discovery. Generated from pqc_atlas.collectors.k8s_load.RESOURCES.
+# No cluster-admin. Only get/list. No create/update/patch/delete/exec/portforward/proxy verbs anywhere.
+# Resources that do not exist on a given distribution (e.g. OpenShift or Istio kinds) are simply reported as "not served".
+# Any resource you remove from this role is reported by pqc_atlas as an RBAC-inaccessible gap - never silently skipped.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pqc_atlas
+  namespace: pqc_atlas
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pqc-atlas-readonly
+rules:
+  - apiGroups: [""]
+    resources: [configmaps, namespaces, nodes, persistentvolumeclaims, persistentvolumes, pods, serviceaccounts, services]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: [daemonsets, deployments, statefulsets]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: [cronjobs, jobs]
+    verbs: ["get", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: [ingresses, networkpolicies]
+    verbs: ["get", "list"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: [csidrivers, storageclasses]
+    verbs: ["get", "list"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    verbs: ["get", "list"]
+  - apiGroups: ["apiregistration.k8s.io"]
+    resources: [apiservices]
+    verbs: ["get", "list"]
+  - apiGroups: ["certificates.k8s.io"]
+    resources: [certificatesigningrequests]
+    verbs: ["get", "list"]
+  - apiGroups: ["route.openshift.io"]
+    resources: [routes]
+    verbs: ["get", "list"]
+  - apiGroups: ["operator.openshift.io"]
+    resources: [ingresscontrollers, networks]
+    verbs: ["get", "list"]
+  - apiGroups: ["config.openshift.io"]
+    resources: [apiservers, clusterimagepolicies, clusteroperators, clusterversions, infrastructures, oauths]
+    verbs: ["get", "list"]
+  - apiGroups: ["machineconfiguration.openshift.io"]
+    resources: [kubeletconfigs]
+    verbs: ["get", "list"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: [gateways]
+    verbs: ["get", "list"]
+  - apiGroups: ["cert-manager.io"]
+    resources: [certificates, clusterissuers, issuers]
+    verbs: ["get", "list"]
+  - apiGroups: ["security.istio.io"]
+    resources: [peerauthentications]
+    verbs: ["get", "list"]
+  - apiGroups: ["networking.istio.io"]
+    resources: [destinationrules]
+    verbs: ["get", "list"]
+  - apiGroups: ["kyverno.io"]
+    resources: [clusterpolicies, policies]
+    verbs: ["get", "list"]
+  - apiGroups: ["policy.sigstore.dev"]
+    resources: [clusterimagepolicies]
+    verbs: ["get", "list"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: [volumesnapshotclasses]
+    verbs: ["get", "list"]
+  - apiGroups: ["crd.projectcalico.org"]
+    resources: [felixconfigurations]
+    verbs: ["get", "list"]
+  - nonResourceURLs: ["/openid/v1/jwks", "/version"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pqc-atlas-readonly
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pqc-atlas-readonly}
+subjects:
+  - {kind: ServiceAccount, name: pqc_atlas, namespace: pqc_atlas}

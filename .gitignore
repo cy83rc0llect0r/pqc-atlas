@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# PQC Atlas runtime data: never commit these.
+# The workspace holds the database, imported evidence, the audit log and
+# encrypted connection keys.
+/workspace/
+*.db
+*.db-journal
+audit.jsonl
+
+# Exports and reports generated from real accounts (they contain real
+# domains, IPs and certificates)
+arvancloud-*.json
+cloudflare-*.json
+sotoon-*.json
+kubernetes-*.json
+/out/
+/reports/
+
+# Secrets
+.env
+*.key
+*.pem
+*.pfx
+secrets.*
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

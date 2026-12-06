@@ -1,0 +1,53 @@
+# Platform (web workspace) guide
+
+```
+pip install .            # no third-party dependencies
+pqc-atlas serve --data ./pqc-atlas-data            # prints http://127.0.0.1:8765/?token=...
+pqc-atlas serve --data ./pqc-atlas-data --passphrase-env CS_VAULT_PASS   # vault key derived from a passphrase, never stored
+```
+Open the printed URL once; the token becomes a cookie. Single user, local, no login. Owner/team are free-text labels, not accounts.
+
+## What you can do
+| Area | How |
+|---|---|
+| Add assets | Upload files (drag & drop), paste a list, manual form, connect a source, authorised active scan |
+| Auto-classification | Each upload is sniffed and matched by recognizers. Clear match (>=80% and 20 points ahead) is applied and shown with its reason; otherwise you get one short question. You can always change the type |
+| Taxonomy | 57 built-in types stored as data; add types in Settings (or by entering one) with no code change |
+| Inventory / detail | Search, filter by type/coverage/exposure; each field shows confirmed / inferred / missing / n/a; relationships; coverage per method; visibility gaps; history |
+| Findings | Filters, bulk assignment, status workflow (open, triaged, in progress, mitigated, resolved, accepted risk, false positive), owner/team, notes, change history; why flagged / known / uncertain / recommended |
+| Rescans | Resolved only if the asset was re-assessed; a partial re-assessment says so ("absence is not proof of a fix"). Reappearing = regressed; reappearing after "mitigated" = mitigation not effective |
+| Coverage | Per asset: assessed / partially / not / inaccessible / ...; missing methods; platform blind spots |
+| Migration | Phased roadmap with prerequisites, verification and progress; classical fixes separate from PQC migration |
+| Export | CSV (findings, inventory, coverage, CMDB), JSON, SARIF, CycloneDX CBOM, SIEM JSONL, Markdown, HTML report |
+
+## Assess, and being asked mid-run
+**Assets -> select -> Assess** (or **Connections -> Connect / Refresh**) starts a job. Steps run in order: authorised network probes, connection refreshes, and probes of origin addresses discovered behind a CDN. When a step needs something, the run **pauses and asks**: an API key (stored encrypted, then the step retries; a rejected key is replaced, not duplicated), or authorisation to probe addresses it just found. Answer, and it continues; **Skip** marks the step skipped and the asset stays a reported gap.
+
+## Getting out of "not assessed"
+Coverage lists each asset that is not fully checked, what is missing, and how to close it (assess it, connect the account, import the missing file). What can be closed from here: network-reachable endpoints (probe), CDN and cloud accounts (connect), clusters (API address and read-only token, no kubectl), files you can upload. What cannot be closed by this tool is listed under "What this tool cannot see at all" in Coverage.
+
+## Data model
+SQLite file `workspace.db` (stdlib, no server). Original uploads are kept content-addressed under `artifacts/`. Asset id equals the scanner's asset id, so every discovery path (upload, connector, authorised scan, CLI run) lands on the same asset. A value you entered or confirmed is never overwritten by a scanner.
+
+## Credentials (API keys)
+Entered in Sources & keys; stored **encrypted**; write-only (never displayed or exported); replace or delete any time (delete cannot be undone).
+Encryption is stdlib-only (no AES in the standard library): HMAC-SHA256 counter-mode keystream + encrypt-then-MAC (HMAC-SHA256, verified in constant time before decrypting, bound to the record id). Key: random 32 bytes in `vault.key` (0600), or scrypt from `--passphrase-env`. Honest limits: a purpose-built construction from standard primitives, not AES-GCM; with the default key file, whoever can read the whole data directory can decrypt - use a passphrase on shared machines. The vault does not protect against malware running as you.
+
+## Security of the local server
+Binds 127.0.0.1; per-start token; Host must be loopback (DNS rebinding); mutating requests need same-origin Origin and JSON (CSRF); strict CSP and no HTML-string rendering in the UI (XSS); size limits; archive extraction rejects traversal, links and devices; errors never include tracebacks. No TLS and no accounts: do not expose it beyond localhost without an authenticated reverse proxy.
+
+## Not implemented / honest limits
+Multi-user/RBAC, live AWS/Azure/GCP API collection (import exports instead), a Sotoon live connector, PDF generation (use the browser's Print -> Save as PDF), runtime instrumentation. Assets from uploads of single files are always *partially assessed* (the running system was not observed).
+
+
+## Ports, roll-up, deletion
+- One host is one asset. `example.com:443,8443`, `https://example.com:9443` and `example.com` merge into a single asset with ports 443, 8443, 9443; the same applies in the paste box, CSV import and Add one asset. Hosts with no port use 443.
+- Scanned `host:port` endpoints become children of the host you declared. The host's coverage is derived from its ports (all assessed: assessed; some: partially assessed). Ports that were never probed are not covered, and the asset page says so. Findings on a port count toward the host, and the Findings page filters by asset including its ports.
+- Assets can be deleted (single or bulk), with their ports, findings and coverage. The deletion is recorded in the history.
+- Asset types that need data (SBOM, certificate, repository, config file, image, cluster, cloud account, CDN) show what to upload or connect right after you add them.
+
+## SSH inspection
+Without a login, an SSH or TLS probe sees only what the server advertises. With "Also log in over SSH" in Assess (the `paramiko` library is installed with the package), the hub asks for a username and a password or key per host (not stored), asks you to confirm the host key fingerprint once, then reads a fixed allow-list of crypto configuration files over SFTP. It runs no commands, writes nothing, never reads private keys, password or shadow files, and strips credential-looking values and private-key blocks before saving. Running processes and the live system stay unobserved, so the host is at best partially assessed.
+
+## Plain-language report (optional, off by default)
+Settings > Plain-language report: choose OpenAI or Anthropic, the model (sent exactly as typed, e.g. vendor/model-name), an endpoint (defaults shown) and a key (stored encrypted, replaceable, deletable). Whether a report is written is chosen per run in the Assess dialog. Each request is a single `user` message; reports are kept under Reports, grouped by day, and rendered as Markdown. Only counts, asset names and types, finding titles, priorities and coverage are sent. The prompt forbids calling anything safe or ready. The core pipeline never uses a model.

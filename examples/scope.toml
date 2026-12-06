@@ -1,0 +1,44 @@
+# Example active assessment of 192.0.2.0/24 (documentation range) and *example.org  -  ONLY run this with written authorization from the owner of the systems.
+# Read-only: TLS/SSH handshakes only. No logins, no application data, no exploitation.
+
+[run]
+name = "network-assessment"
+workers = 8
+timeout_seconds = 5
+retries = 1
+rate_limit_per_second = 10          # global cap on probes per second; lower it for fragile networks
+hndl_horizon_years = 10
+
+[authorization]
+active_scan = true
+authorized_by = "TICKET-ID / approver name"      # REQUIRED: recorded in the audit log
+allowed_networks = ["192.0.2.0/24"]
+allowed_hosts = ["*example.org"]                    # permits example.org and any *.example.org name you list below (also matches e.g. "myexample.org")
+allowed_ports = [22, 25, 443, 465, 587, 993, 8443]
+# excluded_hosts = ["192.0.2.1"]              # never touched (gateways, fragile appliances)
+
+[required]
+categories = ["network"]
+
+# Every usable address in the /24 (254 hosts). Unreachable/closed ports are reported as coverage gaps, not silently dropped.
+[[targets.network]]
+cidr = "192.0.2.0/24"
+ports = [443, 8443, 22]
+protocol = "auto"                                # 443/8443 -> TLS, 22 -> SSH
+
+# Names are NEVER enumerated for you: list each hostname to assess. The wildcard above only authorizes them.
+[[targets.network]]
+hosts = ["example.org", "www.example.org"]             # add the subdomains you own/are authorized for
+ports = [443]
+protocol = "tls"
+
+[[targets.network]]
+hosts = ["example.org"]
+ports = [25, 587]
+protocol = "smtp-starttls"                       # only if mail runs there; otherwise remove
+
+# Optional business context (drives harvest-now-decrypt-later priority)
+[[context]]
+match = "*example.org*"
+exposure = "external"
+criticality = "high"

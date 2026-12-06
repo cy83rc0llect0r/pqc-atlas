@@ -1,0 +1,414 @@
+"""Assessment jobs: a background run that works through steps (authorised network probes, connector refreshes, origin probes, live Kubernetes) and can
+PAUSE to ask the user for something it needs - an API key, or authorisation to probe addresses it just discovered. The answer is stored (credentials go
+to the encrypted vault), the step is retried, and the run continues. Declining marks the step skipped and the asset stays a reported gap.
+Prompts carry field specs only, never values; job logs never contain secrets."""
+from __future__ import annotations
+
+import ipaddress
+import json
+import secrets
+import shutil
+import threading
+import time
+from pathlib import Path
+
+from ..engine import run_scan
+from ..model import now_iso
+from ..scope import ScopeError, scope_from_dict
+from . import classify as K
+from . import connectors as CN
+from . import ingest as I
+from . import service as S
+from . import sshinspect as SSH
+from .vault import Vault, VaultError
+
+COV_WORDS = {"assessed": "fully assessed", "partially_assessed": "partly assessed", "not_assessed": "not assessed", "inaccessible": "not reachable", "assessment_failed": "failed", "unknown": "unknown", "excluded": "excluded"}
+
+
+def plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def summary_line(r: dict) -> str:
+    """'2 assets, 32 findings. 1 fully assessed, 1 not reachable.' instead of a raw dictionary."""
+    cov = ", ".join(f"{n} {COV_WORDS.get(k, k.replace('_', ' '))}" for k, n in sorted((r.get("coverage") or {}).items(), key=lambda kv: -kv[1]))
+    return f"{plural(r.get('assets', 0), 'asset')}, {plural(r.get('findings', 0), 'finding')}." + (f" {cov[0].upper() + cov[1:]}." if cov else "")
+
+
+SCANNABLE = {"domain", "subdomain", "ip_address", "ip_range", "endpoint", "server", "vm", "web_server", "load_balancer", "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "service"}
+PROMPT_TIMEOUT = 24 * 3600
+
+
+def scan_targets(items: list[dict], default_ports: list | None = None) -> dict:
+    """assets -> {hosts, cidrs, ports, groups}. groups = [{hosts, ports}] so each host is probed on its own ports and never re-added per port.
+    A host with ports of its own is probed on exactly those. A host with none uses default_ports (what the user typed in the dialog), else 443. Wildcards are never expanded (they only authorise)."""
+    from .classify import parse_ports
+    hosts, cidrs, ports, per = [], [], set(), {}
+    for a in items:
+        n = (a.get("name") or "").strip()
+        own = parse_ports(a.get("ports") or "")
+        if a.get("type") == "ip_range":
+            cidrs.append(n)
+            ports.update(own)
+            continue
+        n = n.removeprefix("origin:").split("://", 1)[-1].split("/", 1)[0]
+        if n.count(":") == 1 and n.rsplit(":", 1)[1].isdigit():
+            n, p = n.rsplit(":", 1)
+            own = sorted(set(own) | {int(p)})
+        if n and not n.startswith("*."):
+            hosts.append(n)
+            per.setdefault(n, set()).update(own)
+            ports.update(own)
+    groups: dict = {}
+    for h, ps in per.items():
+        groups.setdefault(tuple(sorted(ps or set(default_ports or [443]))), []).append(h)
+    return {"hosts": sorted(set(hosts)), "cidrs": sorted(set(cidrs)), "ports": sorted(ports),
+            "groups": [{"hosts": sorted(v), "ports": list(k)} for k, v in sorted(groups.items())]}
+
+
+def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, rate: int = 10, excluded: list | None = None, label: str = "", groups: list | None = None) -> dict:
+    tg = []
+    proto = "auto"
+    tg += [{"cidr": c, "ports": ports, "protocol": proto} for c in cidrs]
+    if groups:
+        tg += [{"hosts": g["hosts"], "ports": g["ports"], "protocol": proto} for g in groups]
+        ports = sorted({*ports, *(p for g in groups for p in g["ports"])})
+    elif hosts:
+        tg.append({"hosts": hosts, "ports": ports, "protocol": proto})
+    sc = scope_from_dict({"run": {"name": "active-scan", "workers": 8, "timeout_seconds": 5, "retries": 1, "rate_limit_per_second": max(1, min(int(rate), 50))},
+                          "authorization": {"active_scan": True, "authorized_by": authorized_by, "allowed_networks": cidrs, "allowed_hosts": hosts, "allowed_ports": ports, "excluded_hosts": excluded or []},
+                          "targets": {"network": tg}}, Path(ws.dir))
+    run = run_scan(sc, str(Path(ws.dir) / "audit.jsonl"))
+    src = "src-active-scan"
+    if not ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+        ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "scan", "Authorised active scan", now_iso()))
+    return S.ingest_run(ws, run, src, "scan", label or f"active scan ({authorized_by})")
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Job:
+    def __init__(self, title: str):
+        self.id = "job-" + secrets.token_hex(5)
+        self.title, self.status, self.steps, self.log = title, "running", [], []
+        self.prompt = None
+        self.report = None
+        self.created, self.finished = now_iso(), None
+        self._ev, self._answer, self._cancel = threading.Event(), None, False
+
+    def view(self) -> dict:
+        return {"id": self.id, "title": self.title, "status": self.status, "steps": self.steps, "prompt": self.prompt, "log": self.log[-40:], "created": self.created, "finished": self.finished, "report": self.report}
+
+    def note(self, msg: str):
+        self.log.append(f"{time.strftime('%H:%M:%S')} {msg}")
+
+    def step(self, label: str) -> dict:
+        if self._cancel:
+            raise Cancelled()
+        s = {"label": label, "status": "pending", "detail": ""}
+        self.steps.append(s)
+        return s
+
+    def ask(self, prompt: dict):
+        """Block until the user answers. Returns the answer dict, or None when skipped."""
+        prompt["id"] = "p-" + secrets.token_hex(4)
+        self.prompt, self._answer = prompt, None
+        self._ev.clear()
+        self.status = "waiting_input"
+        got = self._ev.wait(PROMPT_TIMEOUT)
+        if self._cancel:
+            raise Cancelled()
+        self.prompt = None
+        self.status = "running"
+        if not got or not self._answer or self._answer.get("skip"):
+            return None
+        return self._answer
+
+    def answer(self, prompt_id: str, ans: dict) -> bool:
+        if not self.prompt or self.prompt["id"] != prompt_id:
+            return False
+        self._answer = ans
+        self.status = "running"
+        self._ev.set()
+        return True
+
+    def cancel(self):
+        self._cancel = True
+        self._ev.set()
+
+
+class Jobs:
+    def __init__(self, ws, vault: Vault):
+        self.ws, self.vault, self.jobs = ws, vault, {}
+
+    def get(self, jid: str) -> Job | None:
+        return self.jobs.get(jid)
+
+    def recent(self) -> list[dict]:
+        return [j.view() for j in sorted(self.jobs.values(), key=lambda j: j.created, reverse=True)[:15]]
+
+    def _remember(self, job: Job):
+        """Keep a short, secret-free record of finished runs so a failure can still be found after leaving the page or restarting."""
+        try:
+            h = list(self.ws.get_setting("job_history", []))
+            h.append({"id": job.id, "status": job.status, "created": job.created, "finished": job.finished, "steps": job.steps, "log": job.log[-30:], "report": job.report})
+            self.ws.set_setting("job_history", h[-60:])
+        except Exception:  # noqa: BLE001
+            pass
+
+    def start(self, req: dict) -> Job:
+        ids = req.get("asset_ids") or []
+        items = [S.asset_detail_min(self.ws, i) for i in ids] if ids else []
+        net = [a for a in items if a and a["type"] in SCANNABLE]
+        conns = [(c, None) for c in (req.get("connectors") or []) if c in CN.REGISTRY]
+        for cid in req.get("credential_ids") or []:                       # a specific stored connection (e.g. one of several clusters)
+            r = self.ws.one("SELECT kind FROM credentials WHERE id=?", (cid,))
+            if r and r["kind"] in CN.REGISTRY:
+                conns.append((r["kind"], cid))
+        if not net and not conns:
+            raise ValueError("Nothing to assess: select assets that can be probed, or choose a connection to refresh")
+        job = Job("Assessment")
+        self.jobs[job.id] = job
+        threading.Thread(target=self._run, args=(job, req, net, conns), daemon=True).start()
+        return job
+
+    # ---------------------------------------------------------------------------------------------- steps
+    def _run(self, job: Job, req: dict, net: list, conns: list):
+        try:
+            if net:
+                self._network(job, net, req)
+                if req.get("ssh"):
+                    self._ssh(job, net, req)
+            for kind, cid in conns:
+                self._connector(job, kind, cid)
+            if req.get("llm_report"):                                  # chosen per run in the Assess dialog
+                from . import llm as LLM
+                st = job.step("Write the plain-language report")
+                try:
+                    st["status"] = "running"
+                    names = [a["name"] for a in net]
+                    scope = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "") if names else "all assets"
+                    job.report = LLM.generate(self.ws, self.vault, [a["id"] for a in net] or None, scope)
+                    st["status"], st["detail"] = "done", "Shown below and kept under Reports"
+                except Exception as e:  # noqa: BLE001
+                    st["status"], st["detail"] = "failed", str(e)[:400]
+            job.status = "done"
+            job.note("Finished. Anything marked skipped or failed remains a gap in Coverage.")
+        except Cancelled:
+            job.status = "cancelled"
+            for s in job.steps:                                  # nothing may stay "pending" or "running" after a cancel
+                if s["status"] in ("pending", "running"):
+                    s["status"], s["detail"] = "cancelled", s["detail"] or "Stopped by you"
+        except Exception as e:  # noqa: BLE001
+            job.status = "failed"
+            job.note(f"Unexpected error: {type(e).__name__}")
+        finally:
+            job.finished = now_iso()
+            job.prompt = None
+            self._remember(job)
+
+    def _authorize(self, job: Job, why: str, req_auth: dict | None, targets: dict) -> str | None:
+        if req_auth and req_auth.get("authorized_by") and req_auth.get("confirm_authorized"):
+            return req_auth["authorized_by"].strip()
+        listing = ", ".join((targets["hosts"] + targets["cidrs"])[:12]) + (" ..." if len(targets["hosts"]) + len(targets["cidrs"]) > 12 else "")
+        a = job.ask({"type": "authorize", "title": "Authorisation needed", "why": why, "targets": listing,
+                     "fields": [{"name": "authorized_by", "label": "Authorisation reference", "secret": False, "required": True, "help": "Ticket ID or approver name. It is written to the audit log."}],
+                     "confirm_label": "I confirm I am authorised to test these targets", "can_skip": True})
+        if not a or not a.get("confirm") or not (a.get("values") or {}).get("authorized_by", "").strip():
+            return None
+        return a["values"]["authorized_by"].strip()
+
+    def _network(self, job: Job, net: list, req: dict):
+        st = job.step(f"Probe {plural(len(net), 'asset')} over the network")
+        extra = [int(p) for p in (req.get("ports") or [])]
+        t = scan_targets(net, extra)
+        if not t["hosts"] and not t["cidrs"]:
+            st["status"], st["detail"] = "skipped", "Selected assets have no probeable address (wildcards are never expanded)"
+            return
+        by = self._authorize(job, "This sends TLS/SSH handshakes to the targets below (no logins, no application data).", req.get("auth") or {k: req.get(k) for k in ("authorized_by", "confirm_authorized")}, t)
+        if not by:
+            st["status"], st["detail"] = "skipped", "Not authorised: these assets stay not assessed"
+            return
+        groups = t["groups"]                                 # built with the dialog's ports as the default for hosts that have none
+        ports = sorted(set(t["ports"]) | set(extra)) or ([443] if t["cidrs"] else [])
+        st["status"] = "running"
+        try:
+            r = active_scan(self.ws, by, t["hosts"], t["cidrs"], ports or [443], int(req.get("rate") or 10), req.get("excluded"), "assessment", groups)
+            st["status"], st["detail"] = "done", summary_line(r)
+        except (ScopeError, ValueError) as e:
+            st["status"], st["detail"] = "failed", str(e)
+
+    def _ssh(self, job: Job, net: list, req: dict):
+        hosts = [a for a in net if a["type"] != "ip_range" and not a["name"].startswith("*.")]
+        if not hosts:
+            return
+        try:
+            import paramiko  # noqa: F401
+        except ImportError:                                  # say so before asking anyone for a password
+            st = job.step("Inspect over SSH (read-only)")
+            st["status"], st["detail"] = "failed", "Not run, and no login was asked for. This needs the paramiko library: pip install paramiko (or pip install pqc_atlas[ssh]), then restart."
+            return
+        by = (req.get("authorized_by") or "").strip() or "assessment"
+        reuse = None
+        known = dict(self.ws.get_setting("ssh_hostkeys", {}))
+        for a in hosts:
+            name = a["name"].removeprefix("origin:").split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0] if a["name"].count(":") == 1 else a["name"]
+            st = job.step(f"Inspect {name} over SSH (read-only)")
+            vals = reuse
+            if not vals:
+                ans = job.ask({"type": "credentials", "connector": "ssh", "title": f"SSH login for {name}",
+                               "why": "Reads a fixed list of configuration files over SFTP. Nothing is run or changed on the server, and private keys and password files are never read. Use a read-only account.",
+                               "fields": [{"name": "username", "label": "Username", "secret": False, "required": True, "default": "", "options": [], "help": ""},
+                                          {"name": "password", "label": "Password", "secret": True, "required": False, "default": "", "options": [], "help": "Or use a private key below"},
+                                          {"name": "key_pem", "label": "Private key", "secret": True, "multiline": True, "required": False, "default": "", "options": [], "help": "Paste the whole key, including the BEGIN and END lines. Used in memory only."},
+                                          {"name": "key_passphrase", "label": "Key passphrase", "secret": True, "required": False, "default": "", "options": [], "help": "Only if the key has one"},
+                                          {"name": "port", "label": "SSH port", "secret": False, "required": False, "default": "22", "options": [], "help": ""},
+                                          {"name": "reuse", "label": "Use the same login for the remaining hosts", "secret": False, "required": False, "default": "no", "options": ["no", "yes"], "help": ""}],
+                               "can_skip": True, "no_store": True})
+                if not ans:
+                    st["status"], st["detail"] = "skipped", "No login provided: this host keeps only what it advertises"
+                    continue
+                vals = {k: v for k, v in (ans.get("values") or {}).items()}
+                if (vals.get("reuse") or "no") == "yes":
+                    reuse = vals
+            port = int(vals.get("port") or 22) if str(vals.get("port") or "22").isdigit() else 22
+            st["status"] = "running"
+            tr = None
+            try:
+                try:
+                    tr, fs, fp = SSH.connect(name, port, vals.get("username", ""), vals.get("password", ""), vals.get("key_pem", ""), vals.get("key_passphrase", ""), trusted_fingerprint=known.get(f"{name}:{port}", ""))
+                except SSH.HostKeyUnknown as hk:
+                    ok = job.ask({"type": "authorize", "title": f"Confirm the SSH host key of {name}", "why": f"The server presented key {hk.fingerprint}. Compare it with the fingerprint you expect, so the login is not sent to an impostor.",
+                                  "targets": name, "fields": [], "confirm_label": "This fingerprint is correct", "can_skip": True})
+                    if not ok or not ok.get("confirm"):
+                        st["status"], st["detail"] = "skipped", "Host key not confirmed: nothing was sent"
+                        continue
+                    known[f"{name}:{port}"] = hk.fingerprint
+                    self.ws.set_setting("ssh_hostkeys", known)
+                    tr, fs, fp = SSH.connect(name, port, vals.get("username", ""), vals.get("password", ""), vals.get("key_pem", ""), vals.get("key_passphrase", ""), trusted_fingerprint=known[f"{name}:{port}"])
+                dest = Path(self.ws.dir) / "staging" / f"ssh-{secrets.token_hex(4)}"
+                res = SSH.inspect(fs, dest)
+                src = "src-ssh"
+                if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+                    self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "connector", "SSH inspection (read-only)", now_iso()))
+                r = I._scan(self.ws, f"ssh:{name}", {"hosts": [{"name": name, "path": str(dest), "mode": "offline"}]}, src, "scan", f"ssh {name}")
+                shutil.rmtree(dest, ignore_errors=True)
+                st["status"], st["detail"] = "done", f"Read {plural(len(res['read']), 'configuration file')} ({res['not_present_or_unreadable']} not present). {plural(r['findings'], 'finding')}. Running processes and the live system were not observed, so this stays partly assessed."
+            except SSH.SSHError as e:
+                st["status"], st["detail"] = "failed", str(e)
+            finally:
+                if tr:
+                    tr.close()
+                vals = None
+
+    def _stored(self, kind: str) -> str | None:
+        r = self.ws.one("SELECT id FROM credentials WHERE kind=? ORDER BY updated DESC LIMIT 1", (kind,))
+        return r["id"] if r else None
+
+    def _connector(self, job: Job, kind: str, cid: str | None = None):
+        c = CN.REGISTRY[kind]
+        lab = self.ws.one("SELECT label FROM credentials WHERE id=?", (cid,)) if cid else None
+        st = job.step(f"Refresh {lab['label'] if lab else c.label}")
+        if not c.live:
+            st["status"], st["detail"] = "skipped", "Import only: " + (c.import_hint or "upload an export")
+            return
+        cid, err, rejected = cid or (None if kind == "kubernetes" else self._stored(kind)), "", None
+        for attempt in range(4):
+            if not cid:
+                a = job.ask({"type": "credentials", "connector": kind, "title": f"{c.label} access needed", "error": err,
+                             "why": ("The key was rejected. " if err else "No key is stored yet. ") + "Provide read-only credentials; they are stored encrypted and you can replace or delete them later.",
+                             "fields": [f.__dict__ for f in c.fields], "can_skip": True})
+                if not a:
+                    st["status"], st["detail"] = "skipped", "No credentials provided: this source stays a gap"
+                    return
+                vals = {k: v for k, v in (a.get("values") or {}).items() if v}
+                for f in c.fields:                                   # fields left blank take their default
+                    if f.default and not vals.get(f.name):
+                        vals[f.name] = f.default
+                try:
+                    if a.get("save", True):
+                        cid = self.vault.put(kind, vals.get("name") or c.label, vals, cred_id=rejected)   # replace the rejected key instead of piling up
+                    else:
+                        cid = None
+                except VaultError as e:
+                    err = str(e)
+                    continue
+                cfg = vals
+            else:
+                try:
+                    cfg = self.vault.get_secret(cid)
+                except VaultError as e:
+                    st["status"], st["detail"] = "failed", str(e)
+                    return
+            st["status"] = "running"
+            try:
+                data = c.fetch(dict(cfg))
+            except CN.ConnectorError as e:
+                err = str(e)
+                job.note(f"{c.label}: {err}")
+                if e.auth:
+                    rejected, cid = cid or rejected, None            # ask for a (new) credential and retry
+                    continue
+                st["status"], st["detail"] = "failed", err
+                return
+            except Exception as e:                                   # an unexpected reply shape must show up as a readable failure
+                err = f"unexpected reply from {c.label}: {type(e).__name__}: {e}"
+                job.note(err)
+                st["status"], st["detail"] = "failed", err
+                return
+            finally:
+                cfg = None
+            try:
+                self._ingest_connector(job, st, kind, data)
+            except Cancelled:
+                raise
+            except Exception as e:                                   # the fetch worked but the import did not: say what, never just 'failed'
+                st["status"], st["detail"] = "failed", f"Fetched, but importing failed: {e}"
+                job.note(st["detail"])
+            return
+        st["status"], st["detail"] = "failed", "Credentials were rejected repeatedly: " + err
+
+    def _ingest_connector(self, job: Job, st: dict, kind: str, data: dict):
+        if data.get("format") == "pqc-atlas-k8s/1":
+            src = "src-conn-kubernetes"
+            if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+                self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "connector", "Kubernetes / OpenShift", now_iso()))
+            r = I.ingest_k8s(self.ws, data, src)
+            ok = sum(1 for v in data["resources"].values() if v.get("status") == "ok")
+            st["status"], st["detail"] = "done", f"{summary_line(r)} Read {ok} of {len(data['resources'])} kinds of cluster object; the rest were not allowed or not served."
+            if not data.get("tls_verified"):
+                job.note("API server certificate was not verified (as you chose).")
+            return
+        src = f"src-conn-{kind}"
+        if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+            self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "connector", CN.REGISTRY[kind].label, now_iso()))
+        p = I.propose(self.ws, f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}.json", json.dumps(data, indent=1).encode())
+        res = I.execute(self.ws, p["id"], p["chosen"])
+        n = len(data.get("zones", data.get("exports", [])))
+        gaps = len(data.get("unavailable", [])) + sum(len(z.get("unavailable", [])) for z in data.get("zones", []))
+        detail = f"{n} item(s) via {data.get('requests', '?')} read-only request(s)" + (f"; {gaps} part(s) unavailable (see Coverage)" if gaps else "")
+        self.ws.x("UPDATE sources SET last_run=?, last_status='ok', last_detail=? WHERE id=?", (now_iso(), detail, src))
+        st["status"], st["detail"] = "done", detail
+        # CDN: origins were discovered but not probed -> ask whether to probe them now
+        if data.get("format") == "pqc-atlas-cdn/1":
+            origins = [r for r in self.ws.q("SELECT id,name,type FROM assets WHERE archived=0 AND name LIKE 'origin:%' AND cov_status='not_assessed'")]
+            if origins:
+                self._origins(job, origins)
+
+    def _origins(self, job: Job, origins: list):
+        st = job.step(f"Probe {plural(len(origins), 'origin address', )} found behind the CDN")
+        addrs = [{"name": o["name"].split(":", 1)[1], "type": "ip_address" if all(ch in "0123456789.:abcdef" for ch in o["name"].split(":", 1)[1].lower()) else "domain"} for o in origins]
+        t = scan_targets(addrs)
+        by = self._authorize(job, "The CDN only shows the edge. To assess the origin side, these addresses must be probed directly.", None, t)
+        if not by:
+            st["status"], st["detail"] = "skipped", "Origins not probed: the CDN zone stays partially assessed (origin side is a gap)"
+            return
+        st["status"] = "running"
+        try:
+            r = active_scan(self.ws, by, t["hosts"], t["cidrs"], [443], 5, None, "origin probe")
+            st["status"], st["detail"] = "done", summary_line(r)
+        except (ScopeError, ValueError) as e:
+            st["status"], st["detail"] = "failed", str(e)
+

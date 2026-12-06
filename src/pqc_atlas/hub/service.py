@@ -1,0 +1,587 @@
+"""Workspace services: asset upsert with field states, run ingestion with resolve/regression detection, finding workflow,
+dashboard/coverage/migration views. Reports are produced by the SAME report code as the CLI, over a RunResult rebuilt from the workspace."""
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter, defaultdict
+
+from ..coverage import PLATFORM_BLIND_SPOTS
+from ..model import Asset, now_iso
+from ..reports import core
+from ..run import RunResult, finding_from_dict
+from .db import FINDING_STATUSES, Workspace
+
+CORE_TO_WTYPE = {"host": "server", "network_endpoint": "endpoint", "saas_dependency": "saas_platform"}
+OPEN_STATES = ("open", "triaged", "in_progress")
+ACTIVE_STATES = OPEN_STATES + ("mitigated",)
+FIELD_STATES = ("confirmed", "inferred", "missing", "not_applicable")
+
+
+def wtype_for(core_type: str) -> str:
+    return CORE_TO_WTYPE.get(core_type, core_type)
+
+
+def _fv(v, state="confirmed", src="", by="source"):
+    return {"v": v, "state": state, "src": src, "by": by}
+
+
+# ------------------------------------------------------------------------------------------------------------- assets
+def upsert_asset(ws: Workspace, a: Asset, source_id: str | None, *, wtype: str | None = None, attrs: dict | None = None, declared: bool = False,
+                 status: dict | None = None, class_state: str = "confirmed", class_reason: str = "", now: str | None = None) -> str:
+    now = now or now_iso()
+    wt = ws.ensure_type(wtype or (a.context or {}).get("wtype") or wtype_for(a.type), list((attrs or {}).keys()) + list(a.identifiers.keys()))
+    ex = ws.one("SELECT * FROM assets WHERE id=?", (a.id,))
+    merged = json.loads(ex["attrs_json"]) if ex else {}
+    incoming = {k: (v if isinstance(v, dict) and "v" in v else _fv(v, src=", ".join(a.discovered_by[:2]) or "source")) for k, v in (attrs or {}).items()}
+    for k, v in a.identifiers.items():
+        if v not in (None, "", [], {}) and k not in incoming:
+            incoming[k] = _fv(v, src=", ".join(a.discovered_by[:2]) or "source")
+    for k, v in incoming.items():
+        cur = merged.get(k)
+        if cur and cur.get("by") == "user":          # a human's answer is never overwritten by a scanner
+            continue
+        merged[k] = v
+    srcs = set(json.loads(ex["source_ids_json"])) if ex else set()
+    if source_id:
+        srcs.add(source_id)
+    cov_status = (status or {}).get("status") or (ex["cov_status"] if ex else "not_assessed" if declared else "unknown")
+    cov_detail = json.dumps(status or ({} if not ex else json.loads(ex["cov_json"] or "{}")), default=str)
+    assessed_now = cov_status in ("assessed", "partially_assessed")
+    core_json = json.dumps(a.to_dict(), default=str)
+    if ex:
+        # a classification the user confirmed stays; scanner may only refine inferred ones
+        keep_class = ex["class_state"] == "confirmed" and ex["class_reason"].startswith("user")
+        ws.x("""UPDATE assets SET core_type=?, core_json=?, attrs_json=?, source_ids_json=?, last_seen=?, last_assessed=COALESCE(?, last_assessed),
+                cov_status=?, cov_json=?, exposure=?, parent_id=COALESCE(?, parent_id), declared=?, type=CASE WHEN ?=1 THEN type ELSE ? END,
+                class_state=CASE WHEN ?=1 THEN class_state ELSE ? END, class_reason=CASE WHEN ?=1 THEN class_reason ELSE ? END WHERE id=?""",
+             (a.type, core_json, json.dumps(merged, default=str), json.dumps(sorted(srcs)), now, now if assessed_now else None, cov_status, cov_detail,
+              a.exposure or "unknown", a.parent_id, 1 if (declared and not assessed_now and ex["declared"]) else 0, 1 if keep_class else 0, wt,
+              1 if keep_class else 0, class_state, 1 if keep_class else 0, class_reason, a.id))
+    else:
+        ws.x("""INSERT INTO assets(id,type,name,core_type,core_json,attrs_json,class_state,class_reason,parent_id,source_ids_json,first_seen,last_seen,last_assessed,
+                cov_status,cov_json,exposure,tags_json,declared,criticality) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             (a.id, wt, a.name, a.type, core_json, json.dumps(merged, default=str), class_state, class_reason, a.parent_id, json.dumps(sorted(srcs)), now, now,
+              now if assessed_now else None, cov_status, cov_detail, a.exposure or "unknown", json.dumps(a.tags), 1 if declared else 0, (a.context or {}).get("criticality", "")))
+        ws.event("asset", a.id, "discovered", note=f"type={wt}; {class_reason}".strip("; "))
+    return a.id
+
+
+def add_relationship(ws: Workspace, src: str, dst: str, kind: str, state: str = "inferred", source_id: str | None = None):
+    if src == dst:
+        return
+    ws.x("INSERT OR IGNORE INTO relationships(src,dst,kind,state,source_id,created) VALUES(?,?,?,?,?,?)", (src, dst, kind, state, source_id, now_iso()))
+
+
+def field_view(ws: Workspace, row: dict) -> list[dict]:
+    """Every attribute the type defines is shown with an explicit state: confirmed / inferred / missing / not_applicable."""
+    t = ws.get_type(row["type"]) or {"attrs": []}
+    have = json.loads(row["attrs_json"] or "{}")
+    out, seen = [], set()
+    for a in t["attrs"]:
+        seen.add(a["name"])
+        f = have.get(a["name"])
+        if f and f.get("state") == "not_applicable":
+            out.append({"name": a["name"], "label": a["label"], "value": None, "state": "not_applicable", "src": f.get("src", "")})
+        elif f and f.get("v") not in (None, "", [], {}):
+            out.append({"name": a["name"], "label": a["label"], "value": f["v"], "state": f.get("state", "confirmed"), "src": f.get("src", "")})
+        else:
+            out.append({"name": a["name"], "label": a["label"], "value": None, "state": "missing", "src": ""})
+    for k, f in have.items():
+        if k not in seen and f.get("v") not in (None, "", [], {}):
+            out.append({"name": k, "label": k.replace("_", " "), "value": f["v"], "state": f.get("state", "confirmed"), "src": f.get("src", "")})
+    return out
+
+
+def set_field(ws: Workspace, asset_id: str, name: str, value, state: str = "confirmed", actor: str = "user"):
+    if state not in ("confirmed", "inferred", "not_applicable"):
+        raise ValueError("state must be confirmed, inferred or not_applicable (missing is computed)")
+    row = ws.one("SELECT attrs_json FROM assets WHERE id=?", (asset_id,))
+    if not row:
+        raise KeyError(asset_id)
+    attrs = json.loads(row["attrs_json"] or "{}")
+    old = (attrs.get(name) or {}).get("v")
+    attrs[name] = _fv(value, state, "user", "user")
+    ws.x("UPDATE assets SET attrs_json=? WHERE id=?", (json.dumps(attrs, default=str), asset_id))
+    ws.event("asset", asset_id, "field_changed", actor, name, old, value if state != "not_applicable" else "(not applicable)")
+
+
+def reclassify(ws: Workspace, asset_id: str, new_type: str, actor: str = "user"):
+    row = ws.one("SELECT type FROM assets WHERE id=?", (asset_id,))
+    if not row:
+        raise KeyError(asset_id)
+    ws.ensure_type(new_type)
+    ws.x("UPDATE assets SET type=?, class_state='confirmed', class_reason='user confirmed' WHERE id=?", (new_type, asset_id))
+    ws.event("asset", asset_id, "reclassified", actor, "type", row["type"], new_type)
+
+
+# ----------------------------------------------------------------------------------------------------------- run ingest
+def ingest_run(ws: Workspace, run: RunResult, source_id: str | None, kind: str = "scan", label: str = "", declared_ids: set | None = None,
+               type_overrides: dict | None = None, class_info: dict | None = None) -> dict:
+    now = now_iso()
+    type_overrides, class_info = type_overrides or {}, class_info or {}
+    rows = {r["finding_id"]: r for r in core.inventory_rows(run)}
+    cov_by_asset: dict[str, list] = defaultdict(list)
+    for c in run.coverage:
+        cov_by_asset[c["asset_id"]].append(c)
+    stats = Counter()
+    for aid, a in run.assets.items():
+        st = run.statuses.get(aid) or {"status": "unknown"}
+        upsert_asset(ws, a, source_id, wtype=type_overrides.get(aid), status=st, declared=bool(declared_ids and aid in declared_ids), now=now,
+                     class_state=class_info.get(aid, ("confirmed", ""))[0], class_reason=class_info.get(aid, ("confirmed", ""))[1])
+        ws.x("DELETE FROM coverage_records WHERE asset_id=?", (aid,))
+        for c in cov_by_asset.get(aid, []):
+            ws.x("INSERT INTO coverage_records(asset_id,run_id,rec_json) VALUES(?,?,?)", (aid, run.run_id, json.dumps(c, default=str)))
+        if a.parent_id:
+            add_relationship(ws, a.parent_id, aid, "contains", "confirmed", source_id)
+        for rel in (a.context or {}).get("relations", []):
+            if rel.get("to") in run.assets:
+                add_relationship(ws, aid, rel["to"], rel["kind"], "inferred", source_id)
+    seen = set()
+    for fid, f in run.findings.items():
+        seen.add(fid)
+        r = rows.get(fid, {})
+        ex = ws.one("SELECT status FROM findings WHERE id=?", (fid,))
+        vals = (f.asset_id, r.get("priority"), r.get("track"), f.algorithm, f.usage_state, f.evidence_quality, f.confidence, f.title, f.first_location,
+                json.dumps(f.to_dict(), default=str), json.dumps(r, default=str))
+        if not ex:
+            ws.x("""INSERT INTO findings(id,asset_id,priority,track,algorithm,usage_state,evidence_quality,confidence,title,location,core_json,row_json,status,first_seen,last_seen,first_run,last_run)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?,?)""", (fid, *vals, now, now, run.run_id, run.run_id))
+            ws.event("finding", fid, "discovered", note=f"run {run.run_id}; methods: {', '.join(f.methods)}")
+            stats["new"] += 1
+        else:
+            ws.x("""UPDATE findings SET asset_id=?,priority=?,track=?,algorithm=?,usage_state=?,evidence_quality=?,confidence=?,title=?,location=?,core_json=?,row_json=?,
+                    last_seen=?, last_run=? WHERE id=?""", (*vals, now, run.run_id, fid))
+            if ex["status"] in ("resolved", "mitigated"):
+                kind_ev = "regressed" if ex["status"] == "resolved" else "mitigation_not_effective"
+                ws.x("UPDATE findings SET status='open', resolved_at=NULL WHERE id=?", (fid,))
+                ws.event("finding", fid, kind_ev, "system", "status", ex["status"], "open", f"observed again in run {run.run_id}")
+                stats["regressed"] += 1
+            else:
+                stats["unchanged"] += 1
+    # resolution: only for assets that were genuinely re-assessed in this run (same rule as run diff)
+    for aid, st in run.statuses.items():
+        if st.get("status") not in ("assessed", "partially_assessed"):
+            continue
+        for ex in ws.q("SELECT id, status FROM findings WHERE asset_id=? AND status IN ('open','triaged','in_progress','mitigated')", (aid,)):
+            if ex["id"] in seen:
+                continue
+            partial = st["status"] == "partially_assessed"
+            ws.x("UPDATE findings SET status='resolved', resolved_at=? WHERE id=?", (now, ex["id"]))
+            ws.event("finding", ex["id"], "auto_resolved", "system", "status", ex["status"], "resolved",
+                     f"not observed in run {run.run_id}" + ("; asset coverage was PARTIAL, so absence is not proof of a fix - verify" if partial else "; asset fully assessed by the methods run"))
+            stats["resolved"] += 1
+    summary = {"assets": len(run.assets), "findings": len(run.findings), "coverage": dict(Counter(s.get("status") for s in run.statuses.values())), **{k: v for k, v in stats.items()}}
+    ws.x("INSERT OR REPLACE INTO runs(id,source_id,kind,label,started,finished,summary_json,blob) VALUES(?,?,?,?,?,?,?,?)",
+         (run.run_id, source_id, kind, label, run.started, run.finished, json.dumps(summary), Workspace.pack(run.to_dict())))
+    rollup(ws)
+    snapshot_metrics(ws, run.run_id, label or kind)
+    return summary
+
+
+# -------------------------------------------------------------------------------------------------------- current state
+def current_run(ws: Workspace, include_closed: bool = False) -> RunResult:
+    """The workspace's current state as a RunResult, so all existing reports/exports apply unchanged."""
+    r = RunResult(run_id="workspace-current", started=now_iso(), finished=now_iso(), scope_name="workspace", scope={"hndl_horizon_years": ws.get_setting("hndl_horizon_years", 10)})
+    for row in ws.q("SELECT id, core_json, cov_status, cov_json FROM assets WHERE archived=0"):
+        d = json.loads(row["core_json"])
+        r.assets[row["id"]] = Asset(**d)
+        st = json.loads(row["cov_json"] or "{}")
+        st["status"] = row["cov_status"]
+        r.statuses[row["id"]] = st
+    clause = "" if include_closed else "WHERE status NOT IN ('resolved')"
+    for row in ws.q(f"SELECT id, core_json FROM findings {clause}"):
+        f = finding_from_dict(json.loads(row["core_json"]))
+        if f.asset_id in r.assets:
+            r.findings[row["id"]] = f
+    r.coverage = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records")]
+    r.blind_spots = PLATFORM_BLIND_SPOTS
+    return r
+
+
+# ----------------------------------------------------------------------------------------------------- finding workflow
+def update_finding(ws: Workspace, fid: str, status: str | None = None, owner: str | None = None, team: str | None = None, note: str | None = None, actor: str = "user") -> dict:
+    row = ws.one("SELECT status, owner, team FROM findings WHERE id=?", (fid,))
+    if not row:
+        raise KeyError(fid)
+    if status is not None and status not in FINDING_STATUSES:
+        raise ValueError(f"status must be one of {', '.join(FINDING_STATUSES)}")
+    if status is not None and status != row["status"]:
+        ws.x("UPDATE findings SET status=?, resolved_at=CASE WHEN ?='resolved' THEN ? ELSE resolved_at END WHERE id=?", (status, status, now_iso(), fid))
+        ws.event("finding", fid, "status_changed", actor, "status", row["status"], status, note or "")
+        note = None
+    for field, val in (("owner", owner), ("team", team)):
+        if val is not None and val != row[field]:
+            ws.x(f"UPDATE findings SET {field}=? WHERE id=?", (val, fid))
+            ws.event("finding", fid, "assigned", actor, field, row[field], val)
+    if note:
+        ws.event("finding", fid, "note", actor, note=note)
+    return finding_detail(ws, fid)
+
+
+def bulk_update(ws: Workspace, ids: list[str], **kw) -> int:
+    n = 0
+    for fid in ids:
+        try:
+            update_finding(ws, fid, **kw)
+            n += 1
+        except KeyError:
+            pass
+    return n
+
+
+def _finding_row(r: dict) -> dict:
+    row = json.loads(r["row_json"] or "{}")
+    row.update({"workflow_status": r["status"], "owner": r["owner"], "team": r["team"], "first_seen": r["first_seen"], "last_seen": r["last_seen"], "resolved_at": r["resolved_at"]})
+    return row
+
+
+def _descendants(ws: Workspace, ids: list[str]) -> set:
+    out, todo = set(), list(ids)
+    while todo:
+        i = todo.pop()
+        if i in out:
+            continue
+        out.add(i)
+        todo += [r["id"] for r in ws.q("SELECT id FROM assets WHERE parent_id=?", (i,))]
+    return out
+
+
+def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = "", track: str = "", asset_id: str = "", owner: str = "", team: str = "",
+                  confidence: str = "", usage_state: str = "", limit: int = 500, offset: int = 0, include_closed: bool = False) -> dict:
+    where, args = [], []
+    if not status and not include_closed:
+        where.append("f.status NOT IN ('resolved')")
+    if asset_id:
+        asset_id = ",".join(sorted(_descendants(ws, [a for a in asset_id.split(",") if a])))
+    for col, val in (("f.status", status), ("f.priority", priority), ("f.track", track), ("f.asset_id", asset_id), ("f.owner", owner), ("f.team", team),
+                     ("f.confidence", confidence), ("f.usage_state", usage_state)):
+        if val:
+            vs = [v for v in val.split(",") if v]
+            where.append(f"{col} IN ({','.join('?' * len(vs))})")
+            args += vs
+    if q:
+        where.append("(LOWER(f.title) LIKE ? OR LOWER(f.algorithm) LIKE ? OR LOWER(a.name) LIKE ? OR LOWER(f.location) LIKE ?)")
+        args += [f"%{q.lower()}%"] * 4
+    w = ("WHERE " + " AND ".join(where)) if where else ""
+    base = f"FROM findings f JOIN assets a ON a.id=f.asset_id {w}"
+    total = ws.one(f"SELECT COUNT(*) n {base}", args)["n"]
+    rows = ws.q(f"SELECT f.*, a.name asset_name, a.type asset_type {base} ORDER BY f.priority, f.first_seen DESC LIMIT ? OFFSET ?", (*args, min(limit, 2000), offset))
+    par = {r["id"]: (r["parent_id"], r["name"]) for r in ws.q("SELECT id, parent_id, name FROM assets")}
+    out = []
+    for r in rows:
+        root, hops = r["asset_id"], 0
+        while par.get(root, (None,))[0] and hops < 8:           # a finding on a port or certificate belongs to the host that was declared
+            root, hops = par[root][0], hops + 1
+        row = {**_finding_row(r), "id": r["id"], "asset_name": r["asset_name"], "asset_type": r["asset_type"], "group_id": root, "group_name": par.get(root, (None, r["asset_name"]))[1]}
+        row["card"], row["port"] = finding_card(row)
+        out.append(row)
+    return {"total": total, "items": out}
+
+
+def finding_card(f: dict) -> tuple[str, str]:
+    """Which service the finding is about (SSH, TLS on a port, certificate ...), so the page can group findings into cards."""
+    m = (f.get("methods") or "") if isinstance(f.get("methods"), str) else ",".join(f.get("methods") or [])
+    loc = f.get("location") or ""
+    mm = re.search(r":(\d{1,5})(?:#|$)", loc)
+    port = mm.group(1) if mm else ""
+    suffix = f" (port {port})" if port else ""
+    if "ssh" in m.lower() or (f.get("title") or "").lower().startswith("ssh"):
+        return "SSH" + suffix, port
+    if f.get("category") == "certificate" or f.get("asset_type") == "certificate":
+        return "Certificates" + suffix, port
+    if "tls" in m.lower() or "net." in m.lower():
+        return "TLS" + suffix, port
+    t = (f.get("asset_type") or "other").replace("_", " ")
+    return "Configuration: " + t if "config" in m.lower() or "artifact" in m.lower() else t[:1].upper() + t[1:], port
+
+
+def finding_detail(ws: Workspace, fid: str) -> dict:
+    r = ws.one("SELECT f.*, a.name asset_name, a.type asset_type, a.cov_status asset_cov FROM findings f JOIN assets a ON a.id=f.asset_id WHERE f.id=?", (fid,))
+    if not r:
+        raise KeyError(fid)
+    d = json.loads(r["core_json"])
+    row = _finding_row(r)
+    return {"id": fid, "asset": {"id": r["asset_id"], "name": r["asset_name"], "type": r["asset_type"], "coverage_status": r["asset_cov"]}, "workflow": {
+            "status": r["status"], "owner": r["owner"], "team": r["team"], "first_seen": r["first_seen"], "last_seen": r["last_seen"], "resolved_at": r["resolved_at"],
+            "first_run": r["first_run"], "last_run": r["last_run"]}, "finding": d, "row": row, "history": ws.events("finding", fid),
+            "why_flagged": explain(d, row)}
+
+
+def explain(f: dict, row: dict) -> dict:
+    """Evidence-based explanation: why flagged, what is known, what is uncertain, what to do."""
+    ev = f.get("evidence", [])
+    known = [f"Algorithm/feature: {f.get('algorithm')} ({f.get('purpose')}); usage state: {f.get('usage_state')}",
+             f"Evidence quality: {f.get('evidence_quality')}; found by: {', '.join(sorted({e['method'] for e in ev})) or 'n/a'}"]
+    for k in ("classical_risk", "quantum_risk", "hndl"):
+        r = f.get(k) or {}
+        if r.get("reasons"):
+            known.append(f"{k.replace('_', ' ')}: {r.get('level')} - {'; '.join(r['reasons'][:3])}")
+    unc = []
+    if f.get("usage_state") in ("configured", "declared_only", "supported_not_enabled", "used_in_code"):
+        unc.append(f"'{f.get('usage_state')}' is not proof of use in production traffic.")
+    if f.get("evidence_quality") in ("heuristic", "declared", "inferred"):
+        unc.append(f"Evidence is '{f.get('evidence_quality')}': verify before acting.")
+    for e in ev:
+        unc += [x for x in e.get("limitations", [])][:2]
+    return {"why": (f.get("priority") or {}).get("reasons", []), "known": known, "uncertain": list(dict.fromkeys(unc))[:6],
+            "recommended": [r.get("action") for r in f.get("recommendations", [])], "recommendation_details": f.get("recommendations", [])}
+
+
+# ------------------------------------------------------------------------------------------------------------- metrics
+def snapshot_metrics(ws: Workspace, run_id: str = "", label: str = ""):
+    by_status = {r["status"]: r["n"] for r in ws.q("SELECT status, COUNT(*) n FROM findings GROUP BY status")}
+    by_prio = {r["priority"]: r["n"] for r in ws.q("SELECT priority, COUNT(*) n FROM findings WHERE status IN ('open','triaged','in_progress','mitigated') GROUP BY priority")}
+    by_track = {r["track"]: r["n"] for r in ws.q("SELECT track, COUNT(*) n FROM findings WHERE status IN ('open','triaged','in_progress','mitigated') GROUP BY track")}
+    cov = {r["cov_status"]: r["n"] for r in ws.q("SELECT cov_status, COUNT(*) n FROM assets WHERE archived=0 AND parent_id IS NULL GROUP BY cov_status")}
+    ws.x("INSERT INTO metrics(ts,run_id,label,json) VALUES(?,?,?,?)", (now_iso(), run_id, label, json.dumps({"findings_by_status": by_status, "open_by_priority": by_prio, "open_by_track": by_track, "coverage": cov})))
+
+
+def trend(ws: Workspace) -> list[dict]:
+    return [{"ts": r["ts"], "run_id": r["run_id"], "label": r["label"], **json.loads(r["json"])} for r in ws.q("SELECT * FROM metrics ORDER BY id")]
+
+
+# ---------------------------------------------------------------------------------------------------------------- views
+def dashboard(ws: Workspace) -> dict:
+    run = current_run(ws)
+    rd = core.readiness_by_asset(run)
+    top_assets = [r for r in ws.q("SELECT id FROM assets WHERE archived=0 AND parent_id IS NULL")]
+    cov = Counter(r["cov_status"] for r in ws.q("SELECT cov_status FROM assets WHERE archived=0 AND parent_id IS NULL"))
+    fst = {r["status"]: r["n"] for r in ws.q("SELECT status, COUNT(*) n FROM findings GROUP BY status")}
+    active = "('open','triaged','in_progress','mitigated')"
+    prio = {r["priority"]: r["n"] for r in ws.q(f"SELECT priority, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY priority")}
+    tracks = {r["track"]: r["n"] for r in ws.q(f"SELECT track, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY track")}
+    types = ws.q("SELECT type, COUNT(*) n FROM assets WHERE archived=0 AND parent_id IS NULL GROUP BY type ORDER BY n DESC")
+    gaps = ws.q("SELECT id, name, type, cov_status FROM assets WHERE archived=0 AND parent_id IS NULL AND cov_status NOT IN ('assessed') ORDER BY cov_status LIMIT 8")
+    unassigned = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND owner='' AND team=''")["n"]
+    hndl = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND json_extract(row_json,'$.hndl') IN ('high','critical')")["n"]
+    return {"assets_top_level": len(top_assets), "assets_total": ws.one("SELECT COUNT(*) n FROM assets WHERE archived=0")["n"], "coverage": dict(cov),
+            "readiness": dict(Counter(r["readiness_class"] for r in rd)), "findings_by_status": fst, "open_by_priority": prio, "open_by_track": tracks,
+            "asset_types": types, "least_covered": gaps, "unassigned_open_findings": unassigned, "hndl_high": hndl, "pending_proposals": ws.one("SELECT COUNT(*) n FROM proposals WHERE status='pending'")["n"],
+            "sources": ws.one("SELECT COUNT(*) n FROM sources")["n"], "trend": trend(ws)[-30:],
+            "statement": "No asset is ever labelled 'ready'. Readiness classes describe evidence, not safety; unassessed or partially assessed assets are listed under coverage."}
+
+
+def coverage_view(ws: Workspace) -> dict:
+    run = current_run(ws)
+    rep = core.coverage_report(run)
+    rows = []
+    for a in ws.q("SELECT id, name, type, cov_status, cov_json, last_assessed, declared, parent_id FROM assets WHERE archived=0 AND parent_id IS NULL ORDER BY name"):
+        det = json.loads(a["cov_json"] or "{}").get("detail", {})
+        recs = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (a["id"],))]
+        rows.append({"id": a["id"], "name": a["name"], "type": a["type"], "status": a["cov_status"], "last_assessed": a["last_assessed"], "declared_only": bool(a["declared"]),
+                     "missing_methods": det.get("missing", []), "problems": det.get("problems", [])[:6],
+                     "methods": [{"method": c["method"], "result": c["result"], "reason": c.get("reason", "")} for c in recs][:40]})
+    return {"summary": rep.get("totals"), "blind_spots": run.blind_spots, "assets": rows, "gaps": [g for g in rep.get("gaps", []) if g["asset_id"] in {x["id"] for x in rows}][:200],
+            "confidence_note": "An asset with no findings is NOT secure or PQC-ready: see its status and missing methods. Fewer assessed methods lower confidence in every conclusion."}
+
+
+def migration_view(ws: Workspace) -> dict:
+    """Phase membership uses the same rules as the roadmap report but over ALL findings (the roadmap lists a capped sample), so progress is real."""
+    run = current_run(ws, include_closed=True)
+    status = {r["id"]: r["status"] for r in ws.q("SELECT id, status FROM findings")}
+    rm = core.roadmap(run)
+    rows = core.inventory_rows(run)
+    member = {
+        0: [r for r in rows if r["track"] == "classical_hygiene" and r["priority"] in ("P0", "P1", "P2")],
+        2: [r for r in rows if r["purpose"].startswith("key_establishment") and r["pqc_state"] == "classical_public_key" and r["hndl"] in ("critical", "high", "medium")],
+        3: [r for r in rows if r["pqc_state"] == "classical_public_key" and "signature" in r["purpose"]],
+        4: [r for r in rows if r["migration_readiness"] in ("classical_blocked_vendor", "classical_blocked_code_change", "classical_requires_stack_upgrade")],
+        5: [r for r in rows if r["algorithm"] == "UNKNOWN" or r["status"] == "unresolved"],
+    }
+    gap_assets = [x for x in core.readiness_by_asset(run) if x["readiness_class"] in ("cannot_be_assessed", "incomplete_evidence")]
+    phases = []
+    for p in rm.get("phases", []):
+        n = p["phase"]
+        base = {"phase": n, "name": p["name"], "dependencies": p.get("dependencies", []), "verification": p.get("verification", [])}
+        if n in member:
+            ids = list(dict.fromkeys(r["finding_id"] for r in member[n]))
+            c = Counter(status.get(i, "open") for i in ids)
+            done = c["resolved"] + c["mitigated"]
+            phases.append({**base, "kind": "findings", "total": len(ids), "by_status": dict(c), "done": done, "progress_pct": round(100 * done / len(ids)) if ids else None})
+        elif n == 1:
+            phases.append({**base, "kind": "visibility", "total": len(gap_assets), "by_status": {"gap": len(gap_assets)}, "done": 0, "progress_pct": None,
+                           "assets": [{"id": g["asset_id"], "name": g["asset_name"], "class": g["readiness_class"], "why": "; ".join(g["reasons"])[:200]} for g in gap_assets[:50]]})
+        else:
+            phases.append({**base, "kind": "ongoing", "total": 0, "by_status": {}, "done": 0, "progress_pct": None})
+    return {"phases": phases, "statement": rm.get("statement"), "never": rm.get("never"), "trend": trend(ws)}
+
+
+# ------------------------------------------------------------------------------------------------------ asset queries
+def _asset_row(r: dict, nf: dict | None = None) -> dict:
+    return {"id": r["id"], "name": r["name"], "type": r["type"], "core_type": r["core_type"], "class_state": r["class_state"], "class_reason": r["class_reason"],
+            "coverage": r["cov_status"], "exposure": r["exposure"], "owner": r["owner"], "team": r["team"], "criticality": r["criticality"], "declared": bool(r["declared"]),
+            "first_seen": r["first_seen"], "last_seen": r["last_seen"], "last_assessed": r["last_assessed"], "parent_id": r["parent_id"], "tags": json.loads(r["tags_json"] or "[]"),
+            "open_findings": (nf or {}).get(r["id"], 0), "ports": (json.loads(r["attrs_json"] or "{}").get("ports") or {}).get("v", "")}
+
+
+def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "", exposure: str = "", owner: str = "", team: str = "", limit: int = 500, offset: int = 0, children: bool = False) -> dict:
+    where, args = ["a.archived=0"], []
+    if not children:
+        where.append("a.parent_id IS NULL")
+    if coverage == "gaps":                                      # everything that is not fully assessed
+        where.append("a.cov_status != 'assessed'")
+        coverage = ""
+    for col, val in (("a.type", type_), ("a.cov_status", coverage), ("a.exposure", exposure), ("a.owner", owner), ("a.team", team)):
+        if val:
+            vs = [v for v in val.split(",") if v]
+            where.append(f"{col} IN ({','.join('?' * len(vs))})")
+            args += vs
+    if q:
+        where.append("(LOWER(a.name) LIKE ? OR LOWER(a.attrs_json) LIKE ?)")
+        args += [f"%{q.lower()}%"] * 2
+    w = " AND ".join(where)
+    total = ws.one(f"SELECT COUNT(*) n FROM assets a WHERE {w}", args)["n"]
+    rows = ws.q(f"SELECT a.* FROM assets a WHERE {w} ORDER BY a.name LIMIT ? OFFSET ?", (*args, min(limit, 2000), offset))
+    parent = {r["id"]: r["parent_id"] for r in ws.q("SELECT id, parent_id FROM assets")}
+    nf: dict = {}
+    for r in ws.q("SELECT asset_id, COUNT(*) n FROM findings WHERE status IN ('open','triaged','in_progress') GROUP BY asset_id"):
+        a, hops = r["asset_id"], 0
+        while a and hops < 8:                       # a finding on a port counts toward the host (and any higher parent)
+            nf[a] = nf.get(a, 0) + r["n"]
+            a, hops = parent.get(a), hops + 1
+    kids = Counter(v for v in parent.values() if v)
+    items = [_asset_row(r, nf) for r in rows]
+    for it in items:
+        it["children"] = kids.get(it["id"], 0)
+    return {"total": total, "items": items}
+
+
+def asset_detail(ws: Workspace, aid: str) -> dict:
+    r = ws.one("SELECT * FROM assets WHERE id=?", (aid,))
+    if not r:
+        raise KeyError(aid)
+    core_d = json.loads(r["core_json"])
+    ctx = core_d.get("context") or {}
+    rels = ws.q("SELECT rel.src, rel.dst, rel.kind, rel.state, sa.name sname, da.name dname, sa.type stype, da.type dtype FROM relationships rel "
+                "LEFT JOIN assets sa ON sa.id=rel.src LEFT JOIN assets da ON da.id=rel.dst WHERE rel.src=? OR rel.dst=?", (aid, aid))
+    cov = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (aid,))]
+    for ch in ws.q("SELECT id, name FROM assets WHERE parent_id=? AND archived=0 AND core_type='network_endpoint'", (aid,)):      # what was checked on its ports counts here
+        cov += [{**json.loads(x["rec_json"]), "scope": ch["name"]} for x in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (ch["id"],))]
+    st = json.loads(r["cov_json"] or "{}")
+    t = ws.get_type(r["type"]) or {}
+    srcs = [ws.one("SELECT id, kind, name FROM sources WHERE id=?", (s,)) for s in json.loads(r["source_ids_json"] or "[]")]
+    return {**_asset_row(r), "fields": field_view(ws, r), "type_info": t, "coverage_status": r["cov_status"], "coverage_detail": st, "coverage_records": cov,
+            "visibility_gaps": ctx.get("visibility_gaps", []), "relationships": [{"from": x["src"], "from_name": x["sname"], "to": x["dst"], "to_name": x["dname"], "kind": x["kind"], "state": x["state"]} for x in rels],
+            "findings": list_findings(ws, asset_id=aid, include_closed=True, limit=500)["items"],
+            "children": [dict(c) for c in ws.q("SELECT id, name, type, cov_status coverage FROM assets WHERE parent_id=? AND archived=0 ORDER BY name", (aid,))],
+            "needs": [{"text": t, "to": k} for t, k in NEEDS.get(r["type"], [])] if r["cov_status"] in ("not_assessed", "unknown") and not json.loads(r["source_ids_json"] or "[]") or (r["declared"] and r["type"] in NEEDS) else [],
+            "history": ws.events("asset", aid), "sources": [s for s in srcs if s],
+            "statement": "No findings does not mean secure or PQC-ready: check what was and was not assessed." if r["cov_status"] != "assessed" else "Every method required for this asset type succeeded; this still does not make it PQC-ready."}
+
+
+def asset_detail_min(ws: Workspace, aid: str) -> dict | None:
+    r = ws.one("SELECT id, name, type, attrs_json FROM assets WHERE id=? AND archived=0", (aid,))
+    if not r:
+        return None
+    d = dict(r)
+    d["ports"] = (json.loads(d.pop("attrs_json") or "{}").get("ports") or {}).get("v", "")
+    return d
+
+
+# ------------------------------------------------------------------------------------------- host/port roll-up, delete, needs
+def _host_of(endpoint_name: str) -> str:
+    n = endpoint_name.strip()
+    if n.startswith("[") and "]" in n:
+        return n[1:n.index("]")]
+    return n.rsplit(":", 1)[0] if n.count(":") == 1 else n
+
+
+def rollup(ws: Workspace):
+    """Scanned 'host:port' endpoints become children of the asset the user declared for that host, and the declared asset's coverage is derived
+    from its ports (so 443 being assessed is no longer shown as 'declared only'). 'Assessed' then means: every port you asked to check was assessed -
+    other ports were not probed, and the note says so."""
+    hosts = {}
+    for r in ws.q("SELECT id, name FROM assets WHERE archived=0 AND core_type NOT IN ('network_endpoint','certificate')"):
+        hosts.setdefault(r["name"].lower(), r["id"])
+    touched = set()
+    for e in ws.q("SELECT id, name, parent_id FROM assets WHERE archived=0 AND core_type='network_endpoint'"):
+        hid = hosts.get(e["name"].lower()) or hosts.get(_host_of(e["name"]).lower())
+        if hid and hid != e["id"]:
+            if e["parent_id"] != hid:
+                ws.x("UPDATE assets SET parent_id=? WHERE id=?", (hid, e["id"]))
+            add_relationship(ws, hid, e["id"], "contains", "confirmed")
+            touched.add(hid)
+    for hid in touched:
+        kids = ws.q("SELECT name, cov_status, last_assessed FROM assets WHERE parent_id=? AND core_type='network_endpoint'", (hid,))
+        sts = [k["cov_status"] for k in kids]
+        if not sts:
+            continue
+        if all(x == "assessed" for x in sts):
+            agg = "assessed"
+        elif any(x in ("assessed", "partially_assessed") for x in sts):
+            agg = "partially_assessed"
+        elif any(x in ("assessment_failed", "inaccessible") for x in sts):
+            agg = "assessment_failed"
+        else:
+            agg = "not_assessed"
+        ports = {k["name"].rsplit(":", 1)[-1]: k["cov_status"] for k in kids}
+        la = max((k["last_assessed"] for k in kids if k["last_assessed"]), default=None)
+        det = {"status": agg, "ports": ports, "note": "Status is derived from the ports that were probed. Ports that were not probed are not covered.",
+               "detail": {"missing": [], "problems": [{"method": f"port {p}", "result": c, "reason": "probe did not complete" if c not in ("assessed", "partially_assessed") else ""} for p, c in ports.items() if c != "assessed"]}}
+        ws.x("UPDATE assets SET cov_status=?, cov_json=?, declared=0, last_assessed=COALESCE(?, last_assessed) WHERE id=?", (agg, json.dumps(det), la, hid))
+
+
+def delete_assets(ws: Workspace, ids: list[str]) -> int:
+    """Hard delete (asset, its children, their findings, coverage and relationships). History events stay, so deletion is itself recorded."""
+    todo, seen = list(ids), set()
+    while todo:
+        i = todo.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        todo += [r["id"] for r in ws.q("SELECT id FROM assets WHERE parent_id=?", (i,))]
+    n = 0
+    for i in seen:
+        row = ws.one("SELECT name FROM assets WHERE id=?", (i,))
+        if not row:
+            continue
+        ws.x("DELETE FROM findings WHERE asset_id=?", (i,))
+        ws.x("DELETE FROM coverage_records WHERE asset_id=?", (i,))
+        ws.x("DELETE FROM relationships WHERE src=? OR dst=?", (i, i))
+        ws.x("DELETE FROM assets WHERE id=?", (i,))
+        ws.event("asset", i, "deleted", "user", note=row["name"])
+        n += 1
+    return n
+
+
+# What an asset type needs before anything can be said about it (shown instead of leaving a bare placeholder).
+NEEDS = {
+    "sbom": [("Upload the SBOM file (CycloneDX or SPDX JSON)", "upload")],
+    "certificate": [("Upload the certificate (PEM) or probe the host that serves it", "upload")],
+    "repository": [("Upload an archive (zip or tar) of the repository", "upload")],
+    "config_file": [("Upload the configuration file", "upload")],
+    "container_image": [("Upload the image as a tar from docker save", "upload")],
+    "k8s_cluster": [("Connect the cluster with its API address and a read-only token", "connections")],
+    "k8s_node": [("Connect the cluster", "connections")], "k8s_workload": [("Connect the cluster", "connections")],
+    "cloud_account": [("Connect the cloud account", "connections")], "cloud_resource": [("Connect the cloud account or import an export", "connections")],
+    "kms": [("Connect the cloud account or import a key export", "connections")], "kms_key": [("Connect the cloud account or import a key export", "connections")],
+    "key_vault": [("Connect the cloud account or import a key export", "connections")],
+    "cdn": [("Connect the CDN account", "connections")], "cdn_zone": [("Connect the CDN account", "connections")],
+    "network_appliance": [("Upload the device configuration export", "upload")], "firewall": [("Upload its configuration export, or probe its management or VPN address", "upload")],
+    "vpn_gateway": [("Probe its address, or upload its configuration", "upload")],
+    "database": [("Probe its address, or upload its configuration", "upload")], "storage": [("Upload an inventory export, or probe its address", "upload")],
+    "pki": [("Upload the CA certificates", "upload")], "certificate_authority": [("Upload the CA certificate", "upload")], "hsm": [("Upload an inventory export", "upload")],
+    "identity_provider": [("Probe its address, or upload its configuration", "upload")], "saas_platform": [("Third-party services expose little; probe the public endpoint", "none")],
+    "pipeline": [("Upload the repository containing the pipeline definitions", "upload")], "library": [("Upload the SBOM or repository that contains it", "upload")], "binary": [("Upload the file or the host filesystem", "upload")],
+}
+
+
+def recent_changes(ws: Workspace, limit: int = 200) -> list[dict]:
+    """Everything people (and imports) changed, newest first, with readable names: for the Activity page."""
+    out = []
+    for e in ws.q("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)):
+        name = ""
+        if e["entity"] == "asset":
+            r = ws.one("SELECT name FROM assets WHERE id=?", (e["entity_id"],))
+            name = r["name"] if r else (e["note"] or "")
+        elif e["entity"] == "finding":
+            r = ws.one("SELECT a.name n, f.title t FROM findings f JOIN assets a ON a.id=f.asset_id WHERE f.id=?", (e["entity_id"],))
+            name = f"{r['t']} ({r['n']})" if r else ""
+        elif e["entity"] == "credential":
+            name = "Stored key"
+        elif e["entity"] == "source":
+            r = ws.one("SELECT name FROM sources WHERE id=?", (e["entity_id"],))
+            name = r["name"] if r else ""
+        out.append({"ts": e["ts"], "entity": e["entity"], "kind": e["kind"], "actor": e["actor"], "name": name, "field": e["field"], "old": e["old"], "new": e["new"], "note": (e["note"] or "")[:200]})
+    return out

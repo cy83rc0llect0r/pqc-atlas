@@ -1,0 +1,519 @@
+"""Local web server + JSON API for the workspace. Stdlib only. Single-user, read-only toward every assessed system.
+
+Security model (see docs/PLATFORM.md): binds 127.0.0.1 by default; every request needs the per-start token (cookie, set once from the URL printed at startup);
+the Host header must be loopback (DNS-rebinding defence); state-changing requests must carry a same-origin Origin header (CSRF defence) and JSON/octet content;
+responses carry a strict CSP; secrets are write-only (the API never returns a stored credential); errors never include tracebacks or request secrets."""
+from __future__ import annotations
+
+import csv
+import hmac
+import io
+import json
+import mimetypes
+import re
+import secrets
+import threading
+import time
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .. import __version__
+from ..engine import run_scan
+from ..reports import core, diff, exports, render
+from ..scope import ScopeError, scope_from_dict
+from . import connectors as CN
+from . import ingest as I
+from . import jobs as J
+from . import llm as LLM
+from . import printable as PRINT
+from . import service as S
+from .db import FINDING_STATUSES, Workspace
+from .vault import Vault, VaultError
+
+STATIC = Path(__file__).parent / "static"
+MAX_JSON = 2_000_000
+MAX_UPLOAD = 200 * 1024 * 1024
+LOOPBACK = {"127.0.0.1", "localhost", "[::1]"}
+
+
+class ApiError(Exception):
+    def __init__(self, code: int, msg: str):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+def _csv(rows: list[list]) -> str:
+    out = io.StringIO()
+    w = csv.writer(out)
+    for r in rows:
+        w.writerow([exports._csv_safe(c) for c in r])
+    return out.getvalue()
+
+
+class App:
+    def __init__(self, ws: Workspace, vault: Vault, token: str):
+        self.ws, self.vault, self.token = ws, vault, token
+        self.jobs = J.Jobs(ws, vault)
+        S.rollup(ws)                                   # tidy results stored by earlier versions
+        self.lock = threading.Lock()
+
+    # -------------------------------------------------------------------------------------------------- routes
+    def get(self, path: str, qs: dict):
+        q = lambda k, d="": (qs.get(k) or [d])[0]  # noqa: E731
+        ws = self.ws
+        if path == "/api/capabilities":
+            try:
+                import paramiko  # noqa: F401
+                ssh = True
+            except ImportError:
+                ssh = False
+            return {"ssh": ssh}
+        if path == "/api/changes":
+            return {"changes": S.recent_changes(ws)}
+        if path == "/api/jobs/history":
+            return {"jobs": ws.get_setting("job_history", [])[::-1]}
+        if path == "/api/llm":
+            return {"config": LLM.config(ws), "providers": LLM.PROVIDERS, "reports": LLM.reports(ws)}
+        if path == "/api/summary":
+            return S.dashboard(ws) | {"version": __version__, "vault_mode": self.vault.mode}
+        if path == "/api/assets":
+            return S.list_assets(ws, q("q"), q("type"), q("coverage"), q("exposure"), q("owner"), q("team"), int(q("limit", "500")), int(q("offset", "0")), q("children") == "1")
+        m = re.fullmatch(r"/api/assets/([\w.:-]+)", path)
+        if m:
+            try:
+                return S.asset_detail(ws, m[1])
+            except KeyError:
+                raise ApiError(404, "unknown asset") from None
+        if path == "/api/types":
+            return {"types": ws.list_types()}
+        if path == "/api/findings":
+            return S.list_findings(ws, q("q"), q("status"), q("priority"), q("track"), q("asset"), q("owner"), q("team"), q("confidence"), q("usage_state"), int(q("limit", "500")), int(q("offset", "0")), q("closed") == "1")
+        m = re.fullmatch(r"/api/findings/([\w.:-]+)", path)
+        if m:
+            try:
+                return S.finding_detail(ws, m[1])
+            except KeyError:
+                raise ApiError(404, "unknown finding") from None
+        if path == "/api/coverage":
+            return S.coverage_view(ws)
+        if path == "/api/migration":
+            return S.migration_view(ws)
+        if path == "/api/sources":
+            return {"sources": ws.q("SELECT id,kind,name,created,last_run,last_status,last_detail FROM sources ORDER BY created DESC"), "runs": ws.q("SELECT id,source_id,kind,label,started,summary_json FROM runs ORDER BY started DESC LIMIT 100")}
+        if path == "/api/connectors":
+            return {"connectors": [c.describe() for c in CN.REGISTRY.values()], "credentials": self.vault.list(), "vault_mode": self.vault.mode}
+        if path == "/api/credentials":
+            return {"credentials": self.vault.list(), "vault_mode": self.vault.mode}
+        m = re.fullmatch(r"/api/proposals/([\w-]+)", path)
+        if m:
+            try:
+                return I.get_proposal(ws, m[1])
+            except KeyError:
+                raise ApiError(404, "unknown proposal") from None
+        if path == "/api/proposals":
+            return {"pending": [json.loads(r["proposal_json"]) for r in ws.q("SELECT proposal_json FROM proposals WHERE status='pending' ORDER BY created DESC LIMIT 50")]}
+        if path == "/api/jobs":
+            return {"jobs": self.jobs.recent()}
+        m = re.fullmatch(r"/api/jobs/([\w-]+)", path)
+        if m:
+            j = self.jobs.get(m[1])
+            if not j:
+                old = next((x for x in ws.get_setting("job_history", []) if x["id"] == m[1]), None)
+                if not old:
+                    raise ApiError(404, "unknown job")
+                return {**old, "title": "Assessment", "prompt": None, "report": old.get("report")}
+            return j.view()
+        if path == "/api/owners":
+            return {"owners": [r["v"] for r in ws.q("SELECT DISTINCT owner v FROM findings WHERE owner!='' UNION SELECT DISTINCT owner FROM assets WHERE owner!=''")],
+                    "teams": [r["v"] for r in ws.q("SELECT DISTINCT team v FROM findings WHERE team!='' UNION SELECT DISTINCT team FROM assets WHERE team!=''")]}
+        m = re.fullmatch(r"/api/export/([\w.-]+)", path)
+        if m:
+            return self.export(m[1])
+        raise ApiError(404, "not found")
+
+    def export(self, name: str):
+        run = S.current_run(self.ws, include_closed=False)
+        if name == "findings.csv":
+            rows = [["finding_id", "asset", "asset_type", "priority", "track", "status", "owner", "team", "algorithm", "usage_state", "evidence_quality", "confidence", "title", "location", "first_seen", "last_seen"]]
+            for f in S.list_findings(self.ws, include_closed=True, limit=2000)["items"]:
+                rows.append([f["id"], f["asset_name"], f["asset_type"], f.get("priority"), f.get("track"), f["status"], f.get("owner", ""), f.get("team", ""), f.get("algorithm"), f.get("usage_state"),
+                             f.get("evidence_quality"), f.get("confidence"), f.get("title"), f.get("location"), f.get("first_seen"), f.get("last_seen")])
+            return ("text/csv", _csv(rows))
+        if name == "report.html":
+            return ("text/html", PRINT.html_report(self.ws))
+        table = {"inventory.csv": ("text/csv", exports.inventory_csv), "coverage.csv": ("text/csv", exports.coverage_csv), "cmdb.csv": ("text/csv", exports.cmdb_csv),
+                 "state.json": ("application/json", exports.to_json), "sarif.json": ("application/json", exports.sarif), "cbom.json": ("application/json", exports.cbom),
+                 "siem.jsonl": ("application/x-ndjson", exports.siem_jsonl), "report.html": ("text/html", render.html_report), "report.md": ("text/markdown", render.markdown),
+                 "roadmap.json": ("application/json", lambda r: json.dumps(core.roadmap(r), indent=1, default=str))}
+        if name not in table:
+            raise ApiError(404, "unknown export")
+        ct, fn = table[name]
+        return (ct, fn(run))
+
+    def post(self, path: str, body: dict | None, raw: bytes | None, headers):
+        ws = self.ws
+        if path == "/api/upload":
+            fn = re.sub(r"[\r\n\x00/\\]", "_", headers.get("X-Filename", "upload"))[:200] or "upload"
+            if not raw:
+                raise ApiError(400, "empty upload")
+            return I.propose(ws, fn, raw)
+        body = body or {}
+        m = re.fullmatch(r"/api/proposals/([\w-]+)/confirm", path)
+        if m:
+            try:
+                return I.execute(ws, m[1], body.get("choice"), body.get("type") or None)
+            except KeyError:
+                raise ApiError(404, "unknown proposal") from None
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
+        if path == "/api/assets":
+            try:
+                return I.add_manual(ws, body.get("name", ""), body.get("type", ""), body.get("attrs") or {}, body.get("owner", ""), body.get("team", ""), body.get("criticality", ""), body.get("exposure", ""))
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
+        if path == "/api/assets/bulk-delete":
+            ids = [i for i in (body.get("ids") or []) if isinstance(i, str)]
+            if not ids:
+                raise ApiError(400, "no assets selected")
+            return {"ok": True, "deleted": S.delete_assets(self.ws, ids)}
+        if path == "/api/assets/bulk-text":
+            items = I.items_from_hostlist(body.get("text", ""))
+            if not items:
+                raise ApiError(400, "no hosts, domains, IPs or URLs recognised")
+            src = "src-manual"
+            if not ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+                ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "manual", "Manual entry", S.now_iso()))
+            return {"result": I._declare(ws, items, src, "pasted list"), "recognised": len(items)}
+        if path == "/api/subdomains":
+            from . import subdomains as SD
+            try:
+                names = SD.find(body.get("domain", ""))
+            except CN.ConnectorError as e:
+                raise ApiError(502, f"Could not look up subdomains: {e}") from None
+            return {"names": names}
+        if path == "/api/types":
+            try:
+                return ws.add_type(body.get("id", ""), body.get("label", ""), body.get("group", "custom"), body.get("parent") or None, body.get("attrs") or [])
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
+        if path == "/api/findings/bulk":
+            if body.get("status") and body["status"] not in FINDING_STATUSES:
+                raise ApiError(400, "invalid status")
+            return {"updated": S.bulk_update(ws, body.get("ids") or [], status=body.get("status"), owner=body.get("owner"), team=body.get("team"), note=body.get("note"))}
+        if path == "/api/credentials":
+            kind = body.get("kind", "")
+            if kind not in CN.REGISTRY:
+                raise ApiError(400, "unknown connector kind")
+            try:
+                cid = self.vault.put(kind, body.get("label", ""), body.get("fields") or {})
+            except VaultError as e:
+                raise ApiError(400, str(e)) from None
+            return {"id": cid, "credentials": self.vault.list()}
+        m = re.fullmatch(r"/api/connectors/([\w-]+)/run", path)
+        if m:
+            return self.run_connector(m[1], body)
+        if path == "/api/scan":
+            return self.active_scan(body)
+        if path == "/api/jobs":
+            try:
+                return self.jobs.start(body).view()
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
+        m = re.fullmatch(r"/api/jobs/([\w-]+)/(answer|cancel)", path)
+        if m:
+            j = self.jobs.get(m[1])
+            if not j:
+                raise ApiError(404, "unknown job")
+            if m[2] == "cancel":
+                j.cancel()
+                return j.view()
+            if not j.answer(body.get("prompt_id", ""), body):
+                raise ApiError(409, "that question is no longer open")
+            return {"ok": True}
+        if path == "/api/llm/test":
+            try:
+                return LLM.test(ws, self.vault)
+            except (CN.ConnectorError, VaultError) as e:
+                raise ApiError(502, f"Report writer: {e}") from None
+        if path == "/api/llm/report":
+            try:
+                return LLM.generate(ws, self.vault)
+            except (CN.ConnectorError, VaultError) as e:
+                raise ApiError(502, f"Report writer: {e}") from None
+        if path == "/api/settings":
+            for k in ("hndl_horizon_years",):
+                if k in body:
+                    ws.set_setting(k, int(body[k]))
+            return {"ok": True}
+        raise ApiError(404, "not found")
+
+    def put_llm(self, body: dict):
+        c = {**LLM.DEFAULT, **(self.ws.get_setting("llm", {}) or {})}
+        for k in ("enabled", "auto"):
+            if k in body:
+                c[k] = bool(body[k])
+        if str(body.get("max_tokens") or "").isdigit():
+            c["max_tokens"] = max(500, min(int(body["max_tokens"]), 64000))
+        for k in ("provider", "model", "base_url"):
+            if isinstance(body.get(k), str):
+                c[k] = body[k].strip()
+        if c["provider"] not in LLM.PROVIDERS:
+            raise ApiError(400, "unknown provider")
+        if c["base_url"] and not (c["base_url"].startswith("https://") or c["base_url"].startswith("http://127.0.0.1") or c["base_url"].startswith("http://localhost")):
+            raise ApiError(400, "the endpoint must use https")
+        self.ws.set_setting("llm", c)
+        row = self.ws.one("SELECT id FROM credentials WHERE kind='llm' ORDER BY updated DESC LIMIT 1")
+        try:
+            if body.get("delete_key") and row:
+                self.vault.delete(row["id"])
+            elif body.get("api_key"):
+                self.vault.put("llm", "Report writer key", {"api_key": body["api_key"]}, cred_id=row["id"] if row else None)
+        except VaultError as e:
+            raise ApiError(400, str(e)) from None
+        return {"config": LLM.config(self.ws)}
+
+    def patch(self, path: str, body: dict):
+        ws = self.ws
+        m = re.fullmatch(r"/api/findings/([\w.:-]+)", path)
+        if m:
+            if body.get("status") and body["status"] not in FINDING_STATUSES:
+                raise ApiError(400, "invalid status")
+            try:
+                return S.update_finding(ws, m[1], body.get("status"), body.get("owner"), body.get("team"), body.get("note"))
+            except KeyError:
+                raise ApiError(404, "unknown finding") from None
+        m = re.fullmatch(r"/api/assets/([\w.:-]+)", path)
+        if m:
+            aid = m[1]
+            if not ws.one("SELECT 1 FROM assets WHERE id=?", (aid,)):
+                raise ApiError(404, "unknown asset")
+            for col in ("owner", "team", "criticality", "exposure"):
+                if col in body:
+                    old = ws.one(f"SELECT {col} v FROM assets WHERE id=?", (aid,))["v"]
+                    ws.x(f"UPDATE assets SET {col}=? WHERE id=?", (str(body[col])[:200], aid))
+                    ws.event("asset", aid, "field_changed", "user", col, old, body[col])
+            if "tags" in body:
+                ws.x("UPDATE assets SET tags_json=? WHERE id=?", (json.dumps([str(t)[:40] for t in body["tags"]][:30]), aid))
+            if body.get("type"):
+                S.reclassify(ws, aid, body["type"])
+            for name, f in (body.get("fields") or {}).items():
+                S.set_field(ws, aid, name, f.get("value"), f.get("state", "confirmed"))
+            return S.asset_detail(ws, aid)
+        raise ApiError(404, "not found")
+
+    def put(self, path: str, body: dict):
+        if path == "/api/llm":
+            return self.put_llm(body)
+        m = re.fullmatch(r"/api/credentials/([\w-]+)", path)
+        if m:
+            try:
+                self.vault.put("", body.get("label", ""), body.get("fields") or {}, cred_id=m[1])
+            except VaultError as e:
+                raise ApiError(400, str(e)) from None
+            return {"credentials": self.vault.list()}
+        raise ApiError(404, "not found")
+
+    def delete(self, path: str):
+        m = re.fullmatch(r"/api/credentials/([\w-]+)", path)
+        if m:
+            if not self.vault.delete(m[1]):
+                raise ApiError(404, "unknown credential")
+            return {"credentials": self.vault.list()}
+        m = re.fullmatch(r"/api/assets/([\w.:-]+)", path)
+        if m:
+            return {"ok": True, "deleted": S.delete_assets(self.ws, [m[1]])}
+        raise ApiError(404, "not found")
+
+    # ------------------------------------------------------------------------------------------------ actions
+    def run_connector(self, kind: str, body: dict):
+        c = CN.REGISTRY.get(kind)
+        if not c:
+            raise ApiError(404, "unknown connector")
+        if not c.live:
+            raise ApiError(400, f"{c.label} has no live connector: {c.import_hint or 'import an export instead'}")
+        cfg = {k: v for k, v in (body.get("config") or {}).items() if isinstance(v, str)}
+        cid = body.get("credential_id")
+        try:
+            if cid:
+                cfg.update(self.vault.get_secret(cid))
+            elif body.get("secrets"):
+                cfg.update({k: str(v) for k, v in body["secrets"].items()})
+                if body.get("save_credential"):
+                    cid = self.vault.put(kind, body.get("label", c.label), body["secrets"])
+        except VaultError as e:
+            raise ApiError(400, str(e)) from None
+        src = f"src-conn-{kind}"
+        if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+            self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "connector", c.label, S.now_iso()))
+        try:
+            data = c.fetch(cfg)
+        except CN.ConnectorError as e:
+            self.ws.x("UPDATE sources SET last_run=?, last_status='failed', last_detail=? WHERE id=?", (S.now_iso(), str(e)[:300], src))
+            raise ApiError(502, f"{c.label}: {e}") from None
+        finally:
+            cfg.clear()
+        blob = json.dumps(data, indent=1).encode()
+        p = I.propose(self.ws, f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}.json", blob)
+        res = I.execute(self.ws, p["id"], "cdn_native")
+        n = len(data.get("zones", []))
+        self.ws.x("UPDATE sources SET last_run=?, last_status='ok', last_detail=? WHERE id=?", (S.now_iso(), f"{n} zone(s), {data.get('requests', '?')} read-only API request(s)", src))
+        return {"zones": n, "api_requests": data.get("requests"), "result": res["result"], "credential_id": cid}
+
+    def active_scan(self, b: dict):
+        if not b.get("confirm_authorized"):
+            raise ApiError(400, "active scanning requires you to confirm you are authorised to test these targets")
+        by = (b.get("authorized_by") or "").strip()
+        if not by:
+            raise ApiError(400, "authorized_by (ticket / approver) is required: it is written to the audit log")
+        hosts = [h.strip() for h in b.get("hosts") or [] if h.strip()]
+        cidrs = [c.strip() for c in b.get("cidrs") or [] if c.strip()]
+        ports = [int(p) for p in b.get("ports") or [443]]
+        if not hosts and not cidrs:
+            raise ApiError(400, "no targets")
+        tg = []
+        if cidrs:
+            tg += [{"cidr": c, "ports": ports, "protocol": b.get("protocol", "auto")} for c in cidrs]
+        if hosts:
+            tg.append({"hosts": hosts, "ports": ports, "protocol": b.get("protocol", "auto")})
+        try:
+            sc = scope_from_dict({"run": {"name": "ui-active-scan", "workers": 8, "timeout_seconds": 5, "retries": 1, "rate_limit_per_second": min(int(b.get("rate", 10)), 50)},
+                                  "authorization": {"active_scan": True, "authorized_by": by, "allowed_networks": cidrs, "allowed_hosts": hosts, "allowed_ports": ports, "excluded_hosts": b.get("excluded") or []},
+                                  "targets": {"network": tg}}, Path(self.ws.dir))
+        except ScopeError as e:
+            raise ApiError(400, str(e)) from None
+        run = run_scan(sc, str(Path(self.ws.dir) / "audit.jsonl"))
+        src = "src-active-scan"
+        if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+            self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "scan", "Authorised active scan", S.now_iso()))
+        return S.ingest_run(self.ws, run, src, "scan", f"active scan ({by})")
+
+
+def make_handler(app: App, port_getter):
+    class H(BaseHTTPRequestHandler):
+        server_version = "pqc_atlas"
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        # ---- security gates
+        def _host_ok(self) -> bool:
+            h = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").startswith("[") else "[::1]"
+            return h in LOOPBACK
+
+        def _authed(self) -> bool:
+            c = SimpleCookie(self.headers.get("Cookie") or "")
+            tok = c["cs_token"].value if "cs_token" in c else self.headers.get("X-Token", "")
+            return hmac.compare_digest(tok.encode(), app.token.encode())
+
+        def _origin_ok(self) -> bool:
+            o = self.headers.get("Origin")
+            if o is None:
+                return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
+            u = urlparse(o)
+            return u.hostname in ("127.0.0.1", "localhost", "::1") and (u.port or 80) == port_getter()
+
+        def _send(self, code: int, body: bytes, ctype="application/json", extra: dict | None = None):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith(("text/", "application/json")) else ""))
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, code, obj, extra=None):
+            self._send(code, json.dumps(obj, default=str).encode(), "application/json", extra)
+
+        def _handle(self, method: str):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query)
+            try:
+                if not self._host_ok():
+                    return self._json(403, {"error": "bad Host header"})
+                if "token" in qs and method == "GET":                 # first visit: exchange URL token for a cookie, then drop it from the URL
+                    if hmac.compare_digest(qs["token"][0].encode(), app.token.encode()):
+                        return self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": f"cs_token={app.token}; HttpOnly; SameSite=Strict; Path=/"})
+                    return self._json(403, {"error": "bad token"})
+                if not self._authed():
+                    return self._send(401, b"Open the URL printed by `pqc-atlas serve` (it contains the access token).", "text/plain")
+                if method != "GET" and not self._origin_ok():
+                    return self._json(403, {"error": "cross-origin request refused"})
+                path = u.path
+                if method == "GET" and not path.startswith("/api/"):
+                    return self._static(path)
+                n = int(self.headers.get("Content-Length") or 0)
+                body = raw = None
+                if method in ("POST", "PUT", "PATCH"):
+                    ct = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+                    if path == "/api/upload":
+                        if n > MAX_UPLOAD:
+                            return self._json(413, {"error": "file too large"})
+                        raw = self.rfile.read(n)
+                    else:
+                        if ct != "application/json":
+                            return self._json(415, {"error": "JSON required"})
+                        if n > MAX_JSON:
+                            return self._json(413, {"error": "body too large"})
+                        try:
+                            body = json.loads(self.rfile.read(n) or b"{}")
+                        except json.JSONDecodeError:
+                            return self._json(400, {"error": "invalid JSON"})
+                if method == "GET":
+                    r = app.get(path, qs)
+                    if isinstance(r, tuple):
+                        fn = path.rsplit("/", 1)[-1]
+                        return self._send(200, r[1].encode(), r[0], {"Content-Disposition": f'attachment; filename="{fn}"'} if "report.html" not in fn else {})
+                    return self._json(200, r)
+                with app.lock:
+                    r = {"POST": lambda: app.post(path, body, raw, self.headers), "PUT": lambda: app.put(path, body), "PATCH": lambda: app.patch(path, body), "DELETE": lambda: app.delete(path)}[method]()
+                return self._json(200, r)
+            except ApiError as e:
+                return self._json(e.code, {"error": e.msg})
+            except Exception as e:  # noqa: BLE001  never leak a traceback or request content
+                return self._json(500, {"error": f"internal error ({type(e).__name__})"})
+
+        def _static(self, path: str):
+            rel = "index.html" if path in ("/", "") else path.lstrip("/")
+            p = (STATIC / rel).resolve()
+            if STATIC.resolve() not in p.parents or not p.is_file():
+                return self._json(404, {"error": "not found"})
+            self._send(200, p.read_bytes(), mimetypes.guess_type(p.name)[0] or "application/octet-stream")
+
+        do_GET = lambda s: s._handle("GET")  # noqa: E731
+        do_POST = lambda s: s._handle("POST")  # noqa: E731
+        do_PUT = lambda s: s._handle("PUT")  # noqa: E731
+        do_PATCH = lambda s: s._handle("PATCH")  # noqa: E731
+        do_DELETE = lambda s: s._handle("DELETE")  # noqa: E731
+    return H
+
+
+def serve(data_dir: str, host: str = "127.0.0.1", port: int = 8765, passphrase: str | None = None, token: str | None = None, open_browser: bool = False):
+    ws = Workspace(data_dir)
+    ws.seed_taxonomy()
+    vault = Vault(ws, passphrase)
+    app = App(ws, vault, token or secrets.token_urlsafe(24))
+    srv = ThreadingHTTPServer((host, port), None)
+    srv.RequestHandlerClass = make_handler(app, lambda: srv.server_address[1])
+    url = f"http://{host}:{srv.server_address[1]}/?token={app.token}"
+    print(f"pqc_atlas workspace: {ws.dir}\nOpen: {url}\nCredential vault: {vault.mode}. Ctrl-C to stop.", flush=True)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print("WARNING: bound to a non-loopback address. There is no login beyond the URL token and no TLS: put it behind an authenticated reverse proxy.", flush=True)
+    if open_browser:
+        import webbrowser
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        ws.close()
+    return 0

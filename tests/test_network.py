@@ -1,0 +1,120 @@
+import ssl
+
+import pytest
+
+from conftest import findings, run_with, status_of
+from pqc_atlas.collectors import tlswire as W
+
+HYBRID_OK = ssl.OPENSSL_VERSION_INFO >= (3, 5, 0)
+AUTH = {"active_scan": True, "authorized_by": "TICKET-1", "allowed_networks": ["127.0.0.0/8"]}
+
+
+def probe(tmp_path, port, auth=AUTH):
+    return run_with(tmp_path, {"network": [{"host": "127.0.0.1", "ports": [port], "protocol": "tls"}]}, auth=auth, collectors=["network"])
+
+
+def test_classical_server_has_no_pq_group(tmp_path, tls_servers):
+    r = probe(tmp_path, tls_servers["classical"])
+    assert not [f for f in r.findings.values() if f.pqc_state in ("pqc", "hybrid") and f.usage_state == "observed_in_use"]
+    kex = findings(r, purpose="key_establishment", usage_state="observed_in_use")
+    assert kex and all(f.pqc_state == "classical_public_key" for f in kex)
+    assert status_of(r, f"127.0.0.1:{tls_servers['classical']}") == "assessed"
+
+
+@pytest.mark.skipif(not HYBRID_OK, reason="interpreter OpenSSL lacks ML-KEM hybrid groups")
+def test_hybrid_group_observed_in_use(tmp_path, tls_servers):
+    r = probe(tmp_path, tls_servers["hybrid"])
+    hyb = [f for f in r.findings.values() if f.pqc_state == "hybrid" and f.usage_state == "observed_in_use"]
+    assert hyb and hyb[0].algorithm == "X25519MLKEM768"
+    assert hyb[0].evidence_quality == "confirmed_observed"
+    assert hyb[0].migration_readiness.level in ("hybrid_in_use", "hybrid_in_use_nonstandard")
+
+
+@pytest.mark.skipif(not HYBRID_OK, reason="needs hybrid-capable server")
+def test_hybrid_kex_does_not_make_certificate_pq(tmp_path, tls_servers):
+    from pqc_atlas.reports import core
+    r = probe(tmp_path, tls_servers["hybrid"])
+    sigs = findings(r, purpose="signature", pqc_state="classical_public_key")
+    assert sigs, "RSA certificate chain must still be reported as classical"
+    ep = [x for x in core.readiness_by_asset(r) if x["asset_type"] == "network_endpoint"][0]
+    assert ep["readiness_class"] == "hybrid" and any("certificate" in c for c in ep["caveats"])
+    assert ep["pq_scope"]["signature"]["classical"] >= 1
+
+
+def test_tls13_is_not_pq_evidence(tmp_path, tls_servers):
+    r = probe(tmp_path, tls_servers["classical"])
+    v13 = findings(r, algorithm="TLSv1.3")
+    assert v13 and all(f.migration_readiness.level == "not_applicable" for f in v13)
+
+
+def test_legacy_server_rsa_kex(tmp_path, tls_servers):
+    r = probe(tmp_path, tls_servers["legacy12"])
+    assert findings(r, algorithm="TLSv1.2")
+    rsa_kex = [f for f in findings(r, algorithm="RSA") if f.purpose.startswith("key_establishment")]
+    assert rsa_kex
+
+
+def test_active_scan_requires_authorization(tmp_path, tls_servers):
+    r = probe(tmp_path, tls_servers["classical"], auth={})
+    assert not r.findings
+    assert status_of(r, f"127.0.0.1:{tls_servers['classical']}") == "excluded"
+
+
+def test_host_outside_allowed_networks_not_probed(tmp_path, tls_servers):
+    r = probe(tmp_path, tls_servers["classical"], auth={"active_scan": True, "authorized_by": "T", "allowed_networks": ["10.0.0.0/8"]})
+    assert not r.findings and status_of(r, f"127.0.0.1:{tls_servers['classical']}") == "excluded"
+
+
+def test_closed_port_is_failure_not_silence(tmp_path):
+    r = probe(tmp_path, 9)
+    assert status_of(r, "127.0.0.1:9") in ("assessment_failed", "inaccessible", "partially_assessed", "not_assessed")
+    assert not r.findings
+
+
+def test_unsupported_protocol_is_gap(tmp_path):
+    r = run_with(tmp_path, {"network": [{"host": "127.0.0.1", "ports": [3389], "protocol": "rdp"}]}, auth=AUTH, collectors=["network"])
+    assert status_of(r, "127.0.0.1:3389") == "not_assessed"
+
+
+def _sh_body(group, hrr=False, key_len=1120):
+    import struct
+    rnd = W.HRR_RANDOM if hrr else b"\x07" * 32
+    ks = struct.pack(">H", group) + ((b"" if hrr else struct.pack(">H", key_len) + b"\x00" * key_len))
+    exts = struct.pack(">HH", 43, 2) + b"\x03\x04" + struct.pack(">HH", 51, len(ks)) + ks
+    return struct.pack(">H", 0x0303) + rnd + b"\x00" + struct.pack(">H", 0x1301) + b"\x00" + struct.pack(">H", len(exts)) + exts
+
+
+def test_client_hello_carries_mlkem_sized_keyshare():
+    ch = W.build_client_hello("example.test", groups=[0x11EC, 0x001D], shares=[0x11EC])
+    assert len(ch) > 1184 + 32      # ML-KEM-768 encapsulation key (1184) + X25519 share present
+    assert ch[0] == 22
+
+
+def test_server_hello_selects_hybrid_group():
+    sh = W.parse_server_hello(_sh_body(0x11EC))
+    assert sh.key_share_group == 0x11EC and sh.key_share_len == 1120 and not sh.is_hrr
+    assert sh.selected_version == 0x0304
+
+
+def test_hrr_is_recognised_and_not_confused_with_selection():
+    sh = W.parse_server_hello(_sh_body(0x11EC, hrr=True))
+    assert sh.is_hrr and sh.key_share_group == 0x11EC
+
+
+def test_garbage_records_do_not_crash():
+    for blob in (b"", b"\x16\x03\x03\x00", b"\x15\x03\x03\x00\x02\x02\x28", b"\xff" * 64):
+        W.parse_records(blob)
+
+
+def test_cidr_expansion_and_wildcard_allowed_hosts(tmp_path, tls_servers):
+    from pqc_atlas.collectors.netprobe import expand_hosts
+    from pqc_atlas.scope import Authorization
+    assert len(expand_hosts(None, {"cidr": "192.0.2.0/24"})) == 254
+    with pytest.raises(ValueError):
+        expand_hosts(None, {"cidr": "10.0.0.0/8"})
+    a = Authorization(allowed_hosts=["*example.org"], allowed_networks=["192.0.2.0/24"])
+    assert a.host_allowed("www.example.org")[0] and a.host_allowed("EXAMPLE.ORG")[0] and a.host_allowed("192.0.2.7")[0]
+    assert not a.host_allowed("other.example.net")[0] and not a.host_allowed("192.0.3.7")[0]
+    r = run_with(tmp_path, {"network": [{"cidr": "127.0.0.1/32", "ports": [tls_servers["classical"]], "protocol": "tls"}]},
+                 auth={"active_scan": True, "authorized_by": "T", "allowed_networks": ["127.0.0.0/8"]}, collectors=["network"])
+    assert r.findings

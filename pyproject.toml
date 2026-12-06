@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pqc-atlas"
+version = "1.0.0"
+description = "Open-source, read-only post-quantum cryptography (PQC) inventory, risk and migration platform for endpoints, SSH hosts and CDN zones. Offline-capable, local web UI, no LLM required."
+requires-python = ">=3.11"
+dependencies = ["paramiko>=3"]
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6"]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/cy83rc0llect0r/PQS-Atlas"
+Issues = "https://github.com/cy83rc0llect0r/PQS-Atlas/issues"
+
+[project.scripts]
+pqc-atlas = "pqc_atlas.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pqc_atlas = ["reports/*.js", "reports/*.css", "hub/taxonomy.json", "hub/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

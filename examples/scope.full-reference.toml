@@ -1,0 +1,101 @@
+# pqc_atlas scope file - every target kind, annotated. Relative paths resolve against this file's directory.
+# EVERYTHING here is read-only. Anything that touches a network or a live API needs explicit authorization below.
+
+[run]
+name = "q4-estate-assessment"
+workers = 8                     # parallel workers (also bounds concurrent network probes)
+timeout_seconds = 5
+retries = 1
+rate_limit_per_second = 20      # global token bucket for probes and API calls
+hndl_horizon_years = 10         # PLANNING ASSUMPTION for long-lived confidentiality - not a forecast of any quantum timeline
+max_file_bytes = 5000000        # larger files are reported as a partial-coverage gap, never silently skipped
+# shard = "1/4"                 # distributed mode: run shard i of n on several workers, then `pqc-atlas merge`
+
+[authorization]
+# Active network probing is OFF unless active_scan = true AND authorized_by names an approver/ticket.
+active_scan = true
+authorized_by = "CHG0012345 (J. Smith, Security Architecture)"
+allowed_networks = ["10.20.0.0/16"]      # hostnames are never resolved implicitly: list names in allowed_hosts
+allowed_hosts = ["www.example.com"]
+allowed_ports = [443, 8443, 22, 25, 587, 993]
+excluded_hosts = ["10.20.0.5"]           # never touched (fragile appliance)
+kubernetes_api = false                   # live `kubectl get` needs true. Export mode never needs it.
+runtime_inspection = false               # local /proc inspection of the live host (read-only) needs true
+
+[exclusions]
+path_globs = ["*/node_modules/*", "*/.git/*", "*/vendor/test-data/*"]
+
+# ---- business context: drives HNDL / criticality / exposure. First matching rule wins per attribute. ----
+[[context]]
+match = "payments-*"
+criticality = "critical"
+sensitivity = "high"
+retention_years = 15
+exposure = "external"
+[[context]]
+match = "*"
+criticality = "medium"
+
+[required]
+categories = ["host", "kubernetes", "network", "repositories"]   # missing categories are listed in the coverage report
+
+# ---- filesystems / hosts (offline = mounted image or root dir; live = this machine) ----
+[[targets.hosts]]
+name = "payments-web-01"
+path = "/mnt/snapshots/payments-web-01"      # a mounted snapshot is preferred over scanning a live production host
+mode = "offline"
+app_paths = ["/opt/payments"]
+
+# ---- source repositories (checked-out working trees) ----
+[[targets.repositories]]
+name = "payments-api"
+path = "/src/payments-api"
+owner = "team-payments"
+
+# ---- container images (docker-save / OCI tarballs; extraction is traversal/link/size-safe) ----
+[[targets.images]]
+ref = "registry.example.com/payments/api:1.14"
+path = "/images/payments-api-1.14.tar"
+
+# ---- SBOMs (CycloneDX / SPDX JSON) ----
+[[targets.sbom]]
+path = "/sbom/payments-api.cdx.json"
+
+# ---- data at rest: LUKS headers, age/OpenPGP/openssl-enc files (ciphertext is never decrypted) ----
+[[targets.storage]]
+name = "backup-volume"
+path = "/mnt/backup"
+retention_years = 10
+
+# ---- cloud key inventories (offline exports - see examples/collect_cloud_exports.sh) ----
+[[targets.cloud]]
+provider = "aws-kms"            # aws-kms | aws-acm | gcp-kms | azure-keyvault
+name = "aws-prod"
+export = "exports/aws-kms.json"
+
+# ---- network endpoints (ACTIVE: requires [authorization] above) ----
+[[targets.network]]
+host = "10.20.1.10"
+ports = [443, 8443]
+protocol = "tls"                # tls | ssh | smtp-starttls | imap-starttls | pop3-starttls | postgres | auto (by port)
+
+# ---- Kubernetes / OpenShift clusters: export mode (no API access needed by the scanner) ----
+[[targets.kubernetes]]
+name = "prod-ocp-1"
+export_dir = "exports/prod-ocp-1"       # from examples/collect_k8s_export.sh
+distribution = "openshift"              # optional hint: openshift | eks | gke | aks | vanilla
+exclude_namespaces = ["legacy-sandbox"] # reported as 'excluded by policy', not hidden
+managed_control_plane = false           # true for EKS/GKE/AKS: control plane is reported 'unavailable via managed-service API'
+# encryption_config = "/secure/encryption-config.yaml"   # operator-supplied EncryptionConfiguration (secret key material is dropped)
+# node_roots = { "worker-0" = "/mnt/node-snapshots/worker-0" }   # authorised OFFLINE node filesystem snapshots, per node name
+# image_tarballs = { "registry.example.com/payments/api:1.14" = "/images/payments-api-1.14.tar" }
+# probe_endpoints = true                # actively probe discovered ingress hosts (needs [authorization] active_scan)
+
+# ---- Kubernetes: live mode (read-only `kubectl get`; needs authorization.kubernetes_api = true) ----
+# [[targets.kubernetes]]
+# name = "prod-eks-2"
+# mode = "live"
+# context = "prod-eks-2"
+# kubeconfig = "/secure/kubeconfig"
+# distribution = "eks"
+# managed_control_plane = true

@@ -1,0 +1,671 @@
+"""Active network probing (TLS, STARTTLS, PostgreSQL SSL, SSH). Requires explicit authorization.
+
+Distinguishes four things per endpoint (spec 3.1):
+  advertised/supported  - what the server offers (SSH KEXINIT, TLS group-support probes, cipher enumeration)
+  negotiated            - what a realistic ClientHello actually receives in the ServerHello
+  handshake signatures  - observed in TLS<=1.2 ServerKeyExchange; INFERRED from the leaf key in TLS 1.3
+  certificate           - parsed separately (collectors.certs), never conflated with key establishment
+"""
+from __future__ import annotations
+
+import socket
+import ssl
+import struct
+import time
+
+from .. import kb
+from ..kb import data as D
+from ..model import Observation, make_asset
+from . import tlswire as W
+from .base import Ctx, classify_ip_exposure
+from .certs import cert_observations
+
+DEFAULT_PORT_PROTO = {22: "ssh", 25: "smtp-starttls", 587: "smtp-starttls", 143: "imap-starttls", 110: "pop3-starttls",
+                      5432: "postgres-ssl", 443: "tls", 8443: "tls", 636: "tls", 993: "tls", 995: "tls", 465: "tls", 853: "tls",
+                      6443: "tls", 2379: "tls", 10250: "tls", 9443: "tls", 4443: "tls"}
+UNSUPPORTED_PROTO = {"rdp": "RDP TLS negotiation not implemented", "ldap-starttls": "LDAP StartTLS not implemented",
+                     "mysql": "MySQL TLS upgrade not implemented", "mssql": "MSSQL TLS upgrade not implemented",
+                     "ike": "IKEv2 probing not implemented", "openvpn": "OpenVPN probing not implemented",
+                     "quic": "QUIC/HTTP3 probing not implemented (UDP)", "wireguard": "WireGuard is a fixed-suite protocol; config-only"}
+SSL_NAMES = {0x0300: "SSLv3", 0x0301: "TLSv1.0", 0x0302: "TLSv1.1", 0x0303: "TLSv1.2", 0x0304: "TLSv1.3"}
+GROUP_PROBE = W.PQ_PROBE_GROUPS + [0x001D, 0x0017, 0x0018, 0x0019, 0x001E]
+
+
+class ProbeError(Exception):
+    def __init__(self, kind: str, msg: str):
+        super().__init__(msg)
+        self.kind = kind   # timeout | refused | unreachable | protocol
+
+
+def _recv_exact_line(sock, timeout):
+    sock.settimeout(timeout)
+    buf = b""
+    while not buf.endswith(b"\n"):
+        c = sock.recv(1024)
+        if not c:
+            break
+        buf += c
+        if len(buf) > 8192:
+            break
+    return buf
+
+
+def open_conn(ctx: Ctx, host: str, port: int, proto: str):
+    s = None
+    last: ProbeError | None = None
+    for _attempt in range(ctx.scope.retries + 1):
+        ctx.limiter.wait()
+        try:
+            s = socket.create_connection((host, port), timeout=ctx.scope.timeout)
+            s.settimeout(ctx.scope.timeout)
+            break
+        except socket.timeout as e:
+            last = ProbeError("timeout", f"connect timeout: {e}")
+        except ConnectionRefusedError as e:
+            last = ProbeError("refused", str(e))
+            break
+        except OSError as e:
+            last = ProbeError("unreachable", str(e))
+    if s is None:
+        raise last or ProbeError("unreachable", "connect failed")
+    try:
+        if proto == "smtp-starttls":
+            _recv_exact_line(s, ctx.scope.timeout)
+            s.sendall(b"EHLO pqc_atlas.invalid\r\n")
+            resp = b""
+            deadline = time.monotonic() + ctx.scope.timeout
+            while time.monotonic() < deadline and b"\r\n250 " not in resp and not resp.startswith(b"250 "):
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+            if b"STARTTLS" not in resp.upper():
+                s.close()
+                raise ProbeError("protocol", "server does not advertise STARTTLS")
+            s.sendall(b"STARTTLS\r\n")
+            if not _recv_exact_line(s, ctx.scope.timeout).startswith(b"220"):
+                s.close()
+                raise ProbeError("protocol", "STARTTLS refused")
+        elif proto == "imap-starttls":
+            _recv_exact_line(s, ctx.scope.timeout)
+            s.sendall(b"a001 STARTTLS\r\n")
+            if b"OK" not in _recv_exact_line(s, ctx.scope.timeout).upper():
+                s.close()
+                raise ProbeError("protocol", "IMAP STARTTLS refused")
+        elif proto == "pop3-starttls":
+            _recv_exact_line(s, ctx.scope.timeout)
+            s.sendall(b"STLS\r\n")
+            if not _recv_exact_line(s, ctx.scope.timeout).startswith(b"+OK"):
+                s.close()
+                raise ProbeError("protocol", "POP3 STLS refused")
+        elif proto == "postgres-ssl":
+            s.sendall(struct.pack(">II", 8, 80877103))
+            if s.recv(1) != b"S":
+                s.close()
+                raise ProbeError("protocol", "PostgreSQL server does not accept SSL")
+    except socket.timeout:
+        s.close()
+        raise ProbeError("timeout", "timeout during protocol preamble")
+    except OSError as e:
+        s.close()
+        raise ProbeError("unreachable", f"preamble failed: {e}")
+    return s
+
+
+def _exchange(ctx: Ctx, host, port, proto, hello: bytes) -> W.ServerFlight:
+    s = open_conn(ctx, host, port, proto)
+    try:
+        s.sendall(hello)
+        buf = b""
+        deadline = time.monotonic() + ctx.scope.timeout
+        while time.monotonic() < deadline and len(buf) < 262144:
+            s.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                chunk = s.recv(16384)
+            except socket.timeout:
+                break
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            fl = W.parse_server_flight(buf)
+            if fl.alert or fl.complete or (fl.hello and (fl.hello.is_hrr or fl.hello.selected_version == 0x0304)):
+                return fl
+        return W.parse_server_flight(buf)
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _sni(host: str) -> str | None:
+    try:
+        import ipaddress
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        return host
+
+
+def ssl_certs(ctx: Ctx, host, port, proto, sni) -> tuple[list[bytes], dict]:
+    """Retrieve certificate chain via the ssl module (works for TLS 1.3). Security level relaxed: we observe, not trust."""
+    s = open_conn(ctx, host, port, proto)
+    sc = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    sc.check_hostname = False
+    sc.verify_mode = ssl.CERT_NONE
+    try:
+        sc.set_ciphers("ALL:@SECLEVEL=0")
+    except ssl.SSLError:
+        pass
+    try:
+        sc.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+    except (ValueError, ssl.SSLError):
+        pass
+    try:
+        ss = sc.wrap_socket(s, server_hostname=sni)
+    except (ssl.SSLError, OSError, socket.timeout) as e:
+        s.close()
+        raise ProbeError("protocol", f"ssl handshake failed: {e}")
+    try:
+        chain: list[bytes] = []
+        try:
+            raw = ss.get_unverified_chain()
+            chain = [c if isinstance(c, bytes) else ssl.PEM_cert_to_DER_cert(c) for c in raw] if raw else []
+        except Exception:  # noqa: BLE001
+            leaf = ss.getpeercert(True)
+            chain = [leaf] if leaf else []
+        info = {"version": ss.version(), "cipher": ss.cipher()}
+        return chain, info
+    finally:
+        ss.close()
+
+
+def _group_algo(name: str) -> str:
+    return D.TLS_GROUP_TO_ALGO.get(name, kb.UNKNOWN)
+
+
+def probe_tls(ctx: Ctx, ep, host: str, port: int, proto: str) -> dict:
+    """Run the probe suite. Returns a result dict used for observations & coverage."""
+    sni = _sni(host)
+    R: dict = {"versions": {}, "groups_supported": [], "negotiated": None, "tls12": None, "suites12": [], "suites13": [],
+               "certs": [], "cert_source": None, "errors": [], "probes": 0}
+
+    def run(hello, label):
+        R["probes"] += 1
+        return _exchange(ctx, host, port, proto, hello)
+
+    # 1) TLS 1.3-capable offer with realistic key shares, hybrid first (as modern clients do)
+    fl = run(W.build_client_hello(sni, groups=[0x11EC, 0x001D, 0x0017, 0x0018], shares=[0x11EC, 0x001D]), "default+hybrid")
+    if fl.hello and (fl.hello.selected_version == 0x0304):
+        R["versions"]["TLSv1.3"] = True
+        R["negotiated"] = {"version": "TLSv1.3", "suite": fl.hello.cipher_suite, "group": fl.hello.key_share_group,
+                           "hrr": fl.hello.is_hrr, "key_share_len": fl.hello.key_share_len, "offer": "hybrid+classical shares"}
+        if fl.hello.is_hrr:
+            # server wants a group for which we sent no share; re-offer with only classical share to see final behaviour
+            R["negotiated"]["note"] = "server issued HelloRetryRequest naming the selected group"
+    elif fl.hello:
+        R["versions"]["TLSv1.3"] = False
+        R["negotiated12_hint"] = fl.hello.version
+    elif fl.alert:
+        R["versions"]["TLSv1.3"] = False
+        R["errors"].append(f"alert {fl.alert} to TLS1.3 offer")
+    else:
+        R["errors"].append("no TLS response to ClientHello (not a TLS endpoint or filtered)")
+        return R
+
+    # 2) Group support enumeration with empty key_share (HRR = supported, alert = unsupported)
+    if R["versions"].get("TLSv1.3"):
+        for g in GROUP_PROBE:
+            fl = run(W.build_client_hello(sni, groups=[g], empty_key_share=True), f"group {g:04x}")
+            if fl.hello and fl.hello.is_hrr and fl.hello.key_share_group == g:
+                R["groups_supported"].append(g)
+            elif fl.hello and fl.hello.selected_version == 0x0304 and fl.hello.key_share_group == g:
+                R["groups_supported"].append(g)
+        # TLS 1.3 suites (offer each alone)
+        for su in W.TLS13_SUITES:
+            fl = run(W.build_client_hello(sni, groups=[0x001D], shares=[0x001D], suites=[su]), "suite13")
+            if fl.hello and fl.hello.selected_version == 0x0304 and fl.hello.cipher_suite == su:
+                R["suites13"].append(su)
+
+    # 3) Legacy / TLS1.2 version probes + TLS1.2 flight (reveals cert, SKE, handshake signature)
+    for ver, rec in ((0x0303, 0x0301), (0x0302, 0x0301), (0x0301, 0x0301), (0x0300, 0x0300)):
+        name = SSL_NAMES[ver]
+        fl = run(W.build_client_hello(sni, groups=[0x001D, 0x0017, 0x0018], tls13=False, legacy_version=ver, record_version=rec,
+                                      suites=W.TLS12_SUITES), name)
+        if fl.hello and fl.hello.version == ver and not fl.alert:
+            R["versions"][name] = True
+            if ver == 0x0303:
+                R["tls12"] = fl
+        elif fl.hello:
+            R["versions"][name] = False
+        elif fl.alert:
+            R["versions"][name] = False
+        else:
+            R["versions"][name] = None
+
+    # 4) TLS1.2 suite enumeration (bounded)
+    if R["versions"].get("TLSv1.2"):
+        remaining = list(W.TLS12_SUITES)
+        for _ in range(len(remaining)):
+            fl = run(W.build_client_hello(sni, groups=[0x001D, 0x0017, 0x0018], tls13=False, suites=remaining), "enum12")
+            if not (fl.hello and fl.hello.version == 0x0303 and fl.hello.cipher_suite in remaining):
+                break
+            R["suites12"].append(fl.hello.cipher_suite)
+            remaining.remove(fl.hello.cipher_suite)
+            if not remaining:
+                break
+
+    # 5) certificates: ssl module (TLS1.3 safe) with TLS1.2 flight fallback
+    try:
+        chain, info = ssl_certs(ctx, host, port, proto, sni)
+        if chain:
+            R["certs"], R["cert_source"] = chain, "ssl-module"
+            R["ssl_info"] = info
+    except ProbeError as e:
+        R["errors"].append(f"ssl-module certificate retrieval: {e}")
+    if not R["certs"] and R["tls12"] and R["tls12"].certificates:
+        R["certs"], R["cert_source"] = R["tls12"].certificates, "tls12-flight"
+    return R
+
+
+def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
+    M = "net.tls_handshake"
+    # protocol versions
+    sup = [v for v, ok in R["versions"].items() if ok]
+    for v in sup:
+        ctx.emit(Observation(asset_id=ep.id, category="protocol", algorithm=v, method=M, evidence_kind="confirmed_observed", location=loc,
+                             usage_state="configured", api=f"tls.version.{v}", title=f"Server accepts {v}",
+                             detail={"all_versions": {k: R['versions'][k] for k in R['versions']}, "supported_groups_tls13": [D.TLS_GROUPS.get(g, hex(g)) for g in R["groups_supported"]]},
+                             attrs={"protocol_version": v, "protocol": "tls"},
+                             limitations=["'accepts' means the server completed a ServerHello for this version offer; clients may never use it"]))
+    neg = R.get("negotiated")
+    if neg:
+        gname = D.TLS_GROUPS.get(neg["group"], f"0x{neg['group']:04x}") if neg["group"] is not None else None
+        algo = _group_algo(gname) if gname else kb.UNKNOWN
+        pq = bool((kb.get(algo) or {}).get("pqc"))
+        ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=algo if algo != kb.UNKNOWN else (gname or "unknown-group"),
+                             method=M, evidence_kind="confirmed_observed", location=loc, usage_state="observed_in_use", api="tls.negotiated_group",
+                             params={"group": gname}, title=f"TLS 1.3 key exchange group selected by server: {gname}",
+                             detail={"client_offer": "X25519MLKEM768 + x25519 key shares; groups x25519, secp256r1, secp384r1",
+                                     "server_hello_key_share_len": neg.get("key_share_len"), "hello_retry_request": neg.get("hrr")},
+                             attrs={"protocol": "tls", "passive_collection_possible": True,
+                                    "stack_pqc_capable": None},
+                             limitations=["selection reflects this ClientHello; clients with different offers may negotiate differently",
+                                          "handshake not completed (no decapsulation key); selection observed at ServerHello"]))
+        suite = D.TLS_CIPHER_SUITES.get(neg["suite"])
+        if suite:
+            _emit_suite(ctx, ep, suite, loc, M, "observed_in_use", "tls.negotiated_cipher")
+        else:
+            ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=f"unknown-suite-0x{neg['suite']:04x}", method=M, evidence_kind="confirmed_observed",
+                                 location=loc, usage_state="observed_in_use", api="tls.negotiated_cipher", title="Unrecognised negotiated cipher suite",
+                                 attrs={"ambiguous": True}))
+    # PQ / hybrid group support (support != use)
+    for g in R["groups_supported"]:
+        gname = D.TLS_GROUPS.get(g, hex(g))
+        algo = _group_algo(gname)
+        if (kb.get(algo) or {}).get("pqc"):
+            was_negotiated = bool(neg) and neg.get("group") == g
+            ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=algo, method="net.pq_group_probe", evidence_kind="confirmed_observed",
+                                 location=loc, usage_state="observed_in_use" if was_negotiated else "configured", api="tls.supported_pq_group",
+                                 params={"group": gname}, title=f"Server supports post-quantum/hybrid TLS group {gname}",
+                                 detail={"method": "supported_groups=[G] + empty key_share -> HelloRetryRequest naming G", "negotiated_in_default_probe": was_negotiated},
+                                 attrs={"protocol": "tls"},
+                                 limitations=["support demonstrated by HelloRetryRequest; whether a given client negotiates it depends on the client offer",
+                                              "authentication (certificate signature) remains classical unless a PQ certificate is observed"]))
+    # TLS 1.3 suites
+    for su in R.get("suites13", []):
+        _emit_suite(ctx, ep, D.TLS_CIPHER_SUITES[su], loc, M, "configured", "tls.supported_suite13")
+    # TLS 1.2 flight
+    fl12 = R.get("tls12")
+    if fl12 and fl12.hello:
+        ske = fl12.ske or {}
+        if ske.get("kind") == "ECDHE":
+            gname = ske["group_name"]
+            ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=_group_algo(gname) if _group_algo(gname) != kb.UNKNOWN else gname,
+                                 method=M, evidence_kind="confirmed_observed", location=loc, usage_state="observed_in_use", api="tls12.negotiated_group",
+                                 params={"group": gname}, title=f"TLS 1.2 ECDHE curve selected: {gname}", attrs={"protocol": "tls", "passive_collection_possible": True}))
+        elif ske.get("kind") == "DHE":
+            ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm="DH", method=M, evidence_kind="confirmed_observed", location=loc,
+                                 usage_state="observed_in_use", api="tls12.negotiated_dh", params={"key_bits": ske.get("dh_bits")},
+                                 title=f"TLS 1.2 finite-field DHE group {ske.get('dh_bits')} bits", attrs={"protocol": "tls", "passive_collection_possible": True}))
+        if "sig_alg_name" in ske:
+            algo, params = _sigscheme(ske["sig_alg_name"])
+            ctx.emit(Observation(asset_id=ep.id, category="signature", algorithm=algo, method=M, evidence_kind="confirmed_observed", location=loc,
+                                 usage_state="observed_in_use", role="signature", params=params, api="tls12.handshake_signature",
+                                 title=f"TLS 1.2 ServerKeyExchange signature scheme {ske['sig_alg_name']}", detail={"scheme": ske["sig_alg_name"]}))
+    for su in R.get("suites12", []):
+        name = D.TLS_CIPHER_SUITES.get(su)
+        if name:
+            _emit_suite(ctx, ep, name, loc, M, "configured", "tls.supported_suite12")
+    # certificate chain
+    chain = R.get("certs") or []
+    for i, der in enumerate(chain[:10]):
+        cert_observations(ctx, ep, der, f"{loc}#cert{i}", M, kind="confirmed_observed", usage="observed_in_use",
+                          extra_attrs={"chain_position": i, "chain_source": R.get("cert_source"), "trust_tags": [] if i == 0 else []},
+                          limitations=["certificate as presented by the server; trust-path validation not performed"])
+    # TLS1.3 handshake signature is encrypted -> inferred from leaf key
+    if chain and R["versions"].get("TLSv1.3"):
+        from . import x509
+        try:
+            leaf = x509.parse_certificate(chain[0])
+            inferred = {"RSA": "RSA", "EC-KEYTYPE": "ECDSA", "Ed25519": "Ed25519", "Ed448": "Ed448"}.get(leaf.key_algorithm, leaf.key_algorithm)
+            ctx.emit(Observation(asset_id=ep.id, category="signature", algorithm=inferred, method=M, evidence_kind="inferred", location=loc,
+                                 usage_state="configured", role="signature", params={k: v for k, v in leaf.key_params.items() if k in ("key_bits", "curve")},
+                                 api="tls13.handshake_signature", title=f"TLS 1.3 CertificateVerify signature (inferred from leaf key {leaf.key_algorithm})",
+                                 limitations=["TLS 1.3 CertificateVerify is encrypted; scheme inferred from leaf certificate key type, not observed"]))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _sigscheme(name: str) -> tuple[str, dict]:
+    n = name.lower()
+    h = {"sha1": "SHA-1", "sha256": "SHA-256", "sha384": "SHA-384", "sha512": "SHA-512"}
+    hh = next((h[k] for k in h if n.endswith(k)), None)
+    params = {"hash": hh} if hh else {}
+    if n.startswith("rsa"):
+        params["padding"] = "PSS" if "pss" in n else "PKCS1v1.5"
+        return "RSA", params
+    if n.startswith("ecdsa"):
+        return "ECDSA", params
+    if n in ("ed25519", "ed448"):
+        return ("Ed25519" if n == "ed25519" else "Ed448"), {}
+    if n.startswith("mldsa"):
+        return f"ML-DSA-{n[5:]}", {}
+    return kb.UNKNOWN, {}
+
+
+def _emit_suite(ctx, ep, suite: str, loc, method, usage, api):
+    d = kb.decompose_cipher_suite(suite)
+    flags = []
+    if d["kex"] == "RSA":
+        flags.append(("medium", "static RSA key transport: no forward secrecy; recorded sessions are exposed if the key ever leaks"))
+        ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm="RSA", method=method, evidence_kind="confirmed_observed", location=loc,
+                             usage_state=usage, role="key_establishment", api=api + ".rsa_kex", title=f"Cipher suite {suite} uses RSA key transport",
+                             attrs={"protocol": "tls", "classical_flags": flags, "passive_collection_possible": True}))
+    if d["enc"]:
+        params = dict(d["enc_params"])
+        if d["enc"] == "AES" and params.get("mode") == "CBC":
+            params["integrity"] = True  # TLS MAC-then-encrypt; not 'unauthenticated'
+        ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=d["enc"], method=method, evidence_kind="confirmed_observed", location=loc,
+                             usage_state=usage, api=f"{api}.{suite}", params=params, title=f"Cipher suite {suite}: bulk cipher {d['enc']}",
+                             detail={"suite": suite, "kex": d["kex"], "auth": d["auth"], "mac": d["mac"]}, attrs={"protocol": "tls"}))
+    if d["mac"] == "SHA-1" or d["mac"] == "MD5":
+        ctx.emit(Observation(asset_id=ep.id, category="hash", algorithm=d["mac"], method=method, evidence_kind="confirmed_observed", location=loc,
+                             usage_state=usage, api=f"{api}.mac.{suite}", params={}, title=f"Cipher suite {suite}: record MAC uses HMAC-{d['mac']}",
+                             attrs={"protocol": "tls", "classical_flags": [("medium", f"HMAC-{d['mac']} record MAC in CBC suite")] if d["mac"] == "SHA-1" else [("high", "HMAC-MD5 record MAC")]}))
+
+
+# ---------------- SSH ------------------------------------------------------------------------
+
+SSH_REFERENCE_CLIENT_KEX = ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com", "curve25519-sha256",
+                            "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+                            "diffie-hellman-group-exchange-sha256", "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512",
+                            "diffie-hellman-group14-sha256", "diffie-hellman-group14-sha1", "diffie-hellman-group1-sha1", "diffie-hellman-group-exchange-sha1"]
+
+
+def parse_ssh_kexinit(data: bytes) -> dict:
+    """Parse an SSH binary packet containing SSH_MSG_KEXINIT (RFC 4253 s7.1)."""
+    plen = struct.unpack(">I", data[:4])[0]
+    pad = data[4]
+    payload = data[5:4 + plen - pad]
+    if not payload or payload[0] != 20:
+        raise ValueError("not KEXINIT")
+    off = 17
+    names = []
+    for _ in range(10):
+        ln = struct.unpack(">I", payload[off:off + 4])[0]
+        names.append(payload[off + 4:off + 4 + ln].decode("ascii", "replace").split(",") if ln else [])
+        off += 4 + ln
+    keys = ["kex", "host_key", "enc_c2s", "enc_s2c", "mac_c2s", "mac_s2c", "comp_c2s", "comp_s2c", "lang_c2s", "lang_s2c"]
+    return dict(zip(keys, names))
+
+
+def ssh_algo(name: str, kind: str) -> tuple[str, dict, list]:
+    """Map an SSH algorithm name to (KB id, params, classical flags)."""
+    n = name.lower().split("@")[0] if kind != "kex" else name.lower()
+    flags: list = []
+    if kind == "kex":
+        if n in D.SSH_KEX_CLASSIFY:
+            return D.SSH_KEX_CLASSIFY[n], {}, flags
+        if n.startswith("curve25519"):
+            return "X25519", {}, flags
+        if n.startswith("ecdh-sha2-nistp"):
+            c = {"nistp256": "P-256", "nistp384": "P-384", "nistp521": "P-521"}[n.split("-")[-1]]
+            return "ECDH", {"curve": c, "key_bits": int(c.split("-")[1])}, flags
+        if n.startswith("diffie-hellman-group"):
+            bits = {"group1": 1024, "group14": 2048, "group15": 3072, "group16": 4096, "group17": 6144, "group18": 8192}.get(n.split("-")[2], None)
+            if n.endswith("sha1"):
+                flags.append(("medium", "SHA-1 based key exchange"))
+            return "DH", ({"key_bits": bits} if bits else {}), flags
+        if n.startswith("diffie-hellman-group-exchange"):
+            return "DH", {}, [("low", "DH group-exchange: group size negotiated per connection")] + ([("medium", "SHA-1 based key exchange")] if n.endswith("sha1") else [])
+        if "mlkem" in n or "kyber" in n or "sntrup" in n:
+            return "HYBRID-UNSPECIFIED", {}, flags
+        return kb.UNKNOWN, {}, flags
+    if kind == "host_key":
+        if n == "ssh-rsa":
+            return "RSA", {"hash": "SHA-1"}, [("high", "ssh-rsa host-key signatures use SHA-1")]
+        if n.startswith("rsa-sha2"):
+            return "RSA", {"hash": "SHA-" + n.split("-")[-1]}, flags
+        if n.startswith("ecdsa-sha2"):
+            c = {"nistp256": "P-256", "nistp384": "P-384", "nistp521": "P-521"}.get(n.split("-")[-1])
+            return "ECDSA", ({"curve": c} if c else {}), flags
+        if n.endswith("ed25519"):
+            return "Ed25519", {}, flags
+        if n == "ssh-dss":
+            return "DSA", {}, flags
+        if "cert-v01" in name:
+            return kb.UNKNOWN, {}, flags
+        return kb.UNKNOWN, {}, flags
+    if kind == "enc":
+        if n.startswith("aes"):
+            bits = int(n[3:6])
+            mode = n.split("-")[1].upper().split("@")[0] if "-" in n else "CBC"
+            fl = [("medium", "CBC-mode SSH cipher")] if mode == "CBC" else []
+            return "AES", {"key_bits": bits, "mode": mode, "integrity": mode != "CBC"}, fl
+        if n.startswith("chacha20"):
+            return "ChaCha20-Poly1305", {}, flags
+        if n == "3des-cbc":
+            return "3DES", {}, flags
+        if n in ("arcfour", "arcfour128", "arcfour256"):
+            return "RC4", {}, flags
+        if n == "blowfish-cbc":
+            return "Blowfish", {}, flags
+        if n == "cast128-cbc":
+            return "CAST5", {}, flags
+        if n == "none":
+            return "NULL-CIPHER", {}, flags
+        return kb.UNKNOWN, {}, flags
+    if kind == "mac":
+        base = n.replace("-etm", "")
+        if base.startswith("hmac-sha2-"):
+            return "HMAC", {"hash": "SHA-" + base.split("-")[-1]}, flags
+        if base.startswith("hmac-sha1"):
+            return "HMAC", {"hash": "SHA-1"}, [("low", "HMAC-SHA1 in SSH (non-collision use)")]
+        if base.startswith("hmac-md5"):
+            return "HMAC", {"hash": "MD5"}, [("high", "HMAC-MD5")]
+        if base.startswith("umac"):
+            return "HMAC", {}, flags
+        return kb.UNKNOWN, {}, flags
+    return kb.UNKNOWN, {}, flags
+
+
+def probe_ssh(ctx: Ctx, host: str, port: int) -> dict:
+    s = open_conn(ctx, host, port, "ssh")
+    try:
+        s.settimeout(ctx.scope.timeout)
+        banner = b""
+        while b"\n" not in banner and len(banner) < 4096:
+            c = s.recv(1024)
+            if not c:
+                break
+            banner += c
+        if not banner.startswith(b"SSH-"):
+            raise ProbeError("protocol", f"not an SSH banner: {banner[:40]!r}")
+        first, _, rest = banner.partition(b"\n")
+        s.sendall(b"SSH-2.0-pqc_atlas_probe\r\n")
+        data = rest
+        deadline = time.monotonic() + ctx.scope.timeout
+        while time.monotonic() < deadline:
+            if len(data) >= 5:
+                plen = struct.unpack(">I", data[:4])[0]
+                if plen > 100000:
+                    raise ProbeError("protocol", "implausible SSH packet length")
+                if len(data) >= 4 + plen:
+                    break
+            s.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                c = s.recv(8192)
+            except socket.timeout:
+                break
+            if not c:
+                break
+            data += c
+        try:
+            kex = parse_ssh_kexinit(data)
+        except (ValueError, struct.error, IndexError) as e:
+            raise ProbeError("protocol", f"could not parse KEXINIT: {e}")
+        return {"banner": first.decode("ascii", "replace").strip(), "kexinit": kex}
+    except socket.timeout:
+        raise ProbeError("timeout", "timeout reading SSH banner/KEXINIT")
+    finally:
+        s.close()
+
+
+def ssh_observations(ctx: Ctx, ep, R: dict, loc: str):
+    M = "net.ssh_kexinit"
+    k = R["kexinit"]
+    banner = R["banner"]
+    import re
+    m = re.search(r"OpenSSH[_-](\d+\.\d+)", banner)
+    ver = m.group(1) if m else None
+    cap = kb.library_pqc_capability("openssh", ver)[0] if ver else "unknown"
+    stack_cap = True if cap == "capable" else False if cap == "not_capable" else None
+    common = dict(method=M, evidence_kind="confirmed_observed", location=loc, usage_state="configured")
+    lim = ["algorithms are what the server ADVERTISES in SSH_MSG_KEXINIT; the negotiated set depends on the client proposal"]
+    ctx.emit(Observation(asset_id=ep.id, category="library", algorithm="openssh" if ver else f"ssh-server:{banner}", api="ssh.banner", title=f"SSH server software: {banner}",
+                         params={}, detail={"banner": banner, "version": ver, "pqc_capability": cap}, attrs={"pqc_capability": cap, "version": ver,
+                         "pqc_note": kb.library_pqc_capability("openssh", ver)[1] if ver else "banner does not reveal a recognised OpenSSH version",
+                         "protocol": "ssh"}, method=M, evidence_kind="confirmed_observed", location=loc, usage_state="declared_only",
+                         limitations=["software/version taken from the self-reported banner (can be masked or backported)"]))
+    first_supported = next((n for n in SSH_REFERENCE_CLIENT_KEX if n in k["kex"]), None)
+    for name in k["kex"]:
+        if name.startswith(("ext-info", "kex-strict")):
+            continue
+        algo, params, flags = ssh_algo(name, "kex")
+        pqd = bool((kb.get(algo) or {}).get("pqc"))
+        ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=algo if algo != kb.UNKNOWN else name, api=f"ssh.kex.{name}", params=params,
+                             title=f"SSH key exchange advertised: {name}", attrs={"protocol": "ssh", "classical_flags": flags, "stack_pqc_capable": stack_cap,
+                             "passive_collection_possible": True}, limitations=lim, detail={"algorithm_name": name}, **common))
+    if first_supported:
+        algo, params, flags = ssh_algo(first_supported, "kex")
+        ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=algo, api="ssh.reference_negotiated_kex", params=params,
+                             title=f"SSH key exchange a modern OpenSSH client would negotiate: {first_supported}", method=M, evidence_kind="inferred",
+                             location=loc, usage_state="configured", detail={"reference_client_order": SSH_REFERENCE_CLIENT_KEX[:5]},
+                             attrs={"protocol": "ssh", "classical_flags": flags, "stack_pqc_capable": stack_cap, "passive_collection_possible": True},
+                             limitations=["computed from the server's KEXINIT and a reference client preference list; not an observed negotiation"]))
+    for name in k["host_key"]:
+        algo, params, flags = ssh_algo(name, "host_key")
+        ctx.emit(Observation(asset_id=ep.id, category="signature", algorithm=algo if algo != kb.UNKNOWN else name, role="signature", api=f"ssh.hostkey.{name}",
+                             params=params, title=f"SSH host-key algorithm advertised: {name}", attrs={"protocol": "ssh", "classical_flags": flags, "trust_tags": ["device_identity"]},
+                             limitations=lim, **common))
+    for name in sorted(set(k["enc_c2s"]) | set(k["enc_s2c"])):
+        algo, params, flags = ssh_algo(name, "enc")
+        ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=algo if algo != kb.UNKNOWN else name, api=f"ssh.cipher.{name}", params=params,
+                             title=f"SSH cipher advertised: {name}", attrs={"protocol": "ssh", "classical_flags": flags}, limitations=lim, **common))
+    for name in sorted(set(k["mac_c2s"]) | set(k["mac_s2c"])):
+        algo, params, flags = ssh_algo(name, "mac")
+        ctx.emit(Observation(asset_id=ep.id, category="mac", algorithm=algo if algo != kb.UNKNOWN else name, api=f"ssh.mac.{name}", params=params,
+                             title=f"SSH MAC advertised: {name}", attrs={"protocol": "ssh", "classical_flags": flags}, limitations=lim, **common))
+
+
+# ---------------- collector entry ----------------------------------------------------------------
+
+def scan_endpoint(ctx: Ctx, host: str, port: int, proto: str):
+    loc = f"{host}:{port}"
+    exposure, basis = classify_ip_exposure(host)
+    ep = make_asset("network_endpoint", loc, None, host=host, port=port, protocol=proto)
+    ep.exposure, ep.exposure_basis = exposure, basis
+    ep = ctx.add_asset(ep, "net.probe")
+    auth = ctx.scope.auth
+    if proto in UNSUPPORTED_PROTO:
+        ctx.cov.record(ep.id, "net.tls_handshake", "unsupported", UNSUPPORTED_PROTO[proto], plane="network")
+        return
+    if not auth.active_scan:
+        ctx.cov.record(ep.id, "net.tls_handshake" if proto != "ssh" else "net.ssh_kexinit", "excluded", "active scanning not authorized (authorization.active_scan=false)", plane="network")
+        ctx.audit.log("probe_denied", target=loc, reason="active_scan disabled")
+        return
+    ok, why = auth.host_allowed(host)
+    if not ok or not auth.port_allowed(port):
+        reason = why if not ok else f"port {port} not in allowed_ports"
+        ctx.cov.record(ep.id, "net.tls_handshake" if proto != "ssh" else "net.ssh_kexinit", "excluded", reason, plane="network")
+        ctx.audit.log("probe_denied", target=loc, reason=reason)
+        return
+    ctx.audit.log("probe_start", target=loc, protocol=proto, authorized_by=auth.authorized_by, basis=why)
+    try:
+        if proto == "ssh":
+            R = probe_ssh(ctx, host, port)
+            ssh_observations(ctx, ep, R, loc)
+            ctx.cov.record(ep.id, "net.ssh_kexinit", "success", "KEXINIT parsed", plane="network", banner=R["banner"])
+        else:
+            R = probe_tls(ctx, ep, host, port, proto)
+            if not R["versions"] or all(v is None for v in R["versions"].values()) and not R.get("negotiated"):
+                msg = "; ".join(R["errors"]) or "no TLS response"
+                ctx.cov.record(ep.id, "net.tls_handshake", "failed", msg, plane="network")
+                ctx.cov.record(ep.id, "net.pq_group_probe", "failed", msg, plane="network")
+            else:
+                tls_observations(ctx, ep, R, loc)
+                partial = bool(R["errors"]) and not R["certs"]
+                ctx.cov.record(ep.id, "net.tls_handshake", "partial" if partial else "success",
+                               "; ".join(R["errors"]) or "handshake probes completed", plane="network", probes=R["probes"], cert_source=R.get("cert_source"))
+                tls13 = R["versions"].get("TLSv1.3")
+                ctx.cov.record(ep.id, "net.pq_group_probe", "success" if tls13 is not None else "partial",
+                               "PQ/hybrid group support probed via HelloRetryRequest" if tls13 else "TLS 1.3 not supported by server: PQ groups cannot be negotiated; probe not applicable",
+                               plane="network")
+        ctx.audit.log("probe_done", target=loc)
+    except ProbeError as e:
+        res = {"timeout": "timeout", "refused": "inaccessible", "unreachable": "inaccessible", "protocol": "failed"}[e.kind]
+        methods = ["net.ssh_kexinit"] if proto == "ssh" else ["net.tls_handshake", "net.pq_group_probe"]
+        for m in methods:
+            ctx.cov.record(ep.id, m, res, str(e), plane="network")
+        ctx.audit.log("probe_failed", target=loc, kind=e.kind, error=str(e))
+
+
+MAX_CIDR_HOSTS = 4096
+
+
+def expand_hosts(ctx: Ctx, t: dict) -> list[str]:
+    """A network target may name `host`, a list `hosts`, and/or a `cidr` (expanded to its usable addresses).
+    Hostnames are never discovered or enumerated: wildcards in authorization.allowed_hosts only PERMIT names you list explicitly."""
+    import ipaddress
+    out = list(t.get("hosts") or []) + ([t["host"]] if t.get("host") else [])
+    if t.get("cidr"):
+        net = ipaddress.ip_network(t["cidr"], strict=False)
+        if net.num_addresses > MAX_CIDR_HOSTS:
+            raise ValueError(f"cidr {t['cidr']} has {net.num_addresses} addresses; the limit is {MAX_CIDR_HOSTS} per target (split it)")
+        out += [str(a) for a in (net.hosts() if net.num_addresses > 2 else net)]
+    return list(dict.fromkeys(out))
+
+
+def collect(ctx: Ctx):
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = []
+    for t in ctx.scope.targets.get("network", []):
+        for host in expand_hosts(ctx, t):
+            for port in (t.get("ports") or [443]):
+                if not ctx.scope.in_shard(f"{host}:{port}"):
+                    continue
+                proto = t.get("protocol", "auto")
+                if proto == "auto":
+                    proto = DEFAULT_PORT_PROTO.get(int(port), "tls")
+                jobs.append((host, int(port), proto))
+    def run(j):
+        try:
+            scan_endpoint(ctx, *j)
+        except Exception as e:  # noqa: BLE001
+            a = ctx.add_asset(make_asset("network_endpoint", f"{j[0]}:{j[1]}", None, host=j[0], port=j[1], protocol=j[2]), "net.probe")
+            ctx.cov.record(a.id, "net.tls_handshake" if j[2] != "ssh" else "net.ssh_kexinit", "failed", f"unexpected error: {type(e).__name__}: {e}", plane="network")
+    with ThreadPoolExecutor(max_workers=max(1, ctx.scope.workers)) as ex:
+        list(ex.map(run, jobs))

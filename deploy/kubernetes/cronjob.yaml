@@ -1,0 +1,61 @@
+# Scheduled in-cluster assessment (API-level only). Unprivileged, non-root, read-only root filesystem, no host access.
+# This does NOT inspect nodes, container runtimes or running processes - the report will say so (cluster = partially_assessed).
+# Node-level inspection needs a separately authorised mechanism (e.g. an offline node-filesystem snapshot); this manifest deploys none.
+apiVersion: v1
+kind: Namespace
+metadata: {name: pqc_atlas}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: pqc-atlas-scope, namespace: pqc_atlas}
+data:
+  scope.toml: |
+    [run]
+    name = "in-cluster"
+    workers = 4
+    rate_limit_per_second = 10
+    [authorization]
+    kubernetes_api = true
+    [[targets.kubernetes]]
+    name = "this-cluster"
+    mode = "live"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: pqc-atlas-results, namespace: pqc_atlas}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: pqc_atlas, namespace: pqc_atlas}
+spec:
+  schedule: "17 3 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          serviceAccountName: pqc_atlas
+          restartPolicy: Never
+          automountServiceAccountToken: true
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: pqc_atlas
+              image: registry.example.internal/pqc_atlas:1.0.0   # build with deploy/Dockerfile and push to your own registry
+              args: ["scan", "--scope", "/config/scope.toml", "--out", "/results/latest", "--store", "/results/history.db", "--formats", "json,md,html,all"]
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, privileged: false, capabilities: {drop: [ALL]}}
+              resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 1Gi}}
+              volumeMounts:
+                - {name: scope, mountPath: /config, readOnly: true}
+                - {name: results, mountPath: /results}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - {name: scope, configMap: {name: pqc-atlas-scope}}
+            - {name: results, persistentVolumeClaim: {claimName: pqc-atlas-results}}
+            - {name: tmp, emptyDir: {}}

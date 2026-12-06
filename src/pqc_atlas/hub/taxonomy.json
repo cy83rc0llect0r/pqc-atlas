@@ -1,0 +1,1160 @@
+{
+ "version": 1,
+ "types": [
+  {
+   "id": "domain",
+   "label": "Domain",
+   "group": "network",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "registrar",
+     "label": "registrar"
+    },
+    {
+     "name": "nameservers",
+     "label": "nameservers"
+    },
+    {
+     "name": "dnssec",
+     "label": "dnssec"
+    }
+   ]
+  },
+  {
+   "id": "subdomain",
+   "label": "Subdomain",
+   "group": "network",
+   "parent": "domain",
+   "attrs": [
+    {
+     "name": "parent_domain",
+     "label": "parent domain"
+    },
+    {
+     "name": "cname_target",
+     "label": "cname target"
+    },
+    {
+     "name": "resolves_to",
+     "label": "resolves to"
+    }
+   ]
+  },
+  {
+   "id": "ip_address",
+   "label": "IP address",
+   "group": "network",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "address",
+     "label": "address"
+    },
+    {
+     "name": "network_zone",
+     "label": "network zone"
+    },
+    {
+     "name": "reverse_dns",
+     "label": "reverse dns"
+    }
+   ]
+  },
+  {
+   "id": "service",
+   "label": "Service",
+   "group": "network",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "host",
+     "label": "host"
+    },
+    {
+     "name": "port",
+     "label": "port"
+    },
+    {
+     "name": "protocol",
+     "label": "protocol"
+    },
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    }
+   ]
+  },
+  {
+   "id": "endpoint",
+   "label": "Endpoint",
+   "group": "network",
+   "parent": "service",
+   "attrs": [
+    {
+     "name": "host",
+     "label": "host"
+    },
+    {
+     "name": "port",
+     "label": "port"
+    },
+    {
+     "name": "protocol",
+     "label": "protocol"
+    },
+    {
+     "name": "url",
+     "label": "url"
+    },
+    {
+     "name": "sni",
+     "label": "sni"
+    }
+   ]
+  },
+  {
+   "id": "server",
+   "label": "Server",
+   "group": "hosts",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "os",
+     "label": "os"
+    },
+    {
+     "name": "os_version",
+     "label": "os version"
+    },
+    {
+     "name": "hostname",
+     "label": "hostname"
+    },
+    {
+     "name": "environment",
+     "label": "environment"
+    }
+   ]
+  },
+  {
+   "id": "vm",
+   "label": "Virtual machine",
+   "group": "hosts",
+   "parent": "server",
+   "attrs": [
+    {
+     "name": "hypervisor",
+     "label": "hypervisor"
+    },
+    {
+     "name": "cloud_instance_id",
+     "label": "cloud instance id"
+    },
+    {
+     "name": "os",
+     "label": "os"
+    }
+   ]
+  },
+  {
+   "id": "operating_system",
+   "label": "Operating system",
+   "group": "hosts",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "name",
+     "label": "name"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    }
+   ]
+  },
+  {
+   "id": "workstation",
+   "label": "Workstation",
+   "group": "hosts",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "os",
+     "label": "os"
+    },
+    {
+     "name": "owner_user",
+     "label": "owner user"
+    }
+   ]
+  },
+  {
+   "id": "web_server",
+   "label": "Web server",
+   "group": "hosts",
+   "parent": "service",
+   "attrs": [
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    },
+    {
+     "name": "config_source",
+     "label": "config source"
+    }
+   ]
+  },
+  {
+   "id": "reverse_proxy",
+   "label": "Reverse proxy",
+   "group": "hosts",
+   "parent": "service",
+   "attrs": [
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    },
+    {
+     "name": "config_source",
+     "label": "config source"
+    }
+   ]
+  },
+  {
+   "id": "load_balancer",
+   "label": "Load balancer",
+   "group": "hosts",
+   "parent": "service",
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    },
+    {
+     "name": "config_source",
+     "label": "config source"
+    }
+   ]
+  },
+  {
+   "id": "api_gateway",
+   "label": "API gateway",
+   "group": "hosts",
+   "parent": "service",
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    },
+    {
+     "name": "config_source",
+     "label": "config source"
+    }
+   ]
+  },
+  {
+   "id": "waf",
+   "label": "Web application firewall",
+   "group": "hosts",
+   "parent": "service",
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    },
+    {
+     "name": "mode",
+     "label": "mode"
+    },
+    {
+     "name": "config_source",
+     "label": "config source"
+    }
+   ]
+  },
+  {
+   "id": "cdn",
+   "label": "CDN / edge provider",
+   "group": "edge",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "account",
+     "label": "account"
+    }
+   ]
+  },
+  {
+   "id": "cdn_zone",
+   "label": "CDN zone / domain",
+   "group": "edge",
+   "parent": "cdn",
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "zone_id",
+     "label": "zone id"
+    },
+    {
+     "name": "plan",
+     "label": "plan"
+    },
+    {
+     "name": "status",
+     "label": "status"
+    },
+    {
+     "name": "edge_min_tls",
+     "label": "edge min tls"
+    },
+    {
+     "name": "edge_to_origin_mode",
+     "label": "edge to origin mode"
+    },
+    {
+     "name": "origins",
+     "label": "origins"
+    }
+   ]
+  },
+  {
+   "id": "cdn_hostname",
+   "label": "CDN hostname",
+   "group": "edge",
+   "parent": "cdn_zone",
+   "attrs": [
+    {
+     "name": "hostname",
+     "label": "hostname"
+    },
+    {
+     "name": "proxied",
+     "label": "proxied"
+    },
+    {
+     "name": "origin",
+     "label": "origin"
+    },
+    {
+     "name": "origin_tls",
+     "label": "origin tls"
+    }
+   ]
+  },
+  {
+   "id": "network_appliance",
+   "label": "Network appliance",
+   "group": "netsec",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "model",
+     "label": "model"
+    },
+    {
+     "name": "firmware",
+     "label": "firmware"
+    },
+    {
+     "name": "config_source",
+     "label": "config source"
+    }
+   ]
+  },
+  {
+   "id": "firewall",
+   "label": "Firewall",
+   "group": "netsec",
+   "parent": "network_appliance",
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "model",
+     "label": "model"
+    },
+    {
+     "name": "firmware",
+     "label": "firmware"
+    },
+    {
+     "name": "config_source",
+     "label": "config source"
+    }
+   ]
+  },
+  {
+   "id": "vpn_gateway",
+   "label": "VPN gateway",
+   "group": "netsec",
+   "parent": "network_appliance",
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "model",
+     "label": "model"
+    },
+    {
+     "name": "firmware",
+     "label": "firmware"
+    },
+    {
+     "name": "vpn_type",
+     "label": "vpn type"
+    },
+    {
+     "name": "config_source",
+     "label": "config source"
+    }
+   ]
+  },
+  {
+   "id": "router",
+   "label": "Router",
+   "group": "netsec",
+   "parent": "network_appliance",
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "model",
+     "label": "model"
+    },
+    {
+     "name": "firmware",
+     "label": "firmware"
+    }
+   ]
+  },
+  {
+   "id": "switch",
+   "label": "Switch",
+   "group": "netsec",
+   "parent": "network_appliance",
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "model",
+     "label": "model"
+    },
+    {
+     "name": "firmware",
+     "label": "firmware"
+    }
+   ]
+  },
+  {
+   "id": "k8s_cluster",
+   "label": "Kubernetes / OpenShift cluster",
+   "group": "containers",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "distribution",
+     "label": "distribution"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    },
+    {
+     "name": "managed_control_plane",
+     "label": "managed control plane"
+    }
+   ]
+  },
+  {
+   "id": "k8s_node",
+   "label": "Kubernetes node",
+   "group": "containers",
+   "parent": "k8s_cluster",
+   "attrs": [
+    {
+     "name": "os_image",
+     "label": "os image"
+    },
+    {
+     "name": "kubelet_version",
+     "label": "kubelet version"
+    },
+    {
+     "name": "container_runtime",
+     "label": "container runtime"
+    }
+   ]
+  },
+  {
+   "id": "k8s_workload",
+   "label": "Kubernetes workload",
+   "group": "containers",
+   "parent": "k8s_cluster",
+   "attrs": [
+    {
+     "name": "namespace",
+     "label": "namespace"
+    },
+    {
+     "name": "kind",
+     "label": "kind"
+    },
+    {
+     "name": "images",
+     "label": "images"
+    }
+   ]
+  },
+  {
+   "id": "k8s_resource",
+   "label": "Kubernetes resource",
+   "group": "containers",
+   "parent": "k8s_cluster",
+   "attrs": [
+    {
+     "name": "namespace",
+     "label": "namespace"
+    },
+    {
+     "name": "kind",
+     "label": "kind"
+    }
+   ]
+  },
+  {
+   "id": "container_image",
+   "label": "Container image",
+   "group": "containers",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "reference",
+     "label": "reference"
+    },
+    {
+     "name": "digest",
+     "label": "digest"
+    },
+    {
+     "name": "registry",
+     "label": "registry"
+    }
+   ]
+  },
+  {
+   "id": "service_mesh",
+   "label": "Service mesh",
+   "group": "containers",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    },
+    {
+     "name": "mtls_mode",
+     "label": "mtls mode"
+    }
+   ]
+  },
+  {
+   "id": "cloud_account",
+   "label": "Cloud account / subscription / project",
+   "group": "cloud",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "account_id",
+     "label": "account id"
+    },
+    {
+     "name": "kind",
+     "label": "kind"
+    }
+   ]
+  },
+  {
+   "id": "cloud_region",
+   "label": "Cloud region",
+   "group": "cloud",
+   "parent": "cloud_account",
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "region",
+     "label": "region"
+    }
+   ]
+  },
+  {
+   "id": "cloud_resource",
+   "label": "Cloud resource",
+   "group": "cloud",
+   "parent": "cloud_account",
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "resource_type",
+     "label": "resource type"
+    },
+    {
+     "name": "region",
+     "label": "region"
+    },
+    {
+     "name": "arn",
+     "label": "arn"
+    }
+   ]
+  },
+  {
+   "id": "managed_service",
+   "label": "Managed service",
+   "group": "cloud",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "service",
+     "label": "service"
+    },
+    {
+     "name": "vendor_managed",
+     "label": "vendor managed"
+    }
+   ]
+  },
+  {
+   "id": "certificate",
+   "label": "Certificate",
+   "group": "pki",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "subject",
+     "label": "subject"
+    },
+    {
+     "name": "issuer",
+     "label": "issuer"
+    },
+    {
+     "name": "not_after",
+     "label": "not after"
+    },
+    {
+     "name": "key_type",
+     "label": "key type"
+    },
+    {
+     "name": "signature_algorithm",
+     "label": "signature algorithm"
+    }
+   ]
+  },
+  {
+   "id": "certificate_authority",
+   "label": "Certificate authority",
+   "group": "pki",
+   "parent": "certificate",
+   "attrs": [
+    {
+     "name": "issuer_type",
+     "label": "issuer type"
+    },
+    {
+     "name": "root",
+     "label": "root"
+    },
+    {
+     "name": "key_type",
+     "label": "key type"
+    }
+   ]
+  },
+  {
+   "id": "pki",
+   "label": "PKI",
+   "group": "pki",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "roots",
+     "label": "roots"
+    },
+    {
+     "name": "issuing_cas",
+     "label": "issuing cas"
+    }
+   ]
+  },
+  {
+   "id": "trust_store",
+   "label": "Trust store",
+   "group": "pki",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "location",
+     "label": "location"
+    },
+    {
+     "name": "entries",
+     "label": "entries"
+    }
+   ]
+  },
+  {
+   "id": "kms",
+   "label": "Key management service",
+   "group": "pki",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "product",
+     "label": "product"
+    }
+   ]
+  },
+  {
+   "id": "kms_key",
+   "label": "KMS / vault key",
+   "group": "pki",
+   "parent": "kms",
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "key_spec",
+     "label": "key spec"
+    },
+    {
+     "name": "key_usage",
+     "label": "key usage"
+    },
+    {
+     "name": "protection",
+     "label": "protection"
+    },
+    {
+     "name": "key_control",
+     "label": "key control"
+    }
+   ]
+  },
+  {
+   "id": "hsm",
+   "label": "Hardware security module",
+   "group": "pki",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "model",
+     "label": "model"
+    },
+    {
+     "name": "firmware",
+     "label": "firmware"
+    },
+    {
+     "name": "fips_level",
+     "label": "fips level"
+    }
+   ]
+  },
+  {
+   "id": "key_vault",
+   "label": "Key vault / secrets manager",
+   "group": "pki",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "provider",
+     "label": "provider"
+    },
+    {
+     "name": "product",
+     "label": "product"
+    }
+   ]
+  },
+  {
+   "id": "ssh_key",
+   "label": "SSH key",
+   "group": "pki",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "key_type",
+     "label": "key type"
+    },
+    {
+     "name": "location",
+     "label": "location"
+    }
+   ]
+  },
+  {
+   "id": "key_material",
+   "label": "Key material",
+   "group": "pki",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "format",
+     "label": "format"
+    },
+    {
+     "name": "location",
+     "label": "location"
+    }
+   ]
+  },
+  {
+   "id": "repository",
+   "label": "Source repository",
+   "group": "software",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "url",
+     "label": "url"
+    },
+    {
+     "name": "path",
+     "label": "path"
+    },
+    {
+     "name": "owner",
+     "label": "owner"
+    }
+   ]
+  },
+  {
+   "id": "library",
+   "label": "Package / library",
+   "group": "software",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "ecosystem",
+     "label": "ecosystem"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    }
+   ]
+  },
+  {
+   "id": "binary",
+   "label": "Binary",
+   "group": "software",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "format",
+     "label": "format"
+    },
+    {
+     "name": "path",
+     "label": "path"
+    }
+   ]
+  },
+  {
+   "id": "pipeline",
+   "label": "CI/CD pipeline",
+   "group": "software",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "system",
+     "label": "system"
+    },
+    {
+     "name": "path",
+     "label": "path"
+    }
+   ]
+  },
+  {
+   "id": "build_artifact",
+   "label": "Build artifact",
+   "group": "software",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "name",
+     "label": "name"
+    },
+    {
+     "name": "signed",
+     "label": "signed"
+    }
+   ]
+  },
+  {
+   "id": "sbom",
+   "label": "SBOM",
+   "group": "software",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "format",
+     "label": "format"
+    },
+    {
+     "name": "subject",
+     "label": "subject"
+    }
+   ]
+  },
+  {
+   "id": "config_file",
+   "label": "Configuration file",
+   "group": "software",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "kind",
+     "label": "kind"
+    },
+    {
+     "name": "path",
+     "label": "path"
+    }
+   ]
+  },
+  {
+   "id": "database",
+   "label": "Database",
+   "group": "data",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "engine",
+     "label": "engine"
+    },
+    {
+     "name": "version",
+     "label": "version"
+    },
+    {
+     "name": "encryption_at_rest",
+     "label": "encryption at rest"
+    }
+   ]
+  },
+  {
+   "id": "storage",
+   "label": "Storage",
+   "group": "data",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "kind",
+     "label": "kind"
+    },
+    {
+     "name": "location",
+     "label": "location"
+    },
+    {
+     "name": "encryption_at_rest",
+     "label": "encryption at rest"
+    }
+   ]
+  },
+  {
+   "id": "volume",
+   "label": "Volume",
+   "group": "data",
+   "parent": "storage",
+   "attrs": [
+    {
+     "name": "encryption",
+     "label": "encryption"
+    },
+    {
+     "name": "key_control",
+     "label": "key control"
+    }
+   ]
+  },
+  {
+   "id": "backup",
+   "label": "Backup",
+   "group": "data",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "system",
+     "label": "system"
+    },
+    {
+     "name": "location",
+     "label": "location"
+    },
+    {
+     "name": "encryption_at_rest",
+     "label": "encryption at rest"
+    },
+    {
+     "name": "retention_years",
+     "label": "retention years"
+    }
+   ]
+  },
+  {
+   "id": "identity_provider",
+   "label": "Identity provider",
+   "group": "identity",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "product",
+     "label": "product"
+    },
+    {
+     "name": "protocols",
+     "label": "protocols"
+    },
+    {
+     "name": "signing_algorithm",
+     "label": "signing algorithm"
+    }
+   ]
+  },
+  {
+   "id": "saas_platform",
+   "label": "SaaS platform",
+   "group": "third_party",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "purpose",
+     "label": "purpose"
+    },
+    {
+     "name": "data_class",
+     "label": "data class"
+    }
+   ]
+  },
+  {
+   "id": "third_party_service",
+   "label": "Third-party service",
+   "group": "third_party",
+   "parent": null,
+   "attrs": [
+    {
+     "name": "vendor",
+     "label": "vendor"
+    },
+    {
+     "name": "purpose",
+     "label": "purpose"
+    }
+   ]
+  },
+  {
+   "id": "other",
+   "label": "Other / unclassified",
+   "group": "other",
+   "parent": null,
+   "attrs": []
+  }
+ ]
+}

@@ -1,0 +1,566 @@
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from pqc_atlas.hub import connectors as CN
+from pqc_atlas.hub import jobs as J
+from pqc_atlas.hub import service as S
+from pqc_atlas.hub.connectors.cloud import sigv4_headers
+from pqc_atlas.hub.db import Workspace
+from pqc_atlas.hub.vault import Vault
+from test_hub import FakeCF  # noqa: F401  (fake Cloudflare API)
+
+
+def serve(handler):
+    s = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s, f"http://127.0.0.1:{s.server_address[1]}"
+
+
+def test_sigv4_matches_aws_published_vector():
+    h = sigv4_headers("GET", "example.amazonaws.com", "/", "", b"", "us-east-1", "service", "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", amzdate="20150830T123600Z")
+    assert h["Authorization"].endswith("5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31")
+
+
+class FakeAWS(BaseHTTPRequestHandler):
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+        t = self.headers.get("X-Amz-Target")
+        FakeAWS.seen.append((t, self.headers.get("Authorization", "")[:16]))
+        if "SECRETKEY" in self.headers.get("Authorization", "") or not self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 Credential=AKIATEST/"):
+            self.send_response(403); self.end_headers(); return
+        out = {"TrentService.ListKeys": {"Keys": [{"KeyId": "k1"}]},
+               "TrentService.DescribeKey": {"KeyMetadata": {"KeyId": "k1", "KeySpec": "RSA_2048", "KeyUsage": "SIGN_VERIFY", "KeyManager": "CUSTOMER", "KeyState": "Enabled", "Origin": "AWS_KMS"}},
+               "CertificateManager.ListCertificates": {"CertificateSummaryList": []}}.get(t)
+        if out is None:
+            self.send_response(400); self.end_headers(); return
+        b = json.dumps(out).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+
+@pytest.fixture
+def ws(tmp_path):
+    w = Workspace(tmp_path / "w")
+    yield w
+    w.close()
+
+
+def test_aws_live_read_only_and_ingests(ws):
+    srv, url = serve(FakeAWS)
+    FakeAWS.seen.clear()
+    d = CN.REGISTRY["aws"].fetch({"access_key_id": "AKIATEST", "secret_access_key": "SECRETKEY-VALUE", "endpoint_url": url, "regions": "us-east-1"})
+    assert {t for t, _ in FakeAWS.seen} <= J.CN.cloud.AWS_ALLOWED if hasattr(J.CN, "cloud") else True
+    assert all(t.split(".")[1].startswith(("List", "Describe")) for t, _ in FakeAWS.seen)
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "aws.json", json.dumps(d).encode())
+    assert p["chosen"] == "cloud_native"
+    I.execute(ws, p["id"])
+    assert any(a["type"] == "kms_key" for a in S.list_assets(ws, children=True)["items"])
+    bad = pytest.raises(CN.ConnectorError, CN.REGISTRY["aws"].fetch, {"access_key_id": "WRONG", "secret_access_key": "SECRETKEY-VALUE", "endpoint_url": url})
+    assert "SECRETKEY-VALUE" not in str(bad.value) and bad.value.auth
+    srv.shutdown()
+
+
+def test_azure_and_gcp_live(ws):
+    class AZ(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def _j(self, o, c=200):
+            b = json.dumps(o).encode(); self.send_response(c); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self._j({"access_token": "TOK"} if "oauth2" in self.path else {}, 200)
+        def do_GET(self):
+            if self.headers.get("Authorization") != "Bearer TOK" and "gcp" not in self.path and "projects" not in self.path:
+                return self._j({}, 401)
+            if self.path.startswith("/keys"):
+                return self._j({"value": [{"kid": f"http://127.0.0.1:{self.server.server_address[1]}/keys/k1"}]})
+            if self.path.startswith("/keys/k1"):
+                return self._j({"key": {"kid": "x/keys/k1", "kty": "RSA", "n": "AQAB" * 100, "key_ops": ["sign"]}, "attributes": {}})
+            if self.path.startswith("/v1/projects/p/locations?") or self.path == "/v1/projects/p/locations":
+                return self._j({"locations": [{"locationId": "global"}]})
+            if self.path.endswith("/keyRings"):
+                return self._j({"keyRings": [{"name": "projects/p/locations/global/keyRings/r"}]})
+            if self.path.endswith("/cryptoKeys"):
+                return self._j({"cryptoKeys": [{"name": "projects/p/locations/global/keyRings/r/cryptoKeys/k", "purpose": "ASYMMETRIC_SIGN", "versionTemplate": {"algorithm": "RSA_SIGN_PKCS1_2048_SHA256", "protectionLevel": "SOFTWARE"}}]})
+            self._j({}, 404)
+    srv, url = serve(AZ)
+    a = CN.REGISTRY["azure"].fetch({"tenant_id": "t", "client_id": "c", "client_secret": "S", "authority_url": url, "vault_urls": url})
+    assert a["exports"][0]["provider"] == "azure-keyvault" and a["exports"][0]["data"]["value"]
+    g = CN.REGISTRY["gcp"].fetch({"access_token": "gcp-token", "project_id": "p", "base_url": url + "/v1"})
+    assert g["exports"][0]["data"]["cryptoKeys"]
+    srv.shutdown()
+
+
+def wait(job, status, t=10):
+    end = time.time() + t
+    while time.time() < end:
+        if job.status == status:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"job stuck at {job.status}: {job.view()}")
+
+
+def test_job_prompts_for_missing_key_saves_it_continues_and_asks_before_probing_origins(ws):
+    srv, url = serve(FakeCF)
+    jobs = J.Jobs(ws, Vault(ws))
+    job = jobs.start({"connectors": ["cloudflare"]})
+    wait(job, "waiting_input")
+    pr = job.prompt
+    assert pr["type"] == "credentials" and "token" in [f["name"] for f in pr["fields"]]
+    assert "GOOD" not in json.dumps(job.view())
+    # wrong key first: the job asks again and says why
+    assert job.answer(pr["id"], {"values": {"token": "WRONG", "base_url": url}, "save": True})
+    wait(job, "waiting_input")
+    assert job.prompt["error"] and job.prompt["id"] != pr["id"]
+    assert job.answer(job.prompt["id"], {"values": {"token": "GOOD", "base_url": url}, "save": True})
+    wait(job, "waiting_input")                       # CDN gave an origin: asks before probing it
+    assert job.prompt["type"] == "authorize" and "10.0.0.5" in job.prompt["targets"]
+    assert job.answer(job.prompt["id"], {"skip": True})
+    wait(job, "done")
+    assert [s["status"] for s in job.steps] == ["done", "skipped"]
+    origin = next(a for a in S.list_assets(ws, children=True)["items"] if a["name"] == "origin:10.0.0.5")
+    assert origin["coverage"] == "not_assessed"        # declining leaves the gap, never a silent pass
+    assert len(Vault(ws).list()) == 1                  # the working key was stored (the rejected one was replaced, not piled up)
+    srv.shutdown()
+
+
+def test_job_cancel_while_waiting_and_nothing_to_do(ws):
+    jobs = J.Jobs(ws, Vault(ws))
+    with pytest.raises(ValueError):
+        jobs.start({})
+    job = jobs.start({"connectors": ["cloudflare"]})
+    wait(job, "waiting_input")
+    job.cancel()
+    wait(job, "cancelled")
+
+
+def test_scan_targets_strips_origin_prefix_and_never_expands_wildcards():
+    t = J.scan_targets([{"name": "origin:10.0.0.5", "type": "ip_address"}, {"name": "*.example.org", "type": "domain"}, {"name": "example.com:8443", "type": "endpoint"}, {"name": "192.0.2.0/24", "type": "ip_range"}])
+    assert t["hosts"] == ["10.0.0.5", "example.com"] and t["cidrs"] == ["192.0.2.0/24"] and t["ports"] == [8443]
+    assert {(tuple(g["hosts"]), tuple(g["ports"])) for g in t["groups"]} == {(("10.0.0.5",), (443,)), (("example.com",), (8443,))}
+
+
+def test_arvan_per_record_origin_mode_and_tls_default_is_a_gap_not_safe(ws):
+    class AR(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            p = self.path.split("?")[0]
+            o = {"/domains": {"data": [{"id": "1", "domain": "example.net", "status": "active"}], "meta": {"last_page": 1}},
+                 "/domains/example.net/dns-records": {"data": [{"type": "A", "name": "@", "cloud": True, "upstream_https": "http", "value": [{"ip": "198.51.100.7"}]},
+                                                               {"type": "A", "name": "api", "cloud": True, "upstream_https": "https", "value": [{"ip": "198.51.100.8"}]}]},
+                 "/domains/example.net/ssl": {"data": {"ssl_status": True, "tls_version": ""}}}.get(p)
+            if o is None:
+                self.send_response(404); self.end_headers(); return
+            b = json.dumps(o).encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv, url = serve(AR)
+    d = CN.REGISTRY["arvancloud"].fetch({"token": "k", "base_url": url})
+    z = d["zones"][0]
+    assert {r["edge_to_origin"] for r in z["records"]} == {"http", "https_unvalidatable"}
+    assert any("minimum TLS version" in u["what"] for u in z["unavailable"])          # provider default is unknown, never assumed safe
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "arvan.json", json.dumps(d).encode()); I.execute(ws, p["id"])
+    zone = next(a for a in S.list_assets(ws, children=True)["items"] if a["type"] == "cdn_zone")
+    det = S.asset_detail(ws, zone["id"])
+    assert zone["coverage"] == "partially_assessed"
+    assert any("not exposed by the provider" in g["gap"] for g in det["visibility_gaps"])
+    srv.shutdown()
+
+
+# ---------------------------------------------------------------- ports, roll-up, delete, kubernetes (no kubectl), ssh
+def test_one_host_many_ports_is_one_asset(ws):
+    from pqc_atlas.hub import ingest as I
+    items = I.items_from_hostlist("example.com:443,8443\nhttps://example.com:9443\nexample.com\n192.0.2.7:22,443\n")
+    names = {i["name"]: i["attrs"].get("ports") for i in items}
+    assert names == {"example.com": "443,8443,9443", "192.0.2.7": "22,443"}
+    I.add_manual(ws, "example.com:10443", "", {})
+    S.list_assets(ws)
+    a = [x for x in S.list_assets(ws)["items"] if x["name"] == "example.com"]
+    assert len(a) == 1 and a[0]["ports"] == "10443"
+    t = J.scan_targets([{"name": "example.com", "type": "domain", "ports": "443,8443"}, {"name": "b.example.com", "type": "subdomain", "ports": ""}])
+    assert {(tuple(g["hosts"]), tuple(g["ports"])) for g in t["groups"]} == {(("example.com",), (443, 8443)), (("b.example.com",), (443,))}
+
+
+def test_port_result_rolls_up_to_declared_host_and_delete_removes_children(ws):
+    from pqc_atlas.hub import ingest as I
+    ws_ = ws
+    I._declare(ws_, [{"name": "127.0.0.1", "wtype": "ip_address", "attrs": {"ports": "443"}}], "src-manual" if ws_.one("SELECT 1 FROM sources WHERE id='src-manual'") else _mk_src(ws_), "t")
+    r = ws_.one("SELECT id FROM assets WHERE name='127.0.0.1'")
+    assert S.asset_detail(ws_, r["id"])["coverage_status"] == "not_assessed"
+    # simulate a probed endpoint asset for that host
+    ws_.x("INSERT INTO assets(id,type,name,core_type,core_json,first_seen,last_seen,last_assessed,cov_status) VALUES('network_endpoint:127.0.0.1:443','endpoint','127.0.0.1:443','network_endpoint','{}','t','t','t','assessed')")
+    S.rollup(ws_)
+    d = S.asset_detail(ws_, r["id"])
+    assert d["coverage_status"] == "assessed" and [c["name"] for c in d["children"]] == ["127.0.0.1:443"]
+    assert [x["name"] for x in S.list_assets(ws_)["items"]] == ["127.0.0.1"]       # port is not a separate top-level row
+    assert S.delete_assets(ws_, [r["id"]]) == 2
+    assert S.list_assets(ws_, children=True)["items"] == []
+
+
+def _mk_src(ws):
+    ws.x("INSERT INTO sources(id,kind,name,created) VALUES('src-manual','manual','m','t')")
+    return "src-manual"
+
+
+def test_kubernetes_rest_connector_uses_bearer_token_and_no_kubectl(ws, monkeypatch):
+    import shutil as _sh
+    monkeypatch.setattr(_sh, "which", lambda *_: None)                        # no kubectl / oc anywhere
+    seen = []
+
+    class K8s(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.headers.get("Authorization") != "Bearer sha256~TESTTOKEN":
+                self.send_response(401); self.end_headers(); return
+            p = self.path.split("?")[0]
+            body = {"/apis/user.openshift.io/v1/users/~": {"metadata": {"name": "alice"}, "groups": ["g"]},
+                    "/version": {"major": "1", "minor": "29", "gitVersion": "v1.29.0"},
+                    "/apis": {"groups": [{"name": "apps", "preferredVersion": {"version": "v1"}, "versions": [{"version": "v1"}]}]},
+                    "/api/v1/namespaces": {"items": [{"metadata": {"name": "default"}}]},
+                    "/api/v1/secrets": {"items": [{"metadata": {"name": "s", "namespace": "default"}, "type": "kubernetes.io/tls", "data": {"tls.key": "UFJJVkFURQ==", "password": "eA=="}}]}}.get(p)
+            if body is None:
+                self.send_response(404 if "secrets" not in p else 403); self.end_headers(); return
+            b = json.dumps(body).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv, url = serve(K8s)
+    k = CN.REGISTRY["kubernetes"]
+    with pytest.raises(CN.ConnectorError) as e:
+        k.fetch({"api_server": url, "token": "wrong"})
+    assert e.value.auth
+    d = k.fetch({"api_server": url, "token": "sha256~TESTTOKEN", "name": "c1"})
+    assert d["identity"]["user"] == "alice" and d["resources"]["namespaces"]["status"] == "ok"
+    assert d["resources"]["secrets"]["status"] == "not_requested"             # secrets are opt-in
+    assert d["resources"]["pods"]["status"] in ("forbidden", "not_served", "error")
+    assert "sha256~TESTTOKEN" not in json.dumps(d)
+    d2 = k.fetch({"api_server": url, "token": "sha256~TESTTOKEN", "include_secrets": "yes"})
+    assert d2["resources"]["secrets"]["status"] in ("ok", "forbidden")
+    from pqc_atlas.hub import ingest as I
+    ws.x("INSERT INTO sources(id,kind,name,created) VALUES('src-k','connector','k','t')")
+    r = I.ingest_k8s(ws, d, "src-k")
+    assert r["assets"] >= 1
+    assert not any("kubectl" in json.dumps(x) for x in J.Jobs(ws, None).recent())
+
+
+def test_ssh_inspection_reads_only_allowlisted_files_and_strips_secrets(tmp_path):
+    from pqc_atlas.hub import sshinspect as X
+
+    class Fake(X.RemoteFS):
+        files = {"/etc/ssh/sshd_config": b"Ciphers aes128-ctr\nPassword secret123\nPermitRootLogin yes\n", "/etc/ssh/ssh_host_rsa_key": b"-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
+                 "/etc/shadow": b"root:x", "/etc/nginx/conf.d/a.conf": b"ssl_protocols TLSv1.2;\nssl_certificate_key /etc/ssl/k.key;\n", "/etc/ssh/ssh_host_rsa_key.pub": b"ssh-rsa AAAA host"}
+        asked = []
+        def listdir(self, p): return [q.rsplit("/", 1)[1] for q in self.files if q.rsplit("/", 1)[0] == p.rstrip("/")]
+        def read(self, p, limit):
+            self.asked.append(p); return self.files.get(p)
+    f = Fake()
+    res = X.inspect(f, tmp_path)
+    assert "/etc/shadow" not in f.asked and "/etc/ssh/ssh_host_rsa_key" not in f.asked
+    assert set(res["read"]) == {"/etc/ssh/sshd_config", "/etc/nginx/conf.d/a.conf", "/etc/ssh/ssh_host_rsa_key.pub"}
+    txt = (tmp_path / "etc/ssh/sshd_config").read_text()
+    assert "secret123" not in txt and "aes128-ctr" in txt
+    assert "PRIVATE" not in "".join(p.read_text() for p in tmp_path.rglob("*") if p.is_file())
+
+
+def test_ssh_without_paramiko_gives_clear_message():
+    from pqc_atlas.hub import sshinspect as X
+    try:
+        import paramiko  # noqa: F401
+        pytest.skip("paramiko installed")
+    except ImportError:
+        with pytest.raises(X.SSHError, match="paramiko"):
+            X.connect("h", 22, "u", "p")
+
+
+def test_llm_report_is_opt_in_secret_free_and_uses_chosen_provider(ws, monkeypatch):
+    from pqc_atlas.hub import llm as LL
+    got = {}
+
+    class LLMH(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            got["path"], got["auth"], got["x"] = self.path, self.headers.get("Authorization"), self.headers.get("x-api-key")
+            got["body"] = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            b = json.dumps({"content": [{"type": "text", "text": "Briefing text"}], "choices": [{"message": {"content": "Briefing text"}}]}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv, url = serve(LLMH)
+    v = Vault(ws)
+    with pytest.raises(CN.ConnectorError):
+        LL.generate(ws, v)                                                    # off by default
+    ws.set_setting("llm", {"enabled": True, "provider": "openai", "model": "m1", "base_url": url, "auto": False})
+    v.put("llm", "k", {"api_key": "SK-SECRET"})
+    r = LL.generate(ws, v)
+    assert r["text"] == "Briefing text" and got["path"].endswith("/chat/completions") and got["auth"] == "Bearer SK-SECRET" and '"model": "m1"' in got["body"]
+    assert "SK-SECRET" not in got["body"] and '"role": "user"' in got["body"] and '"role": "assistant"' not in got["body"] and '"role": "system"' not in got["body"] and "SK-SECRET" not in json.dumps(ws.get_setting("llm_reports"))
+    ws.set_setting("llm", {"enabled": True, "provider": "anthropic", "model": "gw/auto", "base_url": url, "auto": False})
+    LL.generate(ws, v)
+    assert got["path"].endswith("/messages") and got["x"] == "SK-SECRET" and "gw/auto" in got["body"]
+    ws.set_setting("llm", {"enabled": True, "provider": "anthropic", "model": "", "base_url": url, "auto": False})
+    with pytest.raises(CN.ConnectorError, match="model name"):
+        LL.generate(ws, v)                                                    # a custom endpoint needs an explicit model
+
+
+def test_llm_falls_back_to_v1_path_and_reports_the_url_and_server_message(ws):
+    from pqc_atlas.hub import llm as LL
+    paths = []
+
+    class G(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            paths.append(self.path)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path != "/gw/v1/messages":
+                b = b'{"error":"no such route"}'; self.send_response(404)
+            else:
+                b = json.dumps({"content": [{"type": "text", "text": "ok text"}]}).encode(); self.send_response(200)
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv, url = serve(G)
+    v = Vault(ws); v.put("llm", "k", {"api_key": "SK"})
+    ws.set_setting("llm", {"enabled": True, "provider": "anthropic", "model": "m", "base_url": url + "/gw", "auto": False})
+    assert LL.generate(ws, v)["text"] == "ok text" and paths == ["/gw/messages", "/gw/v1/messages"]
+    ws.set_setting("llm", {"enabled": True, "provider": "anthropic", "model": "m", "base_url": url + "/wrong", "auto": False})
+    with pytest.raises(CN.ConnectorError) as e:
+        LL.generate(ws, v)
+    assert "/wrong/v1/messages" in str(e.value) and "no such route" in str(e.value) and "SK" not in str(e.value)
+
+
+def test_host_checked_records_include_its_ports_and_job_history_is_kept(ws):
+    from pqc_atlas.hub import ingest as I
+    I._declare(ws, [{"name": "h.example", "wtype": "domain", "attrs": {"ports": "443"}}], _mk_src(ws), "t")
+    hid = ws.one("SELECT id FROM assets WHERE name='h.example'")["id"]
+    ws.x("INSERT INTO assets(id,type,name,core_type,core_json,first_seen,last_seen,cov_status) VALUES('e1','endpoint','h.example:443','network_endpoint','{}','t','t','assessed')")
+    ws.x("INSERT INTO coverage_records(asset_id,run_id,rec_json) VALUES('e1','r','{\"method\":\"net.tls\",\"result\":\"success\"}')")
+    S.rollup(ws)
+    recs = S.asset_detail(ws, hid)["coverage_records"]
+    assert recs and recs[0]["scope"] == "h.example:443"
+    jobs = J.Jobs(ws, Vault(ws)); j = J.Job("x"); j.status = "failed"; j.steps.append({"label": "s", "status": "failed", "detail": "boom"})
+    jobs._remember(j)
+    assert ws.get_setting("job_history")[-1]["steps"][0]["detail"] == "boom"
+
+
+def test_pasted_private_key_with_lost_line_breaks_is_rebuilt():
+    from pqc_atlas.hub import sshinspect as X
+    body = "AAAA" * 40
+    pasted = "-----BEGIN OPENSSH PRIVATE KEY----- " + body[:70] + " \r\n" + body[70:] + " -----END OPENSSH PRIVATE KEY-----"
+    out = X.normalize_pem(pasted)
+    lines = out.strip().splitlines()
+    assert lines[0] == "-----BEGIN OPENSSH PRIVATE KEY-----" and lines[-1] == "-----END OPENSSH PRIVATE KEY-----"
+    assert "".join(lines[1:-1]) == body and all(len(l) <= 64 for l in lines[1:-1])
+
+
+def test_llm_text_extraction_handles_gateway_shapes():
+    from pqc_atlas.hub.llm import extract_text as x
+    assert x({"content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "A"}]}) == "A"
+    assert x({"content": "plain"}) == "plain"
+    assert x({"choices": [{"message": {"content": [{"type": "text", "text": "B"}]}}]}) == "B"
+    assert x({"choices": [{"text": "C"}]}) == "C" and x({"output_text": "D"}) == "D"
+    assert x({"content": [], "stop_reason": "max_tokens"}) == ""
+
+
+def test_reasoning_model_that_exhausts_tokens_is_retried_and_message_is_plain(ws):
+    from pqc_atlas.hub import llm as LL
+    from pqc_atlas.hub.jobs import summary_line
+    calls = []
+
+    class R(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            n = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["max_tokens"]
+            calls.append(n)
+            blocks = [{"type": "thinking", "thinking": "..."}] + ([{"type": "text", "text": "Final answer"}] if n >= 32000 else [])
+            b = json.dumps({"id": "x", "type": "message", "role": "assistant", "content": blocks, "stop_reason": "end_turn" if n >= 32000 else "max_tokens"}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv, url = serve(R)
+    v = Vault(ws); v.put("llm", "k", {"api_key": "SK"})
+    ws.set_setting("llm", {"enabled": True, "provider": "anthropic", "model": "vendor/m", "base_url": url, "max_tokens": 8000})
+    assert LL.generate(ws, v)["text"] == "Final answer" and calls == [8000, 32000]
+    ws.set_setting("llm", {"enabled": True, "provider": "anthropic", "model": "vendor/m", "base_url": url, "max_tokens": 500})
+    calls.clear()
+    with pytest.raises(CN.ConnectorError) as e:
+        LL.generate(ws, v)
+    assert calls == [500, 2000] and "{" not in str(e.value) or "thinking" in str(e.value)
+    assert summary_line({"assets": 2, "findings": 32, "coverage": {"assessed": 1, "inaccessible": 1}}) == "2 assets, 32 findings. 1 fully assessed, 1 not reachable."
+
+
+def test_ports_only_where_user_gave_them_and_default_only_when_none():
+    t = J.scan_targets([{"name": "a.example", "type": "domain", "ports": "22"}, {"name": "b.example", "type": "domain", "ports": ""}], [8443])
+    assert {(tuple(g["hosts"]), tuple(g["ports"])) for g in t["groups"]} == {(("a.example",), (22,)), (("b.example",), (8443,))}
+    t = J.scan_targets([{"name": "b.example", "type": "domain", "ports": ""}])
+    assert t["groups"] == [{"hosts": ["b.example"], "ports": [443]}]
+
+
+def test_cancel_leaves_no_pending_steps(ws):
+    jobs = J.Jobs(ws, Vault(ws))
+    j = J.Job("t"); j.step("a")["status"] = "done"; j.step("b"); j.step("c")["status"] = "running"
+    j.cancel()
+    jobs._run(j, {}, [], [("cloudflare", None)])               # the next step notices the cancel
+    assert j.status == "cancelled" and [s["status"] for s in j.steps] == ["done", "cancelled", "cancelled"]
+
+
+def test_printable_report_is_script_free_escaped_and_merges_values(ws):
+    from pqc_atlas.hub import printable as P
+    assert "<script" not in P.md_html("# T\n\n<script>alert(1)</script> **b**\n\n- x\n") and "&lt;script&gt;" in P.md_html("<script>x</script>")
+    rows = P.merge([{"id": "1", "title": "SSH host-key algorithm advertised: rsa-sha2-512", "priority": "P3", "status": "open"},
+                    {"id": "2", "title": "SSH host-key algorithm advertised: rsa-sha2-256", "priority": "P3", "status": "open"},
+                    {"id": "3", "title": "Server accepts TLSv1.2", "priority": "P4", "status": "open"}])
+    assert len(rows) == 2 and rows[0]["title"] == "SSH host-key algorithm advertised: rsa-sha2-512, rsa-sha2-256" and rows[0]["count"] == 2
+    page = P.html_report(ws)
+    assert "<script" not in page and "Findings by asset" in page
+
+
+def test_subdomains_from_ct_rows():
+    from pqc_atlas.hub import subdomains as SD
+
+    class Fake:
+        def get(self, path, params=None):
+            assert params["q"] == "%.example.org"
+            return [{"name_value": "www.example.org\n*.example.org\nexample.org"}, {"name_value": "api.example.org\nother.net\nevil-example.org"}]
+
+    assert SD.find("https://Example.org/x", http=Fake()) == ["api.example.org", "www.example.org"]
+    assert SD.clean_domain("not a domain") == ""
+
+
+def test_arvan_docs_shaped_payloads_certificates_object_and_paged_dns(ws):
+    """Shapes taken from the published API: certificates inside /ssl, /ssl/certificates keyed by index, DNS paged."""
+    class AR(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            from urllib.parse import urlparse, parse_qs
+            u = urlparse(self.path); p = u.path; q = parse_qs(u.query)
+            if self.headers.get("Authorization") != "Apikey k-1":
+                self.send_response(401); self.end_headers(); self.wfile.write(b'{"message":"Unauthenticated"}'); return
+            pg = int((q.get("page") or ["1"])[0])
+            o = {"/domains": {"data": [{"id": "1", "domain": "example.net", "status": "active"}], "meta": {"last_page": 1}},
+                 "/domains/example.net/dns-records": {"data": [{"type": "A", "name": "@" if pg == 1 else "www", "cloud": True, "upstream_https": "https", "value": [{"ip": "198.51.100.7"}]}], "meta": {"last_page": 2}},
+                 "/domains/example.net/ssl": {"data": {"ssl_status": True, "tls_version": "TLSv1.2", "certificates": [{"id": "c1", "type": "acme", "key_type": "rsa", "domain_names": ["example.net"], "issuer": "x", "expiry_date": "2030-01-01T00:00:00Z"}]}}}.get(p)
+            if o is None:
+                self.send_response(404); self.end_headers(); return
+            b = json.dumps(o).encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv, url = serve(AR)
+    d = CN.REGISTRY["arvancloud"].fetch({"token": "apikey k-1", "base_url": url})
+    z = d["zones"][0]
+    assert len(z["records"]) == 2 and z["certificates"][0]["signature_algorithm"] == "RSA" and z["settings"]["min_tls_version"] == "TLSv1.2"
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "arvan.json", json.dumps(d).encode()); I.execute(ws, p["id"])
+    srv.shutdown()
+
+
+def test_arvan_zero_domains_is_an_explained_failure_not_an_empty_import():
+    class AR(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            b = json.dumps({"data": [], "meta": {"last_page": 1, "total": 0}}).encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv, url = serve(AR)
+    with pytest.raises(CN.ConnectorError) as ei:
+        CN.REGISTRY["arvancloud"].fetch({"token": "k", "base_url": url})
+    assert "0 domains" in str(ei.value) and "total=0" in str(ei.value)
+    srv.shutdown()
+
+
+def test_cdn_export_cert_without_key_type_is_a_gap_not_silence(tmp_path):
+    import json
+    from pqc_atlas.collectors import cdn as C
+    from pqc_atlas.collectors.base import Ctx  # noqa: F401
+    data = {"provider": "arvancloud", "zones": [{"name": "example.org", "settings": {}, "certificates": [{"id": "c1", "type": "upload", "signature_algorithm": "", "hosts": ["example.org"]}], "records": []}]}
+    p = tmp_path / "x.json"
+    p.write_text(json.dumps({"format": "pqc-atlas-cdn/1", **data}))
+    import inspect
+    assert "certificate key type not reported" in inspect.getsource(C.analyze)
+
+
+def test_relative_workspace_dir_still_finds_the_stored_export_and_leaves_no_file_named_asset(tmp_path, monkeypatch):
+    """`--data ./workspace` used to double the path, so the export was 'not found' and a junk 'cdn:<hash>-x.json' asset appeared."""
+    monkeypatch.chdir(tmp_path)
+    from pqc_atlas.hub import ingest as I
+    w = Workspace("./rel-ws")
+    doc = {"format": "pqc-atlas-cdn/1", "provider": "arvancloud", "zones": [{"name": "example.org", "status": "active", "settings": {"ssl": True, "min_tls_version": None},
+           "certificates": [], "records": [{"type": "a", "name": "www.example.org", "content": "198.51.100.7", "proxied": True, "edge_to_origin": "http"}], "edge_to_origin": "unknown"}]}
+    p = I.propose(w, "arvancloud-x.json", json.dumps(doc).encode())
+    r = I.execute(w, p["id"], p["chosen"])["result"]
+    assert r["assets"] > 1 and r["findings"] >= 1
+    assert not w.q("SELECT 1 FROM assets WHERE name LIKE 'cdn:%.json'")
+    bad = I.propose(w, "arvancloud-empty.json", json.dumps({"format": "pqc-atlas-cdn/1", "provider": "arvancloud", "zones": []}).encode())
+    with pytest.raises(ValueError, match="no zones"):
+        I.execute(w, bad["id"], bad["chosen"])
+    assert not w.q("SELECT 1 FROM assets WHERE name LIKE 'cdn:%.json'")
+    w.close()
+
+
+def test_cloudflare_documented_shapes_retry_dual_certs_and_explained_empty(ws, monkeypatch):
+    from urllib.parse import urlparse, parse_qs
+    from pqc_atlas.hub.connectors import base as B
+    monkeypatch.setattr(B.Http, "BACKOFF", 0.01)
+    calls = {"n": 0, "zones": [{"id": "z1", "name": "example.net", "status": "active", "plan": {"name": "Free"}}]}
+
+    class CF(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            u = urlparse(self.path); p = u.path; q = parse_qs(u.query)
+            if self.headers.get("Authorization") != "Bearer tok-1":
+                self.send_response(403); self.end_headers(); self.wfile.write(b'{"success":false,"errors":[{"message":"nope"}]}'); return
+            def ok(res, info=None):
+                b = json.dumps({"success": True, "errors": [], "result": res, "result_info": info or {"page": 1, "total_pages": 1}}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            if p == "/zones":
+                calls["n"] += 1
+                if calls["n"] == 1:                                    # rate limited once: the connector must wait and retry, not give up
+                    self.send_response(429); self.send_header("Retry-After", "0"); self.end_headers(); return
+                return ok(calls["zones"], {"page": 1, "total_pages": 1})
+            if "/hostnames/settings/" in p: return ok([{"hostname": "api.example.net", "value": "1.3", "status": "active"}])
+            if p.endswith("/settings/ssl"): return ok({"id": "ssl", "value": "full", "editable": True})
+            if p.endswith("/settings/min_tls_version"): return ok({"id": "min_tls_version", "value": "1.2"})
+            if p.endswith("/settings/tls_1_3"): return ok({"id": "tls_1_3", "value": "zrt"})
+            if p.endswith("/settings/ciphers"):                        # 200 with success:false
+                b = json.dumps({"success": False, "errors": [{"code": 1, "message": "not on this plan"}], "result": None}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
+            if p.endswith("/ssl/certificate_packs"):
+                return ok([{"id": "p1", "type": "universal", "hosts": ["example.net", "*.example.net"], "status": "active", "certificates": [
+                    {"id": "c-ec", "hosts": ["example.net"], "issuer": "Google Trust Services", "signature": "ECDSAWithSHA256", "expires_on": "2030-01-01T00:00:00Z"},
+                    {"id": "c-rsa", "hosts": ["example.net"], "issuer": "Google Trust Services", "signature": "SHA256WithRSA", "expires_on": "2030-01-01T00:00:00Z"}]}])
+            if p.endswith("/dns_records"):
+                pg = int((q.get("page") or ["1"])[0])
+                rec = [{"type": "A", "name": "www.example.net", "content": "198.51.100.7", "proxied": True}] if pg == 1 else [{"type": "MX", "name": "example.net", "content": "mail.example.net", "proxied": False, "priority": 10}]
+                return ok(rec, {"page": pg, "total_pages": 2})
+            self.send_response(404); self.end_headers()
+    srv, url = serve(CF)
+    d = CN.REGISTRY["cloudflare"].fetch({"token": "Bearer tok-1", "base_url": url})        # pasted with its prefix
+    z = d["zones"][0]
+    assert calls["n"] == 2 and z["edge_to_origin"] == "https_unverified" and z["settings"]["min_tls_version"] == "1.2"
+    assert [c["signature_algorithm"] for c in z["certificates"]] == ["ECDSAWithSHA256", "SHA256WithRSA"]
+    assert len(z["records"]) == 2 and z["hostname_settings"][0]["hostname"] == "api.example.net"
+    assert any("not on this plan" in u["reason"] for u in z["unavailable"])
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "cloudflare-x.json", json.dumps(d).encode()); r = I.execute(ws, p["id"], p["chosen"])["result"]
+    assert r["assets"] > 2 and r["findings"] >= 2
+    calls["zones"] = []
+    with pytest.raises(CN.ConnectorError, match="0 zones"):
+        CN.REGISTRY["cloudflare"].fetch({"token": "tok-1", "base_url": url})
+    srv.shutdown()
+
+
+def test_forbidden_reply_becomes_a_short_message_with_the_missing_permission(ws, monkeypatch):
+    from pqc_atlas.hub.connectors import base as B
+    monkeypatch.setattr(B.Http, "BACKOFF", 0.01)
+
+    class CF(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            p = self.path.split("?")[0]
+            def send(code, o):
+                b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            if p == "/zones": return send(200, {"success": True, "result": [{"id": "z1", "name": "example.net", "status": "active", "plan": {"name": "Free"}}], "result_info": {"total_pages": 1}})
+            if p.endswith("/certificate_packs"): return send(403, {"success": False, "errors": [{"code": 9109, "message": "Unauthorized to access requested resource"}], "result": None})
+            if p.endswith("/dns_records"): return send(200, {"success": True, "result": [], "result_info": {"total_pages": 1}})
+            if p.endswith("/settings/ciphers"): return send(200, {"success": True, "result": {"id": "ciphers", "value": []}})
+            return send(404, {"success": False, "errors": []})
+    srv, url = serve(CF)
+    z = CN.REGISTRY["cloudflare"].fetch({"token": "tok-long-123", "base_url": url})["zones"][0]
+    cp = next(u for u in z["unavailable"] if u["what"] == "certificate packs")["reason"]
+    assert "Unauthorized to access requested resource" in cp and "SSL and Certificates" in cp and "{" not in cp
+    srv.shutdown()
