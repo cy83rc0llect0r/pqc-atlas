@@ -77,7 +77,8 @@ class App:
         if path == "/api/llm":
             return {"config": LLM.config(ws), "providers": LLM.PROVIDERS, "reports": LLM.reports(ws)}
         if path == "/api/settings":
-            return {"inaccessible_is_failure": ws.get_setting("inaccessible_is_failure", True), "hndl_horizon_years": ws.get_setting("hndl_horizon_years", 10)}
+            return {"inaccessible_is_failure": ws.get_setting("inaccessible_is_failure", True), "hndl_horizon_years": ws.get_setting("hndl_horizon_years", 10),
+                    "scan_parallel": ws.get_setting("scan_parallel", 3), "scan_retries": ws.get_setting("scan_retries", 3)}
         if path == "/api/summary":
             return S.dashboard(ws) | {"version": __version__, "vault_mode": self.vault.mode}
         if path == "/api/assets":
@@ -99,7 +100,7 @@ class App:
             except KeyError:
                 raise ApiError(404, "unknown finding") from None
         if path == "/api/coverage":
-            return S.coverage_view(ws)
+            return S.coverage_view(ws, int(q("offset", "0")), max(1, min(int(q("limit", "10")), 100)))
         if path == "/api/migration":
             return S.migration_view(ws)
         if path == "/api/sources":
@@ -259,7 +260,11 @@ class App:
                     ws.set_setting(k, int(body[k]))
             if "inaccessible_is_failure" in body:
                 ws.set_setting("inaccessible_is_failure", bool(body["inaccessible_is_failure"]))
-                S.rollup(ws)            # host statuses are re-derived now, not only at the next ingest
+                S.reapply_inaccessible_policy(ws)     # stored endpoints and host statuses are re-derived now, not at the next ingest
+            if "scan_parallel" in body:               # 1 = no parallel scanning; 10 is the hard ceiling
+                ws.set_setting("scan_parallel", max(1, min(int(body["scan_parallel"]), 10)))
+            if "scan_retries" in body:
+                ws.set_setting("scan_retries", max(1, min(int(body["scan_retries"]), 5)))
             return {"ok": True}
         raise ApiError(404, "not found")
 
@@ -458,6 +463,33 @@ def make_handler(app: App, port_getter):
         def _json(self, code, obj, extra=None):
             self._send(code, json.dumps(obj, default=str).encode(), "application/json", extra)
 
+        def _sse(self):
+            """One Server-Sent-Events stream per open tab: the full state of the recent jobs, pushed the moment it
+            changes (batch progress, prompts, status). Full snapshots (no deltas), so a dropped frame can never lie."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.flush()
+            last, beat = None, 0
+            try:
+                while True:
+                    snap = json.dumps({"jobs": app.jobs.recent()}, default=str)
+                    if snap != last:
+                        self.wfile.write(f"data: {snap}\n\n".encode())      # EventSource delivers this as one message
+                        self.wfile.flush()
+                        last, beat = snap, 0
+                    else:
+                        beat += 1
+                        if beat >= 10:                                       # ~5s heartbeat: proxies must not time us out
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            beat = 0
+                    time.sleep(0.5)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass                                                        # the tab closed or the server is stopping
+
         def _handle(self, method: str):
             u = urlparse(self.path)
             qs = parse_qs(u.query)
@@ -470,6 +502,8 @@ def make_handler(app: App, port_getter):
                     return self._json(403, {"error": "bad token"})
                 if not self._authed():
                     return self._send(401, b"Open the URL printed by `pqc-atlas serve` (it contains the access token).", "text/plain")
+                if method == "GET" and u.path == "/api/events":         # live job updates without polling
+                    return self._sse()
                 if method != "GET" and not self._origin_ok():
                     return self._json(403, {"error": "cross-origin request refused"})
                 path = u.path

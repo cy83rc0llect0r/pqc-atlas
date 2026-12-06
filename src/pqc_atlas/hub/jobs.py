@@ -41,6 +41,8 @@ SCANNABLE = S.SCANNABLE_TYPES
 PROMPT_TIMEOUT = 24 * 3600
 SCAN_BATCH_HOSTS = 200        # hosts per ingested scan batch: on a huge assessment, results land after each batch, not after the whole run
 DECLARE_BATCH = 500           # pasted assets per ingested batch of a bulk add
+PARALLEL_BATCHES = 3          # batches scanned at once; each gets rate/PARALLEL so the CONFIRMED request rate is never exceeded
+THROTTLE_BACKOFFS = (5, 10, 15)   # seconds to wait before the next wave when the targets look rate-limited (5s, 10s, 15s)
 
 
 def _batches(groups: list, size: int | None = None):
@@ -367,7 +369,16 @@ class Jobs:
         dashboard update after every batch instead of after the whole run, and Cancel stops between batches keeping
         what was already ingested. The batch size adapts so even a 2-target scan shows per-target progress, while a
         90000-target run stays bounded. Each batch's allow-list contains only that batch's targets: never wider than
-        what was authorised."""
+        what was authorised.
+
+        Batches run in parallel (Settings: 'batches at once', max 10) because with a 5s connect timeout the wall clock
+        is latency-bound, not rate-bound. Each parallel run gets rate/parallel requests per second, so the CONFIRMED
+        aggregate rate is never exceeded: parallelism overlaps the waiting, it does not go faster per request.
+        A raw TLS probe cannot read '429', but a rate-limited target shows up as most of a batch unreachable: after
+        that, wait 5/10/15s before the next wave (Settings: retries), and if it keeps happening fall back to one batch
+        at a time - slower, but it stops hammering a target that is asking us to slow down."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         total = sum(len(g["hosts"]) for g in groups) + len(cidrs)
         unit_groups = list(_batches(groups, max(1, min(SCAN_BATCH_HOSTS, -(-total // 20))))) if groups else []
         st["status"] = "running"
@@ -383,34 +394,66 @@ class Jobs:
             job.progress = {"done": done, "total": total, "unit": "targets", "findings": findings}
             st["detail"] = f"{done} of {total} targets probed ({done * 100 // total}%), {findings} finding(s) so far"
 
+        parallel = max(1, min(int(self.ws.get_setting("scan_parallel", PARALLEL_BATCHES) or PARALLEL_BATCHES), 10, len(unit_groups) + len(cidrs)))
+        retries = max(1, min(int(self.ws.get_setting("scan_retries", 3) or 3), 5))
+        backoffs = list(THROTTLE_BACKOFFS)
+        rate_each = max(1, rate // parallel)                          # aggregate stays at (or under) the confirmed rate
         done = findings = errors = 0
         err_first = ""
-        for gs in unit_groups:
+        throttled = 0
+
+        def one_batch(gs):
+            return active_scan(self.ws, by, [h for g in gs for h in g["hosts"]], [], [], rate_each, excluded, label, gs)
+
+        def one_cidr(c):
+            return active_scan(self.ws, by, [], [c], cidr_ports or [443], rate_each, excluded, label)
+
+        units = [(one_batch, gs, sum(len(g["hosts"]) for g in gs)) for gs in unit_groups] + [(one_cidr, c, 1) for c in cidrs]
+        i = 0
+        while i < len(units):
             job.throw_if_cancelled()
-            n = sum(len(g["hosts"]) for g in gs)
+            wave = units[i:i + parallel]
+            i += len(wave)
+            ex = ThreadPoolExecutor(max_workers=len(wave))
+            wave_bad = 0
             try:
-                r = active_scan(self.ws, by, [h for g in gs for h in g["hosts"]], [], [], rate, excluded, label, gs)
-                findings += r.get("findings", 0)
-            except (ScopeError, ValueError) as e:                      # one bad batch does not sink the rest
-                errors += 1
-                err_first = err_first or str(e)
-                job.note(f"a batch of {n} target(s) failed: {e}")
-            done += n
-            report(done, findings)
-        for c in cidrs:                                                # each range is its own unit of progress
-            job.throw_if_cancelled()
-            try:
-                r = active_scan(self.ws, by, [], [c], cidr_ports or [443], rate, excluded, label)
-                findings += r.get("findings", 0)
-            except (ScopeError, ValueError) as e:
-                errors += 1
-                err_first = err_first or str(e)
-                job.note(f"range {c} failed: {e}")
-            done += 1
-            report(done, findings)
+                futs = {ex.submit(fn, arg): size for fn, arg, size in wave}
+                for f in as_completed(futs):
+                    n = futs[f]
+                    try:
+                        r = f.result()
+                        findings += r.get("findings", 0)
+                        unreachable = sum((r.get("coverage") or {}).get(k, 0) for k in ("inaccessible", "assessment_failed"))
+                        if n and unreachable * 2 >= n:
+                            wave_bad += 1
+                    except (ScopeError, ValueError) as e:              # one bad batch does not sink the rest
+                        errors += 1
+                        err_first = err_first or str(e)
+                        job.note(f"a batch of {n} target(s) failed: {e}")
+                    done += n
+                    report(done, findings)
+            finally:
+                ex.shutdown(wait=True)
+            if wave_bad:                                              # looks rate-limited: back off before the next wave
+                throttled += 1
+                if throttled >= retries:
+                    if parallel > 1:
+                        parallel, rate_each = 1, rate                # one batch at a time, and the full confirmed rate for it
+                        job.note("the targets look rate-limited: continuing one batch at a time")
+                    throttled = 0
+                wait = backoffs[min(throttled - 1, len(backoffs) - 1)]
+                job.note(f"a wave came back mostly unreachable: waiting {wait}s before the next one")
+                end = time.time() + wait
+                while time.time() < end:                              # cancellable sleep: 1s slices, so Cancel is honoured during it
+                    job.throw_if_cancelled()
+                    time.sleep(min(1, max(0.05, end - time.time())))
+            else:
+                throttled = 0
         job.progress = None
         st["status"] = "done"
         st["detail"] = f"{plural(total, 'target')} probed, {plural(findings, 'finding')}" + (f"; {errors} batch(es) failed ({err_first})" if errors else "")
+        if errors == len(units):
+            st["status"] = "failed"
 
     def _ssh(self, job: Job, net: list, req: dict):
         hosts = [a for a in net if a["type"] != "ip_range" and not a["name"].startswith("*.")]

@@ -128,6 +128,18 @@ def ingest_run(ws: Workspace, run: RunResult, source_id: str | None, kind: str =
     for c in run.coverage:
         cov_by_asset[c["asset_id"]].append(c)
     stats = Counter()
+    if not ws.get_setting("inaccessible_is_failure", True):
+        # The user chose that unreachable is NOT a failure. A probe that could not reach the target records
+        # 'timeout'/'inaccessible', which the engine labels assessment_failed - re-label those endpoints 'inaccessible'
+        # (honest: not reachable from this machine) so the Coverage page never says "assessment failed" for them.
+        # A record of 'failed' (the port answered but the assessment broke) is a genuine failure and stays.
+        for aid in run.assets:
+            if (run.statuses.get(aid) or {}).get("status") != "assessment_failed":
+                continue
+            results = {c.get("result") for c in cov_by_asset.get(aid, [])}
+            if results and results <= {"timeout", "inaccessible"}:
+                run.statuses[aid] = {**run.statuses[aid], "status": "inaccessible",
+                                    "note": "could not be reached from this machine; recorded as not reachable (per your Settings), not as a failed assessment"}
     for aid, a in run.assets.items():
         st = run.statuses.get(aid) or {"status": "unknown"}
         upsert_asset(ws, a, source_id, wtype=type_overrides.get(aid), status=st, declared=bool(declared_ids and aid in declared_ids), now=now,
@@ -177,7 +189,8 @@ def ingest_run(ws: Workspace, run: RunResult, source_id: str | None, kind: str =
     summary = {"assets": len(run.assets), "findings": len(run.findings), "coverage": dict(Counter(s.get("status") for s in run.statuses.values())), **{k: v for k, v in stats.items()}}
     ws.x("INSERT OR REPLACE INTO runs(id,source_id,kind,label,started,finished,summary_json,blob) VALUES(?,?,?,?,?,?,?,?)",
          (run.run_id, source_id, kind, label, run.started, run.finished, json.dumps(summary), Workspace.pack(run.to_dict())))
-    rollup(ws)
+    eps = [aid for aid, a in run.assets.items() if a.type == "network_endpoint"]
+    rollup(ws, eps if eps else None)      # batch scans pass only their own endpoints: same result, without re-deriving the whole workspace per batch
     snapshot_metrics(ws, run.run_id, label or kind)
     return summary
 
@@ -365,17 +378,20 @@ def dashboard(ws: Workspace) -> dict:
             "statement": "No asset is ever labelled 'ready'. Readiness classes describe evidence, not safety; unassessed or partially assessed assets are listed under coverage."}
 
 
-def coverage_view(ws: Workspace) -> dict:
+def coverage_view(ws: Workspace, offset: int = 0, limit: int = 10) -> dict:
     run = current_run(ws)
     rep = core.coverage_report(run)
     rows = []
-    for a in ws.q("SELECT id, name, type, cov_status, cov_json, last_assessed, declared, parent_id FROM assets WHERE archived=0 AND parent_id IS NULL ORDER BY name"):
+    for a in ws.q("SELECT id, name, type, cov_status, cov_json, last_assessed, declared, parent_id FROM assets WHERE archived=0 AND parent_id IS NULL ORDER BY name LIMIT 500"):
         det = json.loads(a["cov_json"] or "{}").get("detail", {})
         recs = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (a["id"],))]
         rows.append({"id": a["id"], "name": a["name"], "type": a["type"], "status": a["cov_status"], "last_assessed": a["last_assessed"], "declared_only": bool(a["declared"]),
                      "missing_methods": det.get("missing", []), "problems": det.get("problems", [])[:6],
                      "methods": [{"method": c["method"], "result": c["result"], "reason": c.get("reason", "")} for c in recs][:40]})
-    return {"summary": rep.get("totals"), "blind_spots": run.blind_spots, "assets": rows, "gaps": [g for g in rep.get("gaps", []) if g["asset_id"] in {x["id"] for x in rows}][:200],
+    ids = {x["id"] for x in rows}
+    gaps_all = [g for g in rep.get("gaps", []) if g["asset_id"] in ids]
+    gaps = gaps_all[offset:offset + limit]                     # 10 per page: a 90000-asset workspace must not render one huge table
+    return {"summary": rep.get("totals"), "blind_spots": run.blind_spots, "assets": rows, "gaps": gaps, "gaps_total": len(gaps_all),
             "confidence_note": "An asset with no findings is NOT secure or PQC-ready: see its status and missing methods. Fewer assessed methods lower confidence in every conclusion."}
 
 
@@ -567,18 +583,35 @@ def _host_of(endpoint_name: str) -> str:
     return n.rsplit(":", 1)[0] if n.count(":") == 1 else n
 
 
-def rollup(ws: Workspace):
+def rollup(ws: Workspace, endpoint_ids: list | None = None):
     """Scanned 'host:port' endpoints become children of the asset the user declared for that host, and the declared asset's coverage is derived
     from its ports (so 443 being assessed is no longer shown as 'declared only'). 'Assessed' then means: every port you asked to check was assessed -
     other ports were not probed, and the note says so. The inaccessible_is_failure setting decides whether ports that could not be reached
-    make the host 'assessment failed' (default) or leave it 'not assessed' - reachability depends on where this machine runs."""
+    make the host 'assessment failed' (default) or leave it 'not assessed' - reachability depends on where this machine runs.
+
+    endpoint_ids: recompute only for those endpoints' hosts (used after each scan batch, so a 90000-target run does not
+    re-derive the whole workspace 450 times); the host statuses are still derived from ALL their ports, so the result is
+    identical to the full pass."""
     strict = ws.get_setting("inaccessible_is_failure", True)
     fail_states = ("assessment_failed", "inaccessible") if strict else ("assessment_failed",)
-    hosts = {}
-    for r in ws.q("SELECT id, name FROM assets WHERE archived=0 AND core_type NOT IN ('network_endpoint','certificate')"):
-        hosts.setdefault(r["name"].lower(), r["id"])
+    if endpoint_ids is not None and not endpoint_ids:
+        return
+    if endpoint_ids is None:
+        hosts = {}
+        for r in ws.q("SELECT id, name FROM assets WHERE archived=0 AND core_type NOT IN ('network_endpoint','certificate')"):
+            hosts.setdefault(r["name"].lower(), r["id"])
+        eps = ws.q("SELECT id, name, parent_id FROM assets WHERE archived=0 AND core_type='network_endpoint'")
+    else:
+        ph = ",".join("?" * len(endpoint_ids))
+        names = [_host_of(r["name"]) for r in ws.q(f"SELECT name FROM assets WHERE id IN ({ph})", endpoint_ids)]
+        hosts = {}
+        for nm in {n.lower() for n in names}:
+            r = ws.one("SELECT id FROM assets WHERE archived=0 AND core_type NOT IN ('network_endpoint','certificate') AND LOWER(name)=?", (nm,))
+            if r:
+                hosts[nm] = r["id"]
+        eps = ws.q(f"SELECT id, name, parent_id FROM assets WHERE id IN ({ph})", endpoint_ids)
     touched = set()
-    for e in ws.q("SELECT id, name, parent_id FROM assets WHERE archived=0 AND core_type='network_endpoint'"):
+    for e in eps:
         hid = hosts.get(e["name"].lower()) or hosts.get(_host_of(e["name"]).lower())
         if hid and hid != e["id"]:
             if e["parent_id"] != hid:
@@ -603,6 +636,20 @@ def rollup(ws: Workspace):
         det = {"status": agg, "ports": ports, "note": "Status is derived from the ports that were probed. Ports that were not probed are not covered.",
                "detail": {"missing": [], "problems": [{"method": f"port {p}", "result": c, "reason": "probe did not complete" if c not in ("assessed", "partially_assessed") else ""} for p, c in ports.items() if c != "assessed"]}}
         ws.x("UPDATE assets SET cov_status=?, cov_json=?, declared=0, last_assessed=COALESCE(?, last_assessed) WHERE id=?", (agg, json.dumps(det), la, hid))
+
+
+def reapply_inaccessible_policy(ws: Workspace):
+    """After the setting changes: endpoints whose probes could not reach the target are re-labelled to match it.
+    Turning it OFF turns pure timeout/inaccessible 'assessment_failed' endpoints into 'inaccessible'; turning it ON
+    is the default and needs no re-label (the host rollup counts unreachable as failed). Hosts are then re-derived."""
+    if ws.get_setting("inaccessible_is_failure", True):
+        rollup(ws)
+        return
+    for e in ws.q("SELECT id FROM assets WHERE archived=0 AND core_type='network_endpoint' AND cov_status='assessment_failed'"):
+        results = {json.loads(x["rec_json"]).get("result") for x in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (e["id"],))}
+        if results and results <= {"timeout", "inaccessible"}:
+            ws.x("UPDATE assets SET cov_status='inaccessible' WHERE id=?", (e["id"],))
+    rollup(ws)
 
 
 def delete_assets(ws: Workspace, ids: list[str]) -> int:

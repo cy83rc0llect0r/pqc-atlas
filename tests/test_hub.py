@@ -384,3 +384,47 @@ def test_bulk_text_is_always_a_live_job_with_progress(app_server):
     assert "2 assets added" in (j["steps"][0]["detail"] or "")
     names = {a["name"] for a in json.loads(call(base, "/api/assets")[1])["items"]}
     assert {"a.example", "b.example"} <= names
+
+
+
+
+def test_sse_streams_job_snapshots_the_moment_they_change(app_server):
+    """One SSE stream per tab: the job state is pushed when it changes (batch progress, prompts, status), full
+    snapshots so a dropped frame can never show a stale mix."""
+    import http.client
+    import time
+    base, port, *_ = app_server
+    s, b = call(base, "/api/assets/bulk-text", "POST", {"text": "\n".join(f"p{i:03d}.example" for i in range(60))})
+    jid = json.loads(b)["job_id"]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", "/api/events", headers={"Cookie": "cs_token=TOK", "Origin": base})
+    resp = conn.getresponse()
+    assert resp.status == 200 and resp.getheader("Content-Type") == "text/event-stream"
+    buf, saw_progress = b"", False
+    deadline = time.time() + 15
+    while time.time() < deadline and (b"\n\n" not in buf or not saw_progress):
+        chunk = resp.read1(65536)
+        if not chunk:
+            break
+        buf += chunk
+        for ev in buf.split(b"\n\n"):
+            if ev.strip().startswith(b"data: ") and b'"progress"' in ev and jid.encode() in ev:
+                saw_progress = True
+    assert saw_progress, "progress updates must be pushed while the job runs"
+    conn.close()
+
+
+def test_pagination_is_ten_per_page_server_side(app_server):
+    base, *_ = app_server
+    for i in range(23):
+        call(base, "/api/assets", "POST", {"name": f"page{i:02d}.example", "type": "domain"})
+    p1 = json.loads(call(base, "/api/assets?limit=10&offset=0")[1])
+    p3 = json.loads(call(base, "/api/assets?limit=10&offset=20")[1])
+    assert p1["total"] == 23 and len(p1["items"]) == 10
+    assert [a["name"] for a in p3["items"]] == ["page20.example", "page21.example", "page22.example"]   # zero-padded: list order == name order
+    assert len(json.loads(call(base, "/api/assets?limit=10&offset=20")[1])["items"]) == 3   # the last page is short
+    cov1 = json.loads(call(base, "/api/coverage?limit=10&offset=0")[1])
+    cov2 = json.loads(call(base, "/api/coverage?limit=10&offset=10")[1])
+    assert cov1["gaps_total"] == cov2["gaps_total"] == 23
+    assert len(cov1["gaps"]) == 10 and len(cov2["gaps"]) == 10
+    assert {g["asset"] for g in cov1["gaps"]} and not ({g["asset"] for g in cov1["gaps"]} & {g["asset"] for g in cov2["gaps"]})

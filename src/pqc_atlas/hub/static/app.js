@@ -93,23 +93,31 @@ async function route() {
   const V = { "": overview, add: addView, inventory: inventoryView, findings: findingsView, coverage: coverageView, migration: roadmapView, connections: connectionsView, export: reportsView, activity: activityView, settings: settingsView, asset: () => assetView(decodeURIComponent(b || "")), job: () => jobView(b) };
   await guard(() => (V[k] || overview)());
 }
+// One Server-Sent-Events stream for all job state: the server pushes the full snapshot the moment anything changes
+// (batch progress, prompts, status), so every view stays consistent without polling storms. EventSource reconnects by itself.
+const jobFeed = (() => {
+  let es = null, ok = false;
+  const subs = new Set();
+  const ensure = () => { if (es || typeof EventSource === "undefined") return; try { es = new EventSource("/api/events"); } catch { return; }
+    es.onopen = () => (ok = true);
+    es.onerror = () => (ok = false);
+    es.onmessage = (e) => { let d; try { d = JSON.parse(e.data); } catch { return; } ok = true; subs.forEach((fn) => fn(d)); }; };
+  return { subscribe(fn) { ensure(); subs.add(fn); return () => subs.delete(fn); }, connected: () => ok };
+})();
 window.addEventListener("hashchange", route);
-// Jobs run on the server, so leaving a page never stops them. This shows any that are still going (or waiting for an answer) on every page.
-async function watchJobs() {
-  // The top bar makes run state impossible to miss: a green pulsing light while something runs, a red one when a run
-  // waits for the user's answer or approval. Polls every 3s; progress numbers update live.
-  try {
-    const jobs = (await api("/api/jobs")).jobs.filter((j) => j.status === "running" || j.status === "waiting_input");
-    $("#topbar").replaceChildren(...jobs.map((j) => {
-      const wait = j.status === "waiting_input", p = j.progress, u = p ? (p.unit || "targets") : "";
-      const live = p ? `${p.done} of ${p.total} ${u}` : "";
-      return h("button", { class: "runbar " + (wait ? "warn" : "ok"), onclick: () => go("#/job/" + j.id) },
-        h("span", { class: "dot" }),
-        wait ? `Needs your answer${live ? ` (paused at ${live})` : ""} — open the run` : `Running${live ? `: ${live}` : " in the background"} — open the run`);
-    }));
-  } catch (e) { /* offline or restarting: try again on the next tick */ }
+// Jobs run on the server, so leaving a page never stops them. The top bar makes run state impossible to miss:
+// a green pulsing light while something runs, a red pulsing one when a run waits for the user's answer or approval.
+function renderRunBar(snap) {
+  const jobs = (snap.jobs || []).filter((j) => j.status === "running" || j.status === "waiting_input");
+  $("#topbar").replaceChildren(...jobs.map((j) => {
+    const wait = j.status === "waiting_input", p = j.progress, u = p ? (p.unit || "targets") : "";
+    const live = p ? `${p.done} of ${p.total} ${u}` : "";
+    return h("button", { class: "runbar " + (wait ? "warn" : "ok"), onclick: () => go("#/job/" + j.id) },
+      h("span", { class: "dot" }),
+      wait ? `Needs your answer${live ? ` (paused at ${live})` : ""} — open the run` : `Running${live ? `: ${live}` : " in the background"} — open the run`);
+  }));
 }
-setInterval(watchJobs, 3000); watchJobs();
+jobFeed.subscribe(renderRunBar);
 
 // ------------------------------------------------------------------------------------------------------------ shared widgets
 const SCANNABLE = new Set(["domain", "subdomain", "ip_address", "ip_range", "endpoint", "server", "vm", "web_server", "load_balancer", "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "service"]);
@@ -189,12 +197,21 @@ async function activityView() {
   const draw = () => { tabs.replaceChildren(...[["runs", "Assessments"], ["changes", "Changes"]].map(([k, l]) => h("button", { class: actTab === k ? "on" : "", onclick: () => { actTab = k; draw(); } }, l))); body.replaceChildren(...(actTab === "runs" ? runs() : changes())); };
   page("Activity", "What ran, why anything failed or was skipped, and what was changed by people. Kept after you leave the page or restart.", null, tabs, body); draw();
 }
+// A pager for 10-per-page lists: "1–10 of 4517" with Prev/Next. `set` swaps the page and reloads.
+function pager(total, offset, limit, set) {
+  const page = Math.floor(offset / limit) + 1, last = Math.max(1, Math.ceil(total / limit));
+  const to = Math.min(offset + limit, total);
+  return h("div", { class: "bar", style: "margin:10px 0" },
+    h("button", { disabled: page <= 1, onclick: () => set(offset - limit) }, "← Prev"),
+    h("span", { class: "muted small" }, `${total ? offset + 1 : 0}–${to} of ${total} (page ${page} of ${last})`),
+    h("button", { disabled: offset + limit >= total, onclick: () => set(offset + limit) }, "Next →"));
+}
 async function jobView(id) {
   const top = h("div", {}), promptBox = h("div", {}), rest = h("div", {}), body = h("div", {}, top, promptBox, rest);
   page("Assessment", "Steps run one after another. If something is needed, it asks here and then carries on.", null, body);
-  const draw = async () => {
-    const j = await api("/api/jobs/" + id);
-    const active = j.status === "running" || j.status === "waiting_input";
+  let active = true;
+  const draw = (j) => {
+    active = j.status === "running" || j.status === "waiting_input";
     // the question card is only rebuilt when the question changes, so typing and pasting are never interrupted
     if (!j.prompt) promptBox.replaceChildren(); else if (promptBox.dataset.pid !== j.prompt.id) { promptBox.dataset.pid = j.prompt.id; promptBox.replaceChildren(promptCard(j)); }
     top.replaceChildren(...[
@@ -207,10 +224,13 @@ async function jobView(id) {
       j.report ? h("div", { class: "card" }, h("h2", {}, "Plain-language report"), h("p", { class: "help" }, `Written by ${j.report.model} (${j.report.provider}). Sent: ${j.report.sent}. It rewrites the findings; it is not an assessment.`), md(j.report.text), h("p", {}, h("button", { onclick: () => navigator.clipboard.writeText(j.report.text).then(() => toast("Copied")) }, "Copy"))) : null,
       !active ? h("div", { class: "card" }, h("p", {}, j.status === "done" ? "Finished. Anything skipped or failed stays visible as a gap." : "Stopped."), h("a", { href: "#/inventory" }, "Assets"), " · ", h("a", { href: "#/findings" }, "Findings"), " · ", h("a", { href: "#/coverage" }, "Coverage")) : null,
       j.log.length ? h("details", {}, h("summary", {}, "Activity log"), h("div", {}, h("pre", { class: "small", style: "white-space:pre-wrap;margin:0" }, j.log.join("\n")))) : null].filter(Boolean));
-    if (!active) clearInterval(poller);
   };
-  await draw();
-  poller = setInterval(() => guard(draw), 1200);
+  // live updates come from the SSE stream; the fetch covers the first paint and jobs that left the recent list (history)
+  const fetchOnce = () => guard(async () => draw(await api("/api/jobs/" + id)));
+  const off = jobFeed.subscribe((snap) => { const j = (snap.jobs || []).find((x) => x.id === id); if (j) draw(j); });
+  poller = setInterval(() => { if (!jobFeed.connected()) fetchOnce(); }, 5000);   // fallback only while the stream is down
+  window.addEventListener("hashchange", off, { once: true });                     // leaving the page unsubscribes (poller is cleared by page())
+  await fetchOnce();
 }
 function fieldInput(f) {
   if (f.options && f.options.length) return h("select", {}, f.options.map((o) => h("option", { value: o, selected: o === (f.default || f.options[0]) }, o)));
@@ -345,23 +365,23 @@ function proposalCard(p) {
 }
 function watchJobInline(id, out, after) {
   // Live progress for a background run shown right where the user is (an add box, not the run page): a bar that
-  // moves after every batch and the final line when it ends. The job keeps running on the server either way.
+  // moves after every batch and the final line when it ends. Updates arrive over the SSE stream, not by polling.
   const bar = h("i", { style: "width:0%" }), val = h("span", { class: "v" }, "0%");
   const txt = h("div", {}, "Starting…");
   out.replaceChildren(h("div", { class: "note ok" }, txt, h("div", { class: "meter" }, h("div", { class: "t" }, bar), val),
     h("div", { style: "margin-top:6px" }, h("button", { onclick: () => go("#/job/" + id) }, "Open the run"))));
-  const tick = setInterval(() => guard(async () => {
-    const j = await api("/api/jobs/" + id);
+  let off = null;
+  const draw = (j) => {
     const p = j.progress, pct = p ? Math.round((p.done * 100) / Math.max(1, p.total)) : (j.status === "done" ? 100 : 0);
     bar.style.width = pct + "%";
     val.textContent = pct + "%";
     if (p) txt.textContent = `${p.done} of ${p.total} ${p.unit || "targets"} so far`;
-    if (!["running", "waiting_input"].includes(j.status)) {
-      clearInterval(tick);
-      if (j.status === "done") (after || (() => {}))((j.steps[0] && j.steps[0].detail) || "Finished.");
-      else txt.textContent = j.status === "cancelled" ? "Stopped." : "Failed: open the run for the reason.";
-    }
-  }), 700);
+    if (j.status === "done") { (after || (() => {}))((j.steps[0] && j.steps[0].detail) || "Finished."); if (off) off(); }
+    else if (j.status !== "running" && j.status !== "waiting_input") { txt.textContent = j.status === "cancelled" ? "Stopped." : "Failed: open the run for the reason."; if (off) off(); }
+  };
+  off = jobFeed.subscribe((snap) => { const j = (snap.jobs || []).find((x) => x.id === id); if (j) draw(j); });
+  window.addEventListener("hashchange", off, { once: true });
+  api("/api/jobs/" + id).then(draw).catch(() => {});               // first paint before the first SSE push arrives
 }
 function pasteTab() {
   const ta = h("textarea", { rows: 9, placeholder: "example.com\nwww.example.com\n192.0.2.10\n192.0.2.0/24\nhttps://api.example.com/v1\nexample.com:443,8443" }), out = h("div", {});
@@ -388,7 +408,7 @@ async function inventoryView() {
   const pre = Object.fromEntries(new URLSearchParams((location.hash.split("?")[1] || "")));
   const types = (await api("/api/types")).types.filter((t) => t.assets);
   const f = { q: h("input", { type: "text", placeholder: "Search assets" }), type: h("select", {}, h("option", { value: "" }, "All types"), types.map((t) => h("option", { value: t.id }, `${t.label} (${t.assets})`))), cov: h("select", {}, h("option", { value: "" }, "Any coverage"), h("option", { value: "gaps", selected: pre.coverage === "gaps" }, "Not fully checked"), COV.map((c) => h("option", { value: c, selected: pre.coverage === c }, cap(c)))) };
-  const holder = h("div", {}), selbar = h("div", {}), picked = new Map(); let last = [];
+  const holder = h("div", {}), selbar = h("div", {}), picked = new Map(); let last = []; let offset = 0;
   const kids = h("input", { type: "checkbox" });
   const selAll = h("input", { type: "checkbox", title: "Select all shown", onclick: () => {
     last.forEach((a) => (selAll.checked ? picked.set(a.id, a) : picked.delete(a.id)));   // like other apps: the header box selects what is shown
@@ -397,13 +417,14 @@ async function inventoryView() {
   const drawSel = () => selbar.replaceChildren(picked.size ? h("div", { class: "sel" }, h("b", {}, `${picked.size} selected`), h("button", { class: "pri", onclick: () => assessDialog([...picked.values()]) }, "Assess…"),
     h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${picked.size} asset${picked.size > 1 ? "s" : ""}, their ports and findings? This cannot be undone.`)) return; const r = await api("/api/assets/bulk-delete", { method: "POST", json: { ids: [...picked.keys()] } }); toast(r.deleted + " deleted"); picked.clear(); load(); }) }, "Delete…"), h("button", { onclick: () => { picked.clear(); load(); } }, "Clear")) : "");
   const load = () => guard(async () => {
-    const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, children: kids.checked ? "1" : "" })); last = d.items;
-    holder.replaceChildren(table([selAll, "Name", "Type", "Coverage", "Open findings", "Owner"], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }), h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—"] })), (r) => go("#/asset/" + enc(r.id))));
+    const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, children: kids.checked ? "1" : "", limit: 10, offset })); last = d.items;
+    holder.replaceChildren(table([selAll, "Name", "Type", "Coverage", "Open findings", "Owner"], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }), h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—"] })), (r) => go("#/asset/" + enc(r.id))),
+      pager(d.total, offset, 10, (o) => { offset = o; load(); }));
     selAll.checked = last.length > 0 && last.every((a) => picked.has(a.id));
     selAll.indeterminate = !selAll.checked && last.some((a) => picked.has(a.id));
     drawSel();
   });
-  [f.q].forEach((e) => e.addEventListener("input", load)); [f.type, f.cov, kids].forEach((e) => e.addEventListener("change", load));
+  [f.q].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.type, f.cov, kids].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
   page("Assets", "Everything discovered or declared, with how much of it was actually checked.", addBtn(),
     h("div", { class: "bar" }, f.q, f.type, f.cov, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" })),
     selbar, holder);
@@ -441,18 +462,18 @@ async function findingsView() {
   const pre = Object.fromEntries(new URLSearchParams((location.hash.split("?")[1] || "")));
   const owners = await api("/api/owners");
   const f = { q: h("input", { type: "text", placeholder: "Search findings" }), st: h("select", {}, h("option", { value: "" }, "Active"), STATUSES.map((s) => h("option", { value: s }, cap(s)))), pr: h("select", {}, h("option", { value: pre.priority || "" }, pre.priority ? "Priority " + pre.priority.replace(",", " and ") : "Any priority"), ["P0", "P1", "P2", "P3", "P4"].map((s) => h("option", { value: s }, s))), tr: h("select", {}, h("option", { value: "" }, "Any track"), ["classical_hygiene", "quantum_migration", "visibility_gap", "informational", "needs_investigation"].map((s) => h("option", { value: s }, cap(s)))), ow: h("input", { type: "text", placeholder: "Owner", list: "ol" }), tm: h("input", { type: "text", placeholder: "Team", list: "tl" }) };
-  const sel = new Set(), holder = h("div", {}), selbar = h("div", {});
+  const sel = new Set(), holder = h("div", {}), selbar = h("div", {}); let offset = 0;
   const assets = (await api("/api/assets?limit=2000")).items, byName = new Map(assets.map((a) => [a.name, a.id]));
   let assetId = pre.asset || "";
   f.as = h("input", { type: "text", placeholder: "Asset", list: "al", value: assets.find((a) => a.id === assetId)?.name || "" });
-  f.as.addEventListener("input", () => { assetId = byName.get(f.as.value.trim()) || (f.as.value.trim() ? "none" : ""); load(); });
+  f.as.addEventListener("input", () => { assetId = byName.get(f.as.value.trim()) || (f.as.value.trim() ? "none" : ""); offset = 0; load(); });
   let openId = null;
   const drawer = h("aside", { class: "drawer", style: "display:none", role: "dialog", "aria-label": "Finding details" });
   const closeF = () => { openId = null; drawer.style.display = "none"; drawer.replaceChildren(); holder.classList.remove("shrunk"); };
   const bulk = { st: h("select", {}, h("option", { value: "" }, "Set status…"), STATUSES.map((s) => h("option", { value: s }, cap(s)))), ow: h("input", { type: "text", placeholder: "Owner" }), tm: h("input", { type: "text", placeholder: "Team" }) };
   const drawSel = () => selbar.replaceChildren(sel.size ? h("div", { class: "sel noprint" }, h("b", {}, `${sel.size} selected`), bulk.st, bulk.ow, bulk.tm, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/findings/bulk", { method: "POST", json: { ids: [...sel], status: bulk.st.value || null, owner: bulk.ow.value || null, team: bulk.tm.value || null } }); toast(r.updated + " updated"); sel.clear(); load(); }) }, "Apply")) : "");
   const load = () => guard(async () => {
-    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, owner: f.ow.value, team: f.tm.value }));
+    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, owner: f.ow.value, team: f.tm.value, limit: 10, offset }));
     const groups = new Map(); d.items.forEach((x) => { const g = groups.get(x.group_id) || { name: x.group_name, items: [] }; g.items.push(x); groups.set(x.group_id, g); });
     const rank = (g) => Math.min(...g.items.map((x) => String(x.priority).charCodeAt(1) || 9));
     const sorted = [...groups.entries()].sort((a, b) => rank(a[1]) - rank(b[1]) || a[1].name.localeCompare(b[1].name));
@@ -464,7 +485,9 @@ async function findingsView() {
       const counts = {}; g.items.forEach((x) => (counts[x.priority] = (counts[x.priority] || 0) + 1));
       return h("details", { class: "grp", open: !!assetId && sorted.length === 1 || (openId && g.items.some((x) => x.id === openId)) }, h("summary", {}, h("b", {}, g.name), "  ", Object.entries(counts).sort().map(([p, n]) => h("span", { style: "margin-right:6px" }, badge(p, `${p} · ${n}`))), h("a", { href: "#/asset/" + enc(gid), class: "small", style: "margin-left:8px;font-weight:400", onclick: (e) => e.stopPropagation() }, "Open asset")),
         h("div", {}, [...cards.entries()].map(([name, items]) => h("details", { class: "sub", open: !!openId && items.some((x) => x.id === openId) }, h("summary", {}, name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural(items.length, "finding")}`)), table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row), (r) => (openId === r.id ? closeF() : openF(r.id, r.group.items)), (r) => r.group.items.some((i) => i.id === openId))))));
-    }) : [h("div", { class: "card muted" }, "No findings match.")]));
+    }) : [h("div", { class: "card muted" }, "No findings match.")]),
+      pager(d.total, offset, 10, (o) => { offset = o; load(); }),
+      h("p", { class: "help" }, "10 findings per page, grouped by asset; an asset's findings continue on the next page."));
     drawSel();
   });
   const openF = (id, same) => guard(async () => { openId = id; drawer.style.display = "block"; holder.classList.add("shrunk");
@@ -472,7 +495,7 @@ async function findingsView() {
     drawer.replaceChildren(h("button", { class: "x", "aria-label": "Close", onclick: closeF }, "×"), ...(others ? [others] : []), findingPanel(await api("/api/findings/" + id), load, drawer)); load(); });
   const onKey = (e) => { if (e.key === "Escape" && openId) closeF(); };
   document.removeEventListener("keydown", window.__fk); window.__fk = onKey; document.addEventListener("keydown", onKey);
-  [f.q, f.ow, f.tm].forEach((e) => e.addEventListener("input", load)); [f.st, f.pr, f.tr].forEach((e) => e.addEventListener("change", load));
+  [f.q, f.ow, f.tm].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.st, f.pr, f.tr].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
   page("Findings", "Each finding is tied to an asset, its evidence, when it was observed, how it was found and how sure we are.", null,
     h("datalist", { id: "al" }, assets.map((a) => h("option", { value: a.name }))), h("datalist", { id: "ol" }, owners.owners.map((o) => h("option", { value: o }))), h("datalist", { id: "tl" }, owners.teams.map((o) => h("option", { value: o }))),
     h("div", { class: "bar" }, f.q, f.as, f.st, f.pr, h("details", { style: "border:0;margin:0;background:none" }, h("summary", { style: "padding:7px 4px" }, "More filters"), h("div", { style: "display:flex;gap:8px;padding:6px 0" }, f.tr, f.ow, f.tm))), selbar,
@@ -494,14 +517,35 @@ function findingPanel(d, reload, host) {
 
 // ------------------------------------------------------------------------------------------------------------ coverage
 async function coverageView() {
-  const c = await api("/api/coverage");
-  const groups = [["Network and runtime", /runtime|tls|network|negotiation|handshake|ssh|origin/], ["Cloud, CDN and clusters", /cloud|cdn|k8s/], ["Files and code", /./]];
-  page("Coverage", c.confidence_note, null,
-    h("div", { class: "tiles" }, Object.entries(c.summary).slice(0, 4).map(([k, v]) => h("div", { class: "tile" }, h("b", {}, v), h("span", {}, cap(k))))),
-    h("div", { class: "card" }, h("h2", {}, "Assets that are not fully checked"), c.gaps.length ? table(["Asset", "Status", "What is missing", "How to close it"], c.gaps.map((g) => { const ms = [...new Set([...g.missing_methods, ...g.problems.map((p) => p.method)])]; const rs = ms.length ? [...new Map(ms.map((m) => [remedy(m).text, remedy(m)])).values()] : [{ text: "Nothing has been observed yet", act: "assess" }]; const asset = { id: g.asset_id, name: g.asset, type: g.type };
-      return { id: g.asset_id, cells: [g.asset, badge(g.status), h("div", {}, ms.length ? ms.slice(0, 3).map((m) => h("div", { class: "small" }, mlabel(m))) : h("div", { class: "small muted" }, "Declared only"), ms.length > 3 ? h("div", { class: "small muted" }, `and ${ms.length - 3} more`) : null),
-        h("div", {}, rs.slice(0, 2).map((r) => h("div", { class: "small", style: "margin-bottom:4px" }, r.text, " ", r.act === "assess" && (SCANNABLE.has(g.type) || /^origin:/.test(g.asset)) ? h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); assessDialog([asset]); } }, "Assess…") : r.act === "route" ? h("a", { href: r.to, onclick: (e) => e.stopPropagation() }, "Go") : null)))] }; }), (r) => go("#/asset/" + enc(r.id))) : h("p", { class: "muted" }, "Every asset is fully checked.")),
-    h("details", {}, h("summary", {}, "What this tool cannot see at all"), h("div", {}, h("p", { class: "help" }, "These are limits of the approach, not of a particular asset. Anything here that matters to you needs another tool alongside this one."), list(c.blind_spots.map((b) => b.description)))));
+  let offset = 0;
+  const first = await api("/api/coverage?" + qs({ offset, limit: 10 }));
+  const holder = h("div", {});
+  const gapRow = (g) => {
+    const ms = [...new Set([...g.missing_methods, ...g.problems.map((p) => p.method)])];
+    const rs = ms.length ? [...new Map(ms.map((m) => [remedy(m).text, remedy(m)])).values()] : [{ text: "Nothing has been observed yet", act: "assess" }];
+    const asset = { id: g.asset_id, name: g.asset, type: g.type };
+    return { id: g.asset_id, cells: [g.asset, badge(g.status),
+      h("div", {}, ms.length ? ms.slice(0, 3).map((m) => h("div", { class: "small" }, mlabel(m))) : h("div", { class: "small muted" }, "Declared only"), ms.length > 3 ? h("div", { class: "small muted" }, `and ${ms.length - 3} more`) : null),
+      h("div", {}, rs.slice(0, 2).map((r) => h("div", { class: "small", style: "margin-bottom:4px" }, r.text, " ",
+        r.act === "assess" && (SCANNABLE.has(g.type) || /^origin:/.test(g.asset)) ? h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); assessDialog([asset]); } }, "Assess…")
+          : r.act === "route" ? h("a", { href: r.to, onclick: (e) => e.stopPropagation() }, "Go") : null)))] };
+  };
+  const load = (c) => {
+    const gaps = c.gaps || [];
+    const kids = [];
+    if (gaps.length) {
+      kids.push(table(["Asset", "Status", "What is missing", "How to close it"], gaps.map(gapRow), (r) => go("#/asset/" + enc(r.id))));
+      kids.push(pager(c.gaps_total || 0, offset, 10, (o) => { offset = o; guard(async () => load(await api("/api/coverage?" + qs({ offset, limit: 10 })))); }));
+    } else {
+      kids.push(h("p", { class: "muted" }, "Every asset is fully checked."));
+    }
+    holder.replaceChildren(...kids);
+  };
+  load(first);
+  page("Coverage", first.confidence_note, null,
+    h("div", { class: "tiles" }, Object.entries(first.summary || {}).slice(0, 4).map(([k, v]) => h("div", { class: "tile" }, h("b", {}, v), h("span", {}, cap(k))))),
+    h("div", { class: "card" }, h("h2", {}, "Assets that are not fully checked"), holder),
+    h("details", {}, h("summary", {}, "What this tool cannot see at all"), h("div", {}, h("p", { class: "help" }, "These are limits of the approach, not of a particular asset. Anything here that matters to you needs another tool alongside this one."), list(first.blind_spots.map((b) => b.description)))));
 }
 
 // ------------------------------------------------------------------------------------------------------------ roadmap
@@ -582,6 +626,8 @@ async function settingsView() {
   const f = { id: h("input", { type: "text", placeholder: "For example payment_terminal" }), label: h("input", { type: "text", placeholder: "Label" }), parent: h("select", {}, h("option", { value: "" }, "No parent"), t.map((x) => h("option", { value: x.id }, x.label))), attrs: h("input", { type: "text", placeholder: "Optional attributes, comma separated" }) };
   const L = await api("/api/llm"), lc = L.config;
   const inc = h("input", { type: "checkbox", checked: cfg.inaccessible_is_failure !== false });
+  const par = h("input", { type: "number", min: 1, max: 10, value: cfg.scan_parallel ?? 3 });
+  const rtr = h("input", { type: "number", min: 1, max: 5, value: cfg.scan_retries ?? 3 });
   const lf = { on: h("input", { type: "checkbox", checked: lc.enabled }), prov: h("select", {}, Object.entries(L.providers).map(([k, v]) => h("option", { value: k, selected: k === lc.provider }, v.label))), model: h("input", { type: "text", value: lc.model, placeholder: "Exactly as the endpoint expects, e.g. vendor/model-name" }), base: h("input", { type: "text", value: lc.base_url, placeholder: "" }), mt: h("input", { type: "text", value: String(lc.max_tokens || 8000) }), key: h("input", { type: "password", autocomplete: "off", placeholder: lc.has_key ? "A key is stored. Type to replace it." : "API key" }) };
   const defs = () => { const d = L.providers[lf.prov.value]; lf.model.placeholder = d.model; lf.base.placeholder = d.base_url; }; lf.prov.addEventListener("change", defs); defs();
   const saveLlm = (extra) => api("/api/llm", { method: "PUT", json: { enabled: lf.on.checked, provider: lf.prov.value, max_tokens: lf.mt.value, model: lf.model.value, base_url: lf.base.value, api_key: lf.key.value || undefined, ...extra } });
@@ -594,7 +640,9 @@ async function settingsView() {
     h("div", { class: "card" }, h("h2", {}, "Assessment"),
       h("label", { class: "inl" }, inc, h("span", {}, "Count 'not reachable' as failed",
         h("div", { class: "help" }, "On: a host whose saved ports were probed but could not be reached is shown as assessment failed. Off: it stays not assessed. Reachability depends on where this machine runs (for example a VPN), so neither state says anything about the cryptography itself."))),
-      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/settings", { method: "POST", json: { inaccessible_is_failure: inc.checked } }); toast("Saved. Coverage was recalculated."); }) }, "Save"))),
+      h("div", { class: "row" }, h("div", {}, h("label", {}, "Batches scanned at once"), par, h("div", { class: "help" }, "1 to 10. Set 1 for no parallel scanning. The total request rate you authorised is never exceeded: parallel batches share it.")),
+        h("div", {}, h("label", {}, "Back-off retries"), rtr, h("div", { class: "help" }, "1 to 5. When a batch comes back mostly unreachable (the target looks rate-limited), wait 5, then 10, then 15 seconds; after that many slow waves, continue one batch at a time."))),
+      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/settings", { method: "POST", json: { inaccessible_is_failure: inc.checked, scan_parallel: par.value, scan_retries: rtr.value } }); toast("Saved"); }) }, "Save"))),
     h("div", { class: "card" }, h("h2", {}, "Add an asset type"), h("div", { class: "row" }, f.id, f.label, f.parent), h("label", {}, "Attributes"), f.attrs, h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/types", { method: "POST", json: { id: f.id.value, label: f.label.value || f.id.value, group: "custom", parent: f.parent.value, attrs: f.attrs.value.split(",").map((s) => s.trim()).filter(Boolean).map((n) => ({ name: n, label: n })) } }); toast("Type added"); settingsView(); }) }, "Add type"))),
     h("details", {}, h("summary", {}, `All asset types (${t.length})`), h("div", {}, table(["Type", "Group", "Assets"], t.map((x) => ({ cells: [x.label, cap(x.group), x.assets || "—"] }))))));
 }

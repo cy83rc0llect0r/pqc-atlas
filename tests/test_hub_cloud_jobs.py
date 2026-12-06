@@ -1164,3 +1164,116 @@ def test_inaccessible_is_failure_setting_decides_rollup_and_settings_route_recal
     assert S.asset_detail(ws, hid)["coverage_status"] == "not_assessed"              # off: stays not assessed, recalculated now
     app.post("/api/settings", {"inaccessible_is_failure": True}, None, {})
     assert S.asset_detail(ws, hid)["coverage_status"] == "assessment_failed"
+
+
+# --------------------------------------------------------- parallel waves: faster, rate-safe, throttle fallback, pagination, SSE
+def test_parallel_waves_overlap_waiting_and_split_the_confirmed_rate(ws, monkeypatch):
+    """With a 5s connect timeout the wall clock is latency-bound: batches run in waves so the waiting overlaps.
+    Each wave member gets rate//parallel, so the CONFIRMED aggregate request rate is never exceeded."""
+    from pqc_atlas.hub import ingest as I
+    calls, seen_rates = [], []
+
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None):
+        calls.append(list(hosts))
+        seen_rates.append(rate)
+        time.sleep(0.3)                                  # stand-in for a connect timeout
+        return {"assets": len(hosts), "findings": 1, "coverage": {"assessed": len(hosts)}}
+    monkeypatch.setattr(J, "active_scan", fake_scan)
+    items = [{"name": f"h{i}.example", "wtype": "domain", "attrs": {"ports": "443"}} for i in range(9)]
+    I._declare(ws, items, _mk_src(ws), "t")
+    ids = [r["id"] for r in ws.q("SELECT id FROM assets WHERE core_type='domain' AND archived=0")]
+    jobs = J.Jobs(ws, Vault(ws))
+    t0 = time.time()
+    job = jobs.start({"asset_ids": ids, "authorized_by": "T", "confirm_authorized": True, "rate": 12})
+    wait(job, "done", t=60)
+    wall = time.time() - t0
+    assert len(calls) == 9 and sorted(h for c in calls for h in c) == sorted(f"h{i}.example" for i in range(9))
+    assert set(seen_rates) == {4}                        # 12 // 3 parallel waves: the aggregate stays at (or under) 12
+    assert wall < 2.2, f"9 batches x 0.3s must overlap in 3 waves (~0.9s), not run back to back (~2.7s); took {wall:.2f}s"
+
+
+def test_throttled_waves_back_off_then_go_sequential(ws, monkeypatch):
+    """A raw TLS probe cannot read '429', but a rate-limited target shows up as a mostly-unreachable wave: wait
+    5/10/15s before the next wave, and after the configured retries fall back to one batch at a time."""
+    from pqc_atlas.hub import ingest as I
+    monkeypatch.setattr(J, "THROTTLE_BACKOFFS", [0.05, 0.05, 0.05])   # no real sleeping in the test
+    live, max_live, waves = 0, 0, []
+    lock = threading.Lock()
+
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None):
+        nonlocal live, max_live
+        with lock:
+            live += 1
+            max_live = max(max_live, live)
+        waves.append(list(hosts))
+        time.sleep(0.02)
+        with lock:
+            live -= 1
+        return {"assets": len(hosts), "findings": 0, "coverage": {"inaccessible": len(hosts)}}   # everything unreachable: looks rate-limited
+    monkeypatch.setattr(J, "active_scan", fake_scan)
+    items = [{"name": f"h{i}.example", "wtype": "domain", "attrs": {"ports": "443"}} for i in range(12)]
+    I._declare(ws, items, _mk_src(ws), "t")
+    ids = [r["id"] for r in ws.q("SELECT id FROM assets WHERE core_type='domain' AND archived=0")]
+    jobs = J.Jobs(ws, Vault(ws))
+    job = jobs.start({"asset_ids": ids, "authorized_by": "T", "confirm_authorized": True})
+    wait(job, "done", t=60)
+    log = "\n".join(job.log)
+    assert "mostly unreachable" in log and "one batch at a time" in log   # backed off, then gave up on parallel waves
+    assert max_live > 1, "before the fallback, waves overlap (several batches at once)"
+    assert len(waves) == 12 and sorted(h for w in waves for h in w) == sorted(f"h{i}.example" for i in range(12))
+    assert all(len(w) == 1 for w in waves[9:]), "after three throttled waves, every remaining wave is a single batch"
+
+
+def test_settings_bound_scan_parallel_and_retries(ws):
+    from pqc_atlas.hub import server as SRV
+    app = SRV.App(ws, Vault(ws), "TOK")
+    got = app.get("/api/settings", {})
+    assert got["scan_parallel"] == 3 and got["scan_retries"] == 3       # defaults
+    app.post("/api/settings", {"scan_parallel": 99, "scan_retries": 0}, None, {})
+    got = app.get("/api/settings", {})
+    assert got["scan_parallel"] == 10 and got["scan_retries"] == 1      # hard ceilings, not whatever was typed
+    app.post("/api/settings", {"scan_parallel": 1}, None, {})
+    assert app.get("/api/settings", {})["scan_parallel"] == 1          # 1 = parallel scanning off
+
+
+def test_unreachable_is_not_a_failure_on_the_coverage_page_when_the_setting_is_off(ws):
+    """The user's report: with 'not reachable is not failed' ON in Settings, the Coverage page still said
+    assessment failed. Cause: a timed-out probe records 'timeout', which the engine labels assessment_failed.
+    The setting must apply where the status is written (ingest) and retroactively (reapply)."""
+    from pqc_atlas.hub import service as S, server as SRV
+    from pqc_atlas.model import make_asset
+    from pqc_atlas.run import RunResult
+    app = SRV.App(ws, Vault(ws), "TOK")
+    _mk_src(ws)
+    from pqc_atlas.hub import ingest as I
+    I._declare(ws, [{"name": "192.0.2.60", "wtype": "ip_address", "attrs": {"ports": "443"}}], "src-manual", "t")
+    # a scan that timed out: engine says assessment_failed, the record says the real cause
+    ep = make_asset("network_endpoint", "192.0.2.60:443", None, host="192.0.2.60", port=443, protocol="tls")
+    run = RunResult(run_id="r1", started="t", finished="t", scope_name="t", scope={})
+    run.assets = {ep.id: ep}
+    run.findings = {}
+    run.statuses = {ep.id: {"status": "assessment_failed"}}
+    run.coverage = [{"asset_id": ep.id, "method": "net.tls_handshake", "result": "timeout", "reason": "connect timeout"}]
+    ws.set_setting("inaccessible_is_failure", False)
+    S.ingest_run(ws, run, "src-manual", "scan", "t")                # the setting applies at INGEST time...
+    stored = ws.one("SELECT cov_status FROM assets WHERE core_type='network_endpoint'")["cov_status"]
+    assert stored == "inaccessible", "a pure timeout must be stored as not reachable, not as a failed assessment"
+    hid = ws.one("SELECT id FROM assets WHERE name='192.0.2.60'")["id"]
+    assert S.asset_detail(ws, hid)["coverage_status"] == "not_assessed"
+    cov = S.coverage_view(ws, 0, 10)
+    assert all(g["status"] != "assessment_failed" for g in cov["gaps"])   # ...so the Coverage page never says failed for it
+    # and the toggle is retroactive for endpoints scanned BEFORE it was turned off
+    def fresh_run():
+        ep2 = make_asset("network_endpoint", "192.0.2.60:443", None, host="192.0.2.60", port=443, protocol="tls")
+        r2 = RunResult(run_id="r2", started="t", finished="t", scope_name="t", scope={})
+        r2.assets = {ep2.id: ep2}
+        r2.findings = {}
+        r2.statuses = {ep2.id: {"status": "assessment_failed"}}
+        r2.coverage = [{"asset_id": ep2.id, "method": "net.tls_handshake", "result": "timeout", "reason": "connect timeout"}]
+        return r2
+    ws.set_setting("inaccessible_is_failure", True)
+    S.ingest_run(ws, fresh_run(), "src-manual", "scan", "t")
+    assert ws.one("SELECT cov_status FROM assets WHERE core_type='network_endpoint'")["cov_status"] == "assessment_failed"
+    app.post("/api/settings", {"inaccessible_is_failure": False}, None, {})
+    assert ws.one("SELECT cov_status FROM assets WHERE core_type='network_endpoint'")["cov_status"] == "inaccessible"
+    assert S.asset_detail(ws, hid)["coverage_status"] == "not_assessed"
