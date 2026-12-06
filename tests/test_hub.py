@@ -342,11 +342,21 @@ def test_cdn_upload_asks_about_dns_only_hosts_decline_then_zone_button(app_serve
     s, b = call(base, "/api/upload", "POST", json.dumps(CF_DOC).encode(), headers={"X-Filename": "cf2.json"})
     r2 = json.loads(call(base, f"/api/proposals/{json.loads(b)['id']}/confirm", "POST", {"choice": "cdn_native"})[1])
     assert not r2["result"]["cdn_targets"] and "job_id" not in r2
-    # the zone page offers them, and the button adds them
+    # the zone page offers them, and the button starts a run that asks for ports, then whether to scan now
     zone = next(a for a in json.loads(call(base, "/api/assets")[1])["items"] if a["type"] == "cdn_zone")
     z = json.loads(call(base, f"/api/assets/{enc(zone['id'])}")[1])
     assert len(z["dns_only_pending"]) == 2
     s, b = call(base, f"/api/assets/{enc(zone['id'])}/add-dns-only", "POST", {})
-    assert s == 200 and json.loads(b)["added"] == 2
+    assert s == 200 and json.loads(b)["added"] == 2 and json.loads(b)["job_id"]
+    p = wait_prompt(json.loads(b)["job_id"])
+    assert p["type"] == "cdn_ports"                                     # the ports are asked, never silently assumed
+    assert call(base, f"/api/jobs/{json.loads(b)['job_id']}/answer", "POST", {"prompt_id": p["id"], "values": {"ports": "443,8000"}})[0] == 200
+    p = wait_prompt(json.loads(b)["job_id"])
+    assert p["type"] == "choice" and p["options"][0]["id"] == "yes"     # scan them now? (authorisation follows)
+    assert call(base, f"/api/jobs/{json.loads(b)['job_id']}/answer", "POST", {"prompt_id": p["id"], "choice": "no"})[0] == 200
+    for _ in range(200):
+        if json.loads(call(base, f"/api/jobs/{json.loads(b)['job_id']}")[1])["status"] == "done":
+            break
+        _t.sleep(0.05)
     nine = next(a for a in json.loads(call(base, "/api/assets")[1])["items"] if a["name"] == "10.0.0.9")
-    assert nine["ports"] == "443" and nine["exposure"] == "internal"
+    assert nine["ports"] == "443,8000" and nine["exposure"] == "internal"

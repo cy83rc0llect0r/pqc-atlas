@@ -460,20 +460,21 @@ class Jobs:
                 self._adopt_discovered(job, cands)
 
     # --------------------------------------------------------------- hosts discovered behind a CDN (DNS-only private/public, origins)
-    def start_cdn_adopt(self) -> Job | None:
-        """Used after a CDN import that ran outside a job (upload -> confirm): a small background run that asks the
-        same question. Returns None when there is nothing to offer (everything is already an asset or was declined)."""
-        cands = S.cdn_candidate_hosts(self.ws)
+    def start_cdn_adopt(self, zone_id: str | None = None, confirmed: bool = False) -> Job | None:
+        """A small background run that asks about hosts found behind a CDN zone: after a fetch/import (all pending
+        hosts, declined ones left out) or from the zone page button (that zone's DNS-only hosts, already confirmed).
+        Returns None when there is nothing to offer (everything is already an asset or was declined)."""
+        cands = S.cdn_pending_dns_only(self.ws, zone_id) if zone_id else S.cdn_candidate_hosts(self.ws)
         if not cands:
             return None
         job = Job("CDN: hosts found behind the zone")
         self.jobs[job.id] = job
-        threading.Thread(target=self._adopt_job, args=(job, cands), daemon=True).start()
+        threading.Thread(target=self._adopt_job, args=(job, cands, confirmed), daemon=True).start()
         return job
 
-    def _adopt_job(self, job: Job, cands: list):
+    def _adopt_job(self, job: Job, cands: list, confirmed: bool = False):
         try:
-            self._adopt_discovered(job, cands)
+            self._adopt_discovered(job, cands, confirmed=confirmed)
             job.status = "done"
             job.note("Finished.")
         except Cancelled:
@@ -489,24 +490,26 @@ class Jobs:
             job.prompt = None
             self._remember(job)
 
-    def _adopt_discovered(self, job: Job, targets: list):
+    def _adopt_discovered(self, job: Job, targets: list, confirmed: bool = False):
         """Ask once for all hosts found behind the CDN that are not assets yet (deduplicated by address, private and
-        public counted), then create one asset per address with the chosen ports and the shared hostnames as aliases."""
-        st = job.step(f"Offer {plural(len(targets), 'discovered host')} as assets")
-        priv = sum(1 for t in targets if t.get("kind") == "private")
-        pub = sum(1 for t in targets if t.get("kind") == "public")
-        byname = len(targets) - priv - pub
-        bits = ", ".join([f"{priv} private", f"{pub} public"] + ([f"{byname} by name"] if byname else []))
-        a = job.ask({"type": "choice", "title": f"Add {plural(len(targets), 'host')} as assets?",
-                     "why": f"I found {plural(len(targets), 'host')} that {'are' if len(targets) > 1 else 'is'} not behind the CDN ({bits}). "
-                            "Private addresses are normal scan targets as long as this machine can route to them (for example over a VPN).",
-                     "hosts": [{"address": t["address"], "kind": t["kind"], "hostnames": t["hostnames"], "origin": t["origin"], "zone": t["zone"]} for t in targets],
-                     "options": [{"id": "add", "label": "Add them"}, {"id": "no", "label": "Not now"}]})
-        if not a or a.get("choice") != "add":
-            cur = set(self.ws.get_setting("cdn_declined_hosts", [])) | {t["address"] for t in targets}
-            self.ws.set_setting("cdn_declined_hosts", sorted(cur))          # remember, so the next refresh does not ask again
-            st["status"], st["detail"] = "skipped", "Not added: they stay listed as gaps on the zone page, where you can add them later"
-            return
+        public counted), then create one asset per address with the chosen ports and the shared hostnames as aliases.
+        confirmed=True skips the first question (the user already chose to add them, from the zone page)."""
+        st = job.step(f"Add {plural(len(targets), 'discovered host')} as assets")
+        if not confirmed:
+            priv = sum(1 for t in targets if t.get("kind") == "private")
+            pub = sum(1 for t in targets if t.get("kind") == "public")
+            byname = len(targets) - priv - pub
+            bits = ", ".join([f"{priv} private", f"{pub} public"] + ([f"{byname} by name"] if byname else []))
+            a = job.ask({"type": "choice", "title": f"Add {plural(len(targets), 'host')} as assets?",
+                         "why": f"I found {plural(len(targets), 'host')} that {'are' if len(targets) > 1 else 'is'} not behind the CDN ({bits}). "
+                                "Private addresses are normal scan targets as long as this machine can route to them (for example over a VPN).",
+                         "hosts": [{"address": t["address"], "kind": t["kind"], "hostnames": t["hostnames"], "origin": t["origin"], "zone": t["zone"]} for t in targets],
+                         "options": [{"id": "add", "label": "Add them"}, {"id": "no", "label": "Not now"}]})
+            if not a or a.get("choice") != "add":
+                cur = set(self.ws.get_setting("cdn_declined_hosts", [])) | {t["address"] for t in targets}
+                self.ws.set_setting("cdn_declined_hosts", sorted(cur))          # remember, so the next refresh does not ask again
+                st["status"], st["detail"] = "skipped", "Not added: they stay listed as gaps on the zone page, where you can add them later"
+                return
         ports = str(self.ws.get_setting("cdn_scan_ports", "") or "").strip()
         if not ports:                                                       # remembered from the last time: not asked again
             a2 = job.ask({"type": "cdn_ports", "title": "Which ports should I scan on them?",
@@ -517,17 +520,19 @@ class Jobs:
             ports = ",".join(str(p) for p in K.parse_ports(ports)) or "443"
             self.ws.set_setting("cdn_scan_ports", ports)
         added = I.declare_cdn_hosts(self.ws, targets, ports)
+        decl = set(self.ws.get_setting("cdn_declined_hosts", [])) - {x["name"] for x in added}
+        self.ws.set_setting("cdn_declined_hosts", sorted(decl))              # they are assets now: not 'declined' anymore
         st["status"], st["detail"] = "done", f"Added {plural(len(added), 'asset')} with ports {ports}, tagged with their CDN zone"
+        st2 = job.step(f"Probe {plural(len(added), 'new asset')} over the network")
         a3 = job.ask({"type": "choice", "title": "Scan them now?",
                       "why": "This sends TLS handshakes only: no logins, no application data. The next step still asks for your authorisation reference.",
                       "options": [{"id": "yes", "label": "Scan now"}, {"id": "no", "label": "Not now"}]})
         if not a3 or a3.get("choice") != "yes":
-            job.note("They stay 'not assessed' until you assess them.")
+            st2["status"], st2["detail"] = "skipped", "Not scanned now: they stay not assessed (choose Assess on them whenever you want)"
             return
-        self._probe_new(job, added)
+        self._probe_new(job, added, st2)
 
-    def _probe_new(self, job: Job, added: list):
-        st = job.step(f"Probe {plural(len(added), 'new asset')}")
+    def _probe_new(self, job: Job, added: list, st: dict):
         t = scan_targets([{"name": x["name"], "type": x["type"], "ports": x["ports"], "aliases": x["aliases"]} for x in added])
         by = self._authorize(job, "These targets came out of your CDN zone data. Probing sends TLS handshakes only (no logins, no application data).", None, t)
         if not by:

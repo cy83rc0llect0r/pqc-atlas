@@ -688,11 +688,20 @@ def test_declining_creates_no_assets_keeps_gaps_and_the_zone_page_can_add_them(w
     # a refresh does not re-ask for the declined hosts...
     p2 = I.propose(ws, "cf2.json", json.dumps(CDN_DNSONLY).encode())
     assert not I.execute(ws, p2["id"], p2["chosen"])["result"]["cdn_targets"]
-    # ...but the zone page button adds them, with the ports the user chose last time
-    added = I.declare_cdn_hosts(ws, z["dns_only_pending"], str(ws.get_setting("cdn_scan_ports", "") or "443"))
-    assert sorted(x["name"] for x in added) == ["10.0.0.7", "10.0.0.8", "93.184.216.34"]
+    # ...but the zone page button starts a run: it asks for ports, then whether to scan now (the user is never skipped)
+    jobs2 = J.Jobs(ws, Vault(ws))
+    job2 = jobs2.start_cdn_adopt(zone_id=zone, confirmed=True)
+    wait(job2, "waiting_input")
+    assert job2.prompt["type"] == "cdn_ports"                       # the first question is the ports, not a silent 443
+    assert job2.answer(job2.prompt["id"], {"values": {"ports": "443"}})
+    wait(job2, "waiting_input")
+    assert job2.prompt["type"] == "choice" and job2.prompt["options"][0]["id"] == "yes"   # scan them now?
+    assert job2.answer(job2.prompt["id"], {"choice": "no"})          # declining the scan: they stay not assessed, nothing probed
+    wait(job2, "done")
+    assert [s["status"] for s in job2.steps] == ["done", "skipped"]
     d7 = S.asset_detail(ws, ws.one("SELECT id FROM assets WHERE name='10.0.0.7'")["id"])
     assert d7["ports"] == "443" and d7["exposure"] == "internal"
+    assert not ws.one("SELECT 1 FROM assets WHERE core_type='network_endpoint' AND name LIKE '10.0.0.7:%'")
 
 
 def test_url_with_path_gives_one_asset_with_exactly_that_port(ws):
@@ -752,3 +761,46 @@ def test_old_private_reachability_wording_is_gone():
     src = inspect.getsource(C)
     assert "cannot be reached from the internet" not in src
     assert "reachable only if this machine can route to it" in src
+
+
+def test_adopt_yes_scan_now_asks_authorisation_before_probing(ws, tls_servers):
+    """The full 'yes' path: add -> ports -> scan now -> AUTHORISATION prompt (never skipped) -> scan -> audit entry
+    for the confirmed private targets. Loopback addresses only: nothing real is probed."""
+    from pathlib import Path
+    from pqc_atlas.hub import ingest as I
+    port = tls_servers["classical"]
+    doc = {"format": "pqc-atlas-cdn/1", "provider": "cloudflare", "zones": [{"name": "example.org", "status": "active", "settings": {"ssl": "full"},
+           "certificates": [], "edge_to_origin": "https_unverified", "records": [
+               {"type": "A", "name": "a.example.org", "content": "127.0.0.1", "proxied": False},
+               {"type": "A", "name": "b.example.org", "content": "127.0.0.1", "proxied": False},
+               {"type": "A", "name": "c.example.org", "content": "127.0.0.1", "proxied": False},
+               {"type": "A", "name": "d.example.org", "content": "127.0.0.2", "proxied": False}]}]}
+    p = I.propose(ws, "cf.json", json.dumps(doc).encode())
+    I.execute(ws, p["id"], p["chosen"])
+    jobs = J.Jobs(ws, Vault(ws))
+    job = jobs.start_cdn_adopt()
+    wait(job, "waiting_input")
+    assert job.prompt["type"] == "choice" and "fields" not in job.prompt      # the card renders without fields
+    assert job.answer(job.prompt["id"], {"choice": "add"})
+    wait(job, "waiting_input")
+    assert job.prompt["type"] == "cdn_ports"
+    assert job.answer(job.prompt["id"], {"values": {"ports": str(port)}})
+    wait(job, "waiting_input")
+    assert job.prompt["type"] == "choice" and job.prompt["options"][0]["id"] == "yes"
+    assert job.answer(job.prompt["id"], {"choice": "yes"})
+    wait(job, "waiting_input")
+    a = job.prompt
+    assert a["type"] == "authorize" and a["fields"][0]["name"] == "authorized_by"    # the scan never starts without it
+    assert "127.0.0.1" in a["targets"] and "handshake" in a["why"].lower()
+    assert job.answer(a["id"], {"confirm": True, "values": {"authorized_by": "TICKET-CDN"}})
+    wait(job, "done", t=60)
+    assert [s["status"] for s in job.steps] == ["done", "done"]
+    # assets: one per address, aliases kept, and the TLS probe actually ran against the local server
+    one = S.asset_detail(ws, ws.one("SELECT id FROM assets WHERE name='127.0.0.1'")["id"])
+    assert one["ports"] == str(port) and one["exposure"] == "internal"
+    assert sorted(next(f["value"] for f in one["fields"] if f["name"] == "aliases").split(",")) == ["a.example.org", "b.example.org", "c.example.org"]
+    ep = ws.one("SELECT id FROM assets WHERE core_type='network_endpoint' AND name=?", (f"127.0.0.1:{port}",))
+    assert ep and S.asset_detail(ws, ep["id"])["coverage_status"] == "assessed"
+    # the confirmed private targets are in the audit log with the authorisation reference
+    rec = [json.loads(l) for l in (Path(ws.dir) / "audit.jsonl").read_text().splitlines() if l.strip() and "private_targets_confirmed" in l][0]
+    assert "127.0.0.1" in rec["targets"] and "127.0.0.2" in rec["targets"] and rec["authorized_by"] == "TICKET-CDN"

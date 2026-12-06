@@ -219,7 +219,7 @@ function promptCard(j) {
   const p = j.prompt, inputs = {};
   const save = h("input", { type: "checkbox", checked: true }), conf = h("input", { type: "checkbox" });
   const answer = (extra) => guard(async () => { await api(`/api/jobs/${j.id}/answer`, { method: "POST", json: { prompt_id: p.id, ...extra } }); });
-  const fields = p.fields.map((f) => { const i = fieldInput(f); inputs[f.name] = i; return fieldRow(f, i); });
+  const fields = (p.fields || []).map((f) => { const i = fieldInput(f); inputs[f.name] = i; return fieldRow(f, i); });   // 'choice' prompts have no fields
   const collect = () => Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.value]));
   if (inputs.authorized_by && lastAuth) inputs.authorized_by.value = lastAuth;
   const head = [h("h2", {}, p.title), p.error ? h("div", { class: "note err" }, p.error) : null, h("p", {}, p.why), p.hosts ? hostRows(p.hosts) : null];
@@ -384,7 +384,8 @@ async function assetView(id) {
     h("p", {}, h("a", { href: "#/inventory" }, "← Assets")), needsCard(a.needs),
     a.dns_only_pending && a.dns_only_pending.length ? h("div", { class: "card" }, h("h2", {}, "Hosts behind this zone that are not assets yet"),
       h("p", { class: "muted" }, `${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} that ${a.dns_only_pending.length === 1 ? "is" : "are"} not behind the CDN. Private addresses are normal scan targets when this machine can route to them (for example over a VPN).`),
-      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api(`/api/assets/${enc(id)}/add-dns-only`, { method: "POST", json: {} }); toast(`Added ${r.added} asset${r.added === 1 ? "" : "s"}` + (r.ports ? ` with ports ${r.ports}` : "")); reload(); }) }, `Add the ${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} as assets`))) : null,
+      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api(`/api/assets/${enc(id)}/add-dns-only`, { method: "POST", json: {} }); if (r.job_id) { toast("Opened the run: answer the questions there"); go("#/job/" + r.job_id); } else { toast("Nothing to add"); reload(); } }) }, `Add the ${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} as assets`),
+        " ", h("span", { class: "help" }, "You choose the ports and whether to scan them."))) : null,
     h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("div", {}, "Coverage ", badge(a.coverage_status)), h("div", {}, `${open.length} open finding${open.length === 1 ? "" : "s"}`), h("div", {}, "Last assessed ", fmtT(a.last_assessed))), h("p", { class: "muted", style: "margin-bottom:0" }, a.statement)),
     fixes.length ? h("div", { class: "card" }, h("h2", {}, "To check more of this asset"), fixes.map((r) => h("div", { class: "step" }, h("div", {}, r.text), r.act === "route" ? h("button", { onclick: () => go(r.to) }, "Go") : r.act === "assess" ? h("button", { onclick: () => assessDialog([a]) }, "Assess…") : null))) : null,
     a.children?.length ? h("details", {}, h("summary", {}, `Ports and sub-items (${a.children.length})`), h("div", {}, table(["Name", "Type", "Coverage"], a.children.map((c) => ({ id: c.id, cells: [c.name, cap(c.type), badge(c.coverage)] })), (r) => go("#/asset/" + enc(r.id))))) : null,

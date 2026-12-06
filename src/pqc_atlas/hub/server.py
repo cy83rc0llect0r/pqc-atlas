@@ -175,11 +175,13 @@ class App:
                 raise ApiError(400, str(e)) from None
         m = re.fullmatch(r"/api/assets/([\w.:-]+)/add-dns-only", path)
         if m:
-            pend = S.cdn_pending_dns_only(ws, m[1])                 # the zone page button: DNS-only hosts not added (yet)
-            if not pend:
-                return {"added": 0, "ports": ""}
-            ports = str(ws.get_setting("cdn_scan_ports", "") or "443")
-            return {"added": len(I.declare_cdn_hosts(ws, pend, ports)), "ports": ports}
+            if not ws.one("SELECT 1 FROM assets WHERE id=? AND core_type='cdn_zone'", (m[1],)):
+                raise ApiError(404, "unknown CDN zone")
+            # the zone page button: a run asks for ports, then whether to scan now (with the usual authorisation)
+            j = self.jobs.start_cdn_adopt(zone_id=m[1], confirmed=True)
+            if not j:
+                return {"added": 0, "job_id": None}
+            return {"added": len(S.cdn_pending_dns_only(ws, m[1])), "job_id": j.id}
         if path == "/api/assets/bulk-delete":
             ids = [i for i in (body.get("ids") or []) if isinstance(i, str)]
             if not ids:
