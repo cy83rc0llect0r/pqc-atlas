@@ -327,6 +327,15 @@ def _priority(f: Finding) -> dict:
         if f.migration_readiness.level.endswith("_nonstandard"):
             qtier = "P3"
             reasons.append("PQC in use but algorithm is not a NIST final standard")
+        else:
+            # a positive observation still needs an explanation: never an empty "why"
+            kind = "a hybrid key exchange that combines classical and post-quantum cryptography" if f.pqc_state == "hybrid" else "a post-quantum algorithm"
+            if "key_establishment" in f.purpose.split("|"):
+                reasons.append(f"Our handshake with this service negotiated {f.algorithm}, {kind}. "
+                               "This is the expected, good outcome; it is recorded here as proof of what was checked, not as a problem.")
+            else:
+                reasons.append(f"This service uses {f.algorithm}, {kind}. "
+                               "This is the expected, good outcome; it is recorded here as proof of what was checked, not as a problem.")
         if f.usage_state != "observed_in_use":
             reasons.append("PQC presence not confirmed as negotiated/used")
     # choose ------------------------------------------------------------------------------------
@@ -407,6 +416,16 @@ def recommend(f: Finding) -> list[dict]:
                              target=a.get("migration") or "FIPS 203/204/205 algorithms",
                              dependencies=["peer support"], compatibility=["pre-standard variants are not interoperable with final standards"],
                              verification=ver_generic, track="quantum_migration"))
+        elif f.usage_state == "observed_in_use":
+            # a positive observation: the honest "recommendation" is no action, with the boundary stated
+            action = ("No action needed for this finding. Session protection depends on both sides using the hybrid exchange, "
+                      "and the certificate (authentication) is assessed separately: see the certificate findings on this asset."
+                      if st == "hybrid" else
+                      "No action needed for this finding. Other protections on this asset (authentication, certificates, classical "
+                      "fallbacks) are assessed separately: see the related findings.")
+            recs.append(dict(action=action, target="n/a (positive observation)", dependencies=[], compatibility=[],
+                             verification=["Re-run pqc-atlas against the asset and confirm the post-quantum/hybrid choice is still negotiated."],
+                             track="informational"))
         if f.usage_state != "observed_in_use":
             recs.append(dict(action="Confirm PQC is actually negotiated/used at runtime",
                              target="Observe an actual handshake/operation (active probe, packet capture, library logging)",

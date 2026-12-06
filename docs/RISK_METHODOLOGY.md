@@ -31,6 +31,14 @@ Two tracks, the more urgent wins and the track is recorded:
 - **Business criticality** (high/critical) raises a tier by one (floor P1 for quantum, P0 for classical).
 - **Evidence cap:** `heuristic` and `declared` evidence is capped at **P3** whatever the criticality, pending verification (a regression test enforces this).
 - "Hard to migrate" is recorded as a reason and never used to hide a finding.
+- **Positive observations** (PQ/hybrid in use, standard algorithm) are P4 with an explanatory reason, never an empty one: the reason states what was negotiated and that this is the expected outcome, recorded as proof of what was checked — not as a problem and not as a statement that the asset is secure overall.
+
+### Why / Recommended text rule
+
+Every finding's detail page has a "Why it was flagged" and a "Recommended" section. For any positive or informational finding:
+- **Why** = what was observed, in one plain sentence, and why it is the expected/good outcome — never a claim that the asset is secure overall.
+- **Recommended** = either "no action", plus the one boundary the observation does *not* cover (e.g. authentication is assessed separately), or the next verification step.
+- If a finding type has nothing to say beyond its title, the hub omits both sections instead of rendering empty headers; it never invents recommendations to fill space.
 
 ## Timelines
 

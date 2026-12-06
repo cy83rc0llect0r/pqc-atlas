@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+- Positive observations (hybrid/post-quantum in use) now carry a plain-language explanation instead of empty "Why it was flagged" / "Recommended" sections: the priority reason states what was negotiated and that it is the expected outcome, and the recommendation is an explicit "no action" with the boundary of the observation (authentication is assessed separately). The finding detail page never renders an empty section header — a positive observation shows one muted "Observed, no action required" line instead, and a P0–P4 priority legend is shown on the Findings page.
+
 ### Added
 - Live **Sotoon CDN** connector over the documented delivery API v2.1 (`api.sotoon.ir`, tag "CDN and DNS (v2.1"): websites (CDN configs) with per-hostname TLS settings, DNS zones with QuickCDN-flagged records, and upstream origin servers. Bearer token + workspace UUID. Untested against the real service (no account); the file-import path still works.
 - Cloudflare: reads `security_header` (HSTS), `origin_tls_client_auth` (authenticated origin pulls) and the origin key-exchange policy settings `auto_origin_tls_kex` and `origin_tls_compliance_modes`. A `pqh` (post-quantum hybrid) compliance mode becomes a hybrid-KEX finding; its absence is an explicit gap, not proof of classical-only key exchange.

@@ -591,6 +591,7 @@ async function findingsView() {
   [f.q, f.ow, f.tm].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.st, f.pr, f.tr].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
   page("Findings", "Each finding is tied to an asset, its evidence, when it was observed, how it was found and how sure we are.", null,
     h("datalist", { id: "al" }, assets.map((a) => h("option", { value: a.name }))), h("datalist", { id: "ol" }, owners.owners.map((o) => h("option", { value: o }))), h("datalist", { id: "tl" }, owners.teams.map((o) => h("option", { value: o }))),
+    h("p", { class: "help", style: "margin:0 0 10px" }, "Priorities (docs/RISK_METHODOLOGY.md): ", badge("P0", "P0"), " critical classical weakness, externally exposed · ", badge("P1", "P1"), " high severity, or quantum-vulnerable key exchange with long confidentiality lifetime · ", badge("P2", "P2"), " long-lived quantum-vulnerable signatures/trust anchors, medium external exposure · ", badge("P3", "P3"), " lower severity, non-standard PQC, unresolved algorithms · ", badge("P4", "P4"), " informational — includes positive observations, no action expected"),
     h("div", { class: "bar" }, f.q, f.as, f.st, f.pr, h("details", { style: "border:0;margin:0;background:none" }, h("summary", { style: "padding:7px 4px" }, "More filters"), h("div", { style: "display:flex;gap:8px;padding:6px 0" }, f.tr, f.ow, f.tm))), selbar,
     holder, drawer);
   keepLive(load);                  // new findings land per batch; open groups, drawer and filters are kept
@@ -602,7 +603,10 @@ function findingPanel(d, reload, host) {
   const st = h("select", {}, STATUSES.map((s) => h("option", { value: s, selected: s === w.status }, cap(s))));
   const ow = h("input", { type: "text", value: w.owner || "", placeholder: "Owner" }), tm = h("input", { type: "text", value: w.team || "", placeholder: "Team" }), note = h("textarea", { rows: 2, placeholder: "Add a note (kept in the history)" });
   return h("div", {}, h("h2", {}, fi.title), h("div", {}, badge(fi.priority?.tier || fi.priority), " ", badge(w.status), " ", h("a", { href: "#/asset/" + enc(fi.asset_id) }, d.asset?.name || "Asset")),
-    h("h3", {}, "Why it was flagged"), list(why.why), h("h3", {}, "What is known"), list(why.known), h("h3", {}, "What is uncertain"), list(why.uncertain), h("h3", {}, "Recommended"), list(why.recommended),
+    // empty sections are never rendered: a positive observation shows one muted line instead of a header over nothing
+    ...(why.why && why.why.length ? [h("h3", {}, "Why it was flagged"), list(why.why)] : [h("p", { class: "muted" }, "Observed, no action required; see What is known")]),
+    h("h3", {}, "What is known"), list(why.known), h("h3", {}, "What is uncertain"), list(why.uncertain),
+    ...(why.recommended && why.recommended.length ? [h("h3", {}, "Recommended"), list(why.recommended)] : []),
     h("p", { class: "help" }, `Evidence: ${cap(fi.evidence_quality)} · found by ${(fi.methods || []).join(", ")} · first seen ${fmtT(w.first_seen)} · last observed ${fmtT(w.last_seen)}`),
     h("h3", {}, "Track this finding"), h("div", { class: "row" }, st, ow, tm), h("div", { style: "margin-top:8px" }, note),
     h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/findings/" + fi.id, { method: "PATCH", json: { status: st.value, owner: ow.value, team: tm.value, note: note.value || null } }); toast("Saved"); reload(); host.replaceChildren(h("button", { class: "x", "aria-label": "Close", onclick: () => { host.style.display = "none"; host.replaceChildren(); } }, "×"), findingPanel(await api("/api/findings/" + fi.id), reload, host)); }) }, "Save")),

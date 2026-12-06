@@ -165,3 +165,28 @@ def test_each_hostname_sent_as_sni_and_the_cap_is_reported(tmp_path, env):
     finally:
         stop.set()
         srv.close()
+
+
+def test_hybrid_finding_is_explained_and_never_empty(tmp_path, tls_servers):
+    """A positive observation must explain itself: non-empty priority reasons, an explicit no-action
+    recommendation, and hub detail sections that are never empty. It must never claim quantum-safety."""
+    r = probe(tmp_path, tls_servers["hybrid"])
+    hyb = [f for f in r.findings.values() if f.algorithm == "X25519MLKEM768"]
+    assert hyb, "expected the hybrid group to be negotiated"
+    for f in hyb:
+        assert f.priority["tier"] == "P4" and f.priority["reasons"], "positive finding must carry an explanation"
+        assert "proof of what was checked, not as a problem" in " ".join(f.priority["reasons"])
+        assert f.recommendations and "No action needed" in f.recommendations[0]["action"]
+        assert "quantum-safe" not in str(f.priority) + str(f.recommendations)
+    # every finding in the run explains itself (no empty "why" anywhere)
+    assert all(f.priority["reasons"] for f in r.findings.values())
+    # hub detail: why and recommended are filled for the hybrid finding
+    from pqc_atlas.hub import service as S
+    from pqc_atlas.hub.db import Workspace
+    ws = Workspace(tmp_path / "ws")
+    S.ingest_run(ws, r, "src-t", "scan", "t")
+    hid = ws.one("SELECT id FROM findings WHERE algorithm='X25519MLKEM768'")["id"]
+    wf = S.finding_detail(ws, hid)["why_flagged"]
+    assert wf["why"] and "proof of what was checked" in wf["why"][0]
+    assert wf["recommended"] and "assessed separately" in wf["recommended"][0]
+    ws.close()
