@@ -82,15 +82,43 @@ function md(text) {
 }
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const addBtn = () => h("button", { class: "pri", onclick: () => go("#/add") }, "Add assets");
+// fill() is replaceChildren with the same kid rules as h(): flattens arrays and drops null/false, because
+// replaceChildren(null) renders the text "null" and replaceChildren(array) renders "[object HTMLDetailsElement],…"
+const fill = (el, ...kids) => el.replaceChildren(...kids.flat(9).filter((c) => c != null && c !== false));
 function modal(...content) { const m = $("#modal"); m.replaceChildren(h("div", { class: "modal", onclick: (e) => e.target.classList.contains("modal") && closeModal() }, h("div", { class: "card" }, ...content))); }
 const closeModal = () => $("#modal").replaceChildren();
 
 const NAV = [["", "Overview"], ["inventory", "Assets"], ["findings", "Findings"], ["coverage", "Coverage"], ["migration", "Roadmap"], ["connections", "Connections"], ["activity", "Activity"], ["export", "Reports"], ["settings", "Settings"]];
+// Sidebar icons: inline stroke SVGs (feather-style, 24x24 viewBox). Built with createElementNS only — no HTML-string APIs, CSP-safe.
+const ICONS = {
+  "": "M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z|M9 22V12h6v10",
+  inventory: "M12 2 2 7l10 5 10-5-10-5z|M2 17l10 5 10-5|M2 12l10 5 10-5",
+  findings: "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z|M12 9v4|M12 17h.01",
+  coverage: "M22 11.08V12a10 10 0 1 1-5.93-9.14|M22 4 12 14.01l-3-3",
+  migration: "M4 20h16|M4 20V4|M8 16h4v-4h4V8h4",
+  connections: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71|M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
+  activity: "M22 12h-4l-3 9L9 3l-3 9H2",
+  export: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4|M7 10l5 5 5-5|M12 15V3",
+  settings: "M4 21v-7|M4 10V3|M12 21v-9|M12 8V3|M20 21v-5|M20 12V3|M1 14h6|M9 8h6|M17 16h6"
+};
+function svgIcon(name) {
+  const ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg");
+  s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("width", "15"); s.setAttribute("height", "15");
+  s.setAttribute("fill", "none"); s.setAttribute("stroke", "currentColor"); s.setAttribute("stroke-width", "2");
+  s.setAttribute("stroke-linecap", "round"); s.setAttribute("stroke-linejoin", "round"); s.setAttribute("aria-hidden", "true");
+  (ICONS[name] || "").split("|").forEach((d) => {
+    if (!d) return;
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    s.append(p);
+  });
+  return s;
+}
 const PARENT = { asset: "inventory", add: "inventory", job: "inventory" };
 async function route() {
   const [, a, b] = (location.hash || "#/").split("/");
   const k = (a || "").split("?")[0];
-  $("#links").replaceChildren(...NAV.map(([r, l]) => h("a", { href: "#/" + r, class: (PARENT[k] || k) === r ? "on" : "" }, l)));
+  $("#links").replaceChildren(...NAV.map(([r, l]) => h("a", { href: "#/" + r, class: (PARENT[k] || k) === r ? "on" : "" }, svgIcon(r), l)));
   closeModal();
   const V = { "": overview, add: addView, inventory: inventoryView, findings: findingsView, coverage: coverageView, migration: roadmapView, connections: connectionsView, export: reportsView, activity: activityView, settings: settingsView, asset: () => assetView(decodeURIComponent(b || "")), job: () => jobView(b) };
   await guard(() => (V[k] || overview)());
@@ -315,7 +343,7 @@ async function overview() {
     if (!conns.length) next.push(["Connect a CDN account", "Read-only keys, stored encrypted, to see what you can't probe from outside.", h("button", { onclick: () => go("#/connections") }, "Connect")]);
     if ((d.open_by_priority.P1 || 0) + (d.open_by_priority.P0 || 0)) next.push([`${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0)} high-priority finding${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0) > 1 ? "s" : ""}`, "Start with these.", h("button", { onclick: () => go("#/findings?priority=P0,P1") }, "Open")]);
     if (d.unassigned_open_findings) next.push([`${d.unassigned_open_findings} open finding${d.unassigned_open_findings > 1 ? "s have" : " has"} no owner`, "Assign them so they get fixed.", h("button", { onclick: () => go("#/findings") }, "Assign")]);
-    holder.replaceChildren(
+    fill(holder,
       h("div", { class: "tiles" }, [[d.assets_top_level, "Assets"], [open, "Open findings"], [cov.assessed || 0, "Fully assessed"], [notAss + (cov.partially_assessed || 0), "Not fully assessed"]].map(([n, l]) => h("div", { class: "tile" }, h("b", {}, n), h("span", {}, l)))),
       next.length ? h("div", { class: "card" }, h("h2", {}, "What to do next"), next.slice(0, 4).map(([t, s, b]) => h("div", { class: "step" }, h("div", {}, h("b", {}, t), h("div", { class: "muted small" }, s)), b))) : null,
       hist.length ? h("div", { class: "card" }, h("h2", {}, "Recent assessments"), hist.map((j) => { const bad = (j.steps || []).filter((x) => x.status === "failed" || x.status === "skipped"); return h("div", { class: "step" }, h("div", {}, h("a", { href: "#/job/" + j.id }, fmtT(j.created)), bad.length ? h("div", { class: "muted small" }, bad.map((x) => `${x.label}: ${cap(x.status)}${x.detail ? " — " + x.detail : ""}`).join(" · ")) : null), badge(j.status)); })) : null,
@@ -495,7 +523,7 @@ async function assetView(id) {
     const open = a.findings.filter((f) => ["open", "triaged", "in_progress"].includes(f.status));
     const gaps = a.visibility_gaps || [], missing = a.coverage_detail.missing_methods || [], probs = a.coverage_records.filter((c) => c.result !== "success");
     const fixes = [...new Map([...missing, ...probs.map((p) => p.method)].map((mth) => [remedy(mth).text, remedy(mth)])).values()];
-    dyn.replaceChildren(needsCard(a.needs),
+    fill(dyn, needsCard(a.needs),
       a.dns_only_pending && a.dns_only_pending.length ? h("div", { class: "card" }, h("h2", {}, "Hosts behind this zone that are not assets yet"),
         h("p", { class: "muted" }, `${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} that ${a.dns_only_pending.length === 1 ? "is" : "are"} not behind the CDN. Private addresses are normal scan targets when this machine can route to them (for example over a VPN).`),
         h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api(`/api/assets/${enc(id)}/add-dns-only`, { method: "POST", json: {} }); if (r.job_id) { toast("Opened the run: answer the questions there"); go("#/job/" + r.job_id); } else { toast("Nothing to add"); buildDyn(await api("/api/assets/" + enc(id))); } }) }, `Add the ${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} as assets`),
@@ -612,7 +640,7 @@ async function coverageView() {
     h("div", { class: "tiles" }, Object.entries(first.summary || {}).slice(0, 4).map(([k, v]) => h("div", { class: "tile" }, h("b", {}, v), h("span", {}, cap(k))))),
     h("div", { class: "card" }, h("h2", {}, "Assets that are not fully checked"), holder),
     h("details", {}, h("summary", {}, "What this tool cannot see at all"), h("div", {}, h("p", { class: "help" }, "These are limits of the approach, not of a particular asset. Anything here that matters to you needs another tool alongside this one."), list(first.blind_spots.map((b) => b.description)))));
-  keepLive(() => guard((async () => { const c = await api("/api/coverage?" + qs({ offset, limit: 10 })); load(c); })()));   // the table and pager refresh as batches land; page number is kept
+  keepLive(() => guard(async () => { const c = await api("/api/coverage?" + qs({ offset, limit: 10 })); load(c); }));   // guard needs the FUNCTION: passing the already-invoked IIFE's promise threw 'fn is not a function' on every revision bump
 }
 
 // ------------------------------------------------------------------------------------------------------------ roadmap
@@ -625,7 +653,7 @@ async function roadmapView() {
       4: "Items blocked by a vendor, a code change or a stack upgrade: raise them with the owners early.", 5: "Items nobody could identify yet: investigate what they are.", 6: "Keep checking: run assessments regularly and watch for regressions." };
     const pts = s.trend.map((t) => Object.values(t.open_by_priority || {}).reduce((a, b) => a + b, 0));
     const none = !m.phases.some((p) => p.total);
-    holder.replaceChildren(
+    fill(holder,
       none ? h("div", { class: "card muted" }, "Nothing to plan yet. Assess some assets first: the steps below fill in from what is found.") : null,
       m.phases.map((p, i) => trackedDetails("roadmap", i, p.total > 0, h("summary", { class: "plain" }, `${i + 1}. ${cap(p.name)}`, h("span", { class: "muted" }, p.total ? `  ·  ${p.done} of ${p.total} done` : "  ·  nothing found yet")),
         h("div", { class: p.total ? "" : "idle" }, h("p", {}, PLAIN[p.phase] || ""), p.progress_pct != null ? h("div", { class: "meter" }, h("div", { class: "t" }, h("i", { style: `width:${p.progress_pct}%` }))) : null,
@@ -695,7 +723,7 @@ async function reportsView() {
   const refresh = async () => {
     const reps = (await api("/api/llm")).reports || [];
     const byDay = new Map(); reps.forEach((r) => { const d = (r.generated || "").slice(0, 10); byDay.set(d, [...(byDay.get(d) || []), r]); });
-    listHolder.replaceChildren(reps.length ? [...byDay.entries()].map(([day, list]) => h("div", {}, h("h3", {}, day), list.map((r) => trackedDetails("report", r.generated, false, h("summary", {}, h("b", {}, `${(r.generated || "").slice(11, 16)} · ${r.scope || "All assets"}`), h("span", { class: "muted", style: "font-weight:400" }, `  ·  written by ${r.model}`)), h("div", {}, md(r.text), h("p", { class: "help" }, `Sent: ${r.sent}. It rewrites the findings; it is not an assessment.`), h("button", { onclick: () => navigator.clipboard.writeText(r.text).then(() => toast("Copied")) }, "Copy")))))) : h("p", { class: "muted" }, "None yet. Tick \"Write a plain-language report\" when you assess. Set up the provider in Settings."));
+    fill(listHolder, reps.length ? [...byDay.entries()].map(([day, list]) => h("div", {}, h("h3", {}, day), list.map((r) => trackedDetails("report", r.generated, false, h("summary", {}, h("b", {}, `${(r.generated || "").slice(11, 16)} · ${r.scope || "All assets"}`), h("span", { class: "muted", style: "font-weight:400" }, `  ·  written by ${r.model}`)), h("div", {}, md(r.text), h("p", { class: "help" }, `Sent: ${r.sent}. It rewrites the findings; it is not an assessment.`), h("button", { onclick: () => navigator.clipboard.writeText(r.text).then(() => toast("Copied")) }, "Copy")))))) : h("p", { class: "muted" }, "None yet. Tick \"Write a plain-language report\" when you assess. Set up the provider in Settings."));
   };
   page("Reports", "Built from the current state. Secrets are never included. A report written by a running assessment appears here on its own.", null,
     G.map(([t, l]) => h("div", { class: "card" }, h("h2", {}, t), l.map(([f, n]) => h("div", { class: "step" }, h("div", {}, n), h("a", { href: "/api/export/" + f, download: f }, "Download"))))),

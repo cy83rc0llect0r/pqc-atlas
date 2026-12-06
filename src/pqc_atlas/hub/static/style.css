@@ -3,7 +3,7 @@
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font:14px/1.5 -apple-system,"Segoe UI",Roboto,Inter,sans-serif;background:var(--bg);color:var(--ink);display:flex;min-height:100vh}
 #nav{width:220px;background:var(--card);border-right:1px solid var(--line);padding:18px 12px;position:sticky;top:0;height:100vh;display:flex;flex-direction:column;flex:none}
 .brand{font-weight:700;font-size:17px;padding:2px 10px 18px;letter-spacing:-.01em}.brand small{display:block;font-weight:400;color:var(--mut);font-size:12px;margin-top:2px}
-#links a{display:block;padding:8px 12px;border-radius:8px;color:var(--ink);text-decoration:none;margin-bottom:2px}#links a:hover{background:var(--bg)}#links a.on{background:var(--accbg);color:var(--acc);font-weight:600}
+#links a{display:flex;align-items:center;gap:9px;padding:8px 12px;border-radius:8px;color:var(--ink);text-decoration:none;margin-bottom:2px}#links a svg{flex:none;opacity:.75}#links a.on svg{opacity:1}#links a:hover{background:var(--bg)}#links a.on{background:var(--accbg);color:var(--acc);font-weight:600}
 .navfoot{margin-top:auto;font-size:12px;color:var(--mut);padding:10px 12px;line-height:1.4}
 #content{flex:1;min-width:0;display:flex;flex-direction:column}main{flex:1;padding:28px 36px 60px;max-width:1240px;min-width:0}.head{display:flex;align-items:flex-start;gap:16px;margin-bottom:22px}.head>div:first-child{flex:1;min-width:0}.head h1{margin:0;font-size:22px;letter-spacing:-.01em}.head p{margin:4px 0 0;color:var(--mut);max-width:70ch}
 h2{font-size:15px;margin:0 0 10px}h3{font-size:13px;margin:14px 0 6px;color:var(--mut);font-weight:600}
