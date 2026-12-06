@@ -163,7 +163,7 @@ class App:
         m = re.fullmatch(r"/api/proposals/([\w-]+)/confirm", path)
         if m:
             try:
-                return I.execute(ws, m[1], body.get("choice"), body.get("type") or None)
+                return self._maybe_adopt(I.execute(ws, m[1], body.get("choice"), body.get("type") or None))
             except KeyError:
                 raise ApiError(404, "unknown proposal") from None
             except ValueError as e:
@@ -173,6 +173,13 @@ class App:
                 return I.add_manual(ws, body.get("name", ""), body.get("type", ""), body.get("attrs") or {}, body.get("owner", ""), body.get("team", ""), body.get("criticality", ""), body.get("exposure", ""))
             except ValueError as e:
                 raise ApiError(400, str(e)) from None
+        m = re.fullmatch(r"/api/assets/([\w.:-]+)/add-dns-only", path)
+        if m:
+            pend = S.cdn_pending_dns_only(ws, m[1])                 # the zone page button: DNS-only hosts not added (yet)
+            if not pend:
+                return {"added": 0, "ports": ""}
+            ports = str(ws.get_setting("cdn_scan_ports", "") or "443")
+            return {"added": len(I.declare_cdn_hosts(ws, pend, ports)), "ports": ports}
         if path == "/api/assets/bulk-delete":
             ids = [i for i in (body.get("ids") or []) if isinstance(i, str)]
             if not ids:
@@ -327,6 +334,18 @@ class App:
         raise ApiError(404, "not found")
 
     # ------------------------------------------------------------------------------------------------ actions
+    def _maybe_adopt(self, r: dict) -> dict:
+        """A CDN import (upload -> confirm, or a direct connector run) discovered hosts that are not assets yet:
+        a small background run asks about them right away (the banner 'Needs your answer' opens it)."""
+        tg = ((r or {}).get("result") or {}).get("cdn_targets")
+        if isinstance(tg, list) and tg:
+            j = self.jobs.start_cdn_adopt()
+            if j:
+                r["job_id"] = j.id
+                r["note"] = (str(r.get("result", {}).get("note") or "") + " " if isinstance(r.get("result"), dict) and r["result"].get("note") else "") + \
+                            f"Found {len(tg)} host(s) behind the CDN that are not assets yet: open the run to decide."
+        return r
+
     def run_connector(self, kind: str, body: dict):
         c = CN.REGISTRY.get(kind)
         if not c:
@@ -359,7 +378,7 @@ class App:
         res = I.execute(self.ws, p["id"], "cdn_native")
         n = len(data.get("zones", []))
         self.ws.x("UPDATE sources SET last_run=?, last_status='ok', last_detail=? WHERE id=?", (S.now_iso(), f"{n} zone(s), {data.get('requests', '?')} read-only API request(s)", src))
-        return {"zones": n, "api_requests": data.get("requests"), "result": res["result"], "credential_id": cid}
+        return self._maybe_adopt({"zones": n, "api_requests": data.get("requests"), "result": res["result"], "credential_id": cid})
 
     def active_scan(self, b: dict):
         if not b.get("confirm_authorized"):

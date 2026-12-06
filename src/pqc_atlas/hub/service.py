@@ -2,6 +2,7 @@
 dashboard/coverage/migration views. Reports are produced by the SAME report code as the CLI, over a RunResult rebuilt from the workspace."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from collections import Counter, defaultdict
@@ -16,6 +17,8 @@ CORE_TO_WTYPE = {"host": "server", "network_endpoint": "endpoint", "saas_depende
 OPEN_STATES = ("open", "triaged", "in_progress")
 ACTIVE_STATES = OPEN_STATES + ("mitigated",)
 FIELD_STATES = ("confirmed", "inferred", "missing", "not_applicable")
+SCANNABLE_TYPES = frozenset({"domain", "subdomain", "ip_address", "ip_range", "endpoint", "server", "vm", "web_server", "load_balancer",
+                             "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "service"})
 
 
 def wtype_for(core_type: str) -> str:
@@ -447,6 +450,80 @@ def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "",
     return {"total": total, "items": items}
 
 
+# --------------------------------------------------------------------------- CDN-discovered hosts (DNS-only, origins)
+def _addr_kind(v: str) -> str:
+    """'private' / 'public' for IP literals, '' for names (they are neither)."""
+    try:
+        ip = ipaddress.ip_address(str(v or "").strip())
+    except ValueError:
+        return ""
+    return "private" if (ip.is_private or ip.is_loopback or ip.is_link_local) else "public"
+
+
+def _norm_host(v: str) -> str:
+    v = str(v or "").strip().strip("[]").lower()
+    try:
+        return str(ipaddress.ip_address(v))
+    except ValueError:
+        return v
+
+
+def cdn_candidate_hosts(ws: Workspace, zone_id: str | None = None, include_declined: bool = False) -> list[dict]:
+    """Hosts found through CDN imports that are not assets the user manages yet: DNS-only A/AAAA targets (private AND
+    public) plus discovered origin addresses, deduplicated by address, all hostnames for one address kept together
+    (they become SNI names when it is scanned). Addresses the user declined are left out unless include_declined
+    (the zone page still offers them). Private and public are treated alike: through a VPN a private address is as
+    scannable as a public one."""
+    from . import classify as K
+    zones = {r["id"]: r["name"].split(":", 1)[-1] for r in ws.q("SELECT id, name FROM assets WHERE archived=0 AND core_type='cdn_zone'")}
+    managed = {_norm_host(r["name"]) for r in ws.q("SELECT name, type FROM assets WHERE archived=0") if r["type"] in SCANNABLE_TYPES}
+    declined = {_norm_host(x) for x in ws.get_setting("cdn_declined_hosts", [])}
+    out: dict[str, dict] = {}
+
+    def add(addr: str, kind: str, zone: str, origin: bool, hostname: str = "", port=None) -> dict | None:
+        key = _norm_host(addr)
+        if not key or key in managed or (not include_declined and key in declined):
+            return None
+        if hostname and _norm_host(hostname) in managed:        # the user already tracks this host by its name
+            return None
+        e = out.setdefault(key, {"address": addr.strip("[]"), "kind": kind, "hostnames": [], "origin": origin, "zone": zone, "port": port, "wtype": "ip_address" if kind else "domain"})
+        if hostname and hostname not in e["hostnames"]:
+            e["hostnames"].append(hostname)
+        return e
+
+    for r in ws.q("SELECT core_json, parent_id FROM assets WHERE archived=0 AND core_type='cdn_hostname'"):
+        d = json.loads(r["core_json"])
+        ident = d.get("identifiers") or {}
+        if ident.get("proxied") or str(ident.get("record_type") or "").upper() not in ("A", "AAAA"):
+            continue
+        if zone_id and r["parent_id"] != zone_id:
+            continue
+        tgt = str(ident.get("origin") or "").strip()
+        kind = _addr_kind(tgt)
+        if kind:
+            add(tgt, kind, zones.get(r["parent_id"], "?"), False, hostname=str(ident.get("hostname") or d.get("name") or "").strip())
+    for r in ws.q("SELECT id, core_json FROM assets WHERE archived=0 AND core_type='other' AND name LIKE 'origin:%'"):
+        d = json.loads(r["core_json"])
+        ident = d.get("identifiers") or {}
+        if ident.get("role") != "cdn_origin":
+            continue
+        addr = str(ident.get("address") or r["name"].split(":", 1)[-1]).strip()
+        zid = next((x["dst"] for x in ws.q("SELECT dst FROM relationships WHERE src=? AND kind='origin_of' LIMIT 1", (r["id"],))), None)
+        if zone_id and zid != zone_id:
+            continue
+        kind = _addr_kind(addr)
+        e = add(addr, kind, zones.get(zid, "?"), True, port=ident.get("port"))
+        if e and not kind:
+            g = K.classify_host_token(addr)
+            e["wtype"] = g[0] if g and g[0] in SCANNABLE_TYPES else "domain"
+    return sorted(out.values(), key=lambda e: (e["kind"], e["address"]))
+
+
+def cdn_pending_dns_only(ws: Workspace, zone_id: str) -> list[dict]:
+    """What the zone page offers: this zone's DNS-only A/AAAA targets that are not user assets yet (declined ones included)."""
+    return [t for t in cdn_candidate_hosts(ws, zone_id=zone_id, include_declined=True) if not t["origin"]]
+
+
 def asset_detail(ws: Workspace, aid: str) -> dict:
     r = ws.one("SELECT * FROM assets WHERE id=?", (aid,))
     if not r:
@@ -467,7 +544,8 @@ def asset_detail(ws: Workspace, aid: str) -> dict:
             "children": [dict(c) for c in ws.q("SELECT id, name, type, cov_status coverage FROM assets WHERE parent_id=? AND archived=0 ORDER BY name", (aid,))],
             "needs": [{"text": t, "to": k} for t, k in NEEDS.get(r["type"], [])] if r["cov_status"] in ("not_assessed", "unknown") and not json.loads(r["source_ids_json"] or "[]") or (r["declared"] and r["type"] in NEEDS) else [],
             "history": ws.events("asset", aid), "sources": [s for s in srcs if s],
-            "statement": "No findings does not mean secure or PQC-ready: check what was and was not assessed." if r["cov_status"] != "assessed" else "Every method required for this asset type succeeded; this still does not make it PQC-ready."}
+            "statement": "No findings does not mean secure or PQC-ready: check what was and was not assessed." if r["cov_status"] != "assessed" else "Every method required for this asset type succeeded; this still does not make it PQC-ready.",
+            **({"dns_only_pending": cdn_pending_dns_only(ws, aid)} if r["core_type"] == "cdn_zone" else {})}
 
 
 def asset_detail_min(ws: Workspace, aid: str) -> dict | None:
@@ -475,7 +553,9 @@ def asset_detail_min(ws: Workspace, aid: str) -> dict | None:
     if not r:
         return None
     d = dict(r)
-    d["ports"] = (json.loads(d.pop("attrs_json") or "{}").get("ports") or {}).get("v", "")
+    at = json.loads(d.pop("attrs_json") or "{}")
+    d["ports"] = (at.get("ports") or {}).get("v", "")
+    d["aliases"] = (at.get("aliases") or {}).get("v", "")       # hostnames sharing this address; sent as SNI when scanned
     return d
 
 

@@ -118,3 +118,50 @@ def test_cidr_expansion_and_wildcard_allowed_hosts(tmp_path, tls_servers):
     r = run_with(tmp_path, {"network": [{"cidr": "127.0.0.1/32", "ports": [tls_servers["classical"]], "protocol": "tls"}]},
                  auth={"active_scan": True, "authorized_by": "T", "allowed_networks": ["127.0.0.0/8"]}, collectors=["network"])
     assert r.findings
+
+
+def test_each_hostname_sent_as_sni_and_the_cap_is_reported(tmp_path, env):
+    """Several hostnames on one address: every one is sent as SNI (the certificate without the right SNI can be a
+    default one and would give wrong findings), bounded at a sensible cap, and the cap is said, not silent."""
+    import socket
+    import ssl
+    import threading
+
+    c = env["certs"]
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(c["rsa2048"]), str(c["rsa2048_key"]))
+    seen = []
+    ctx.sni_callback = lambda ss, name, ctxt: seen.append(name)   # records every SNI name the client sends
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    srv.settimeout(0.2)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except (socket.timeout, OSError):
+                continue
+            try:
+                conn.settimeout(3)
+                with ctx.wrap_socket(conn, server_side=True):
+                    pass
+            except Exception:  # noqa: BLE001  raw ClientHello probes may not complete a full handshake
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    names = [f"n{i}.example.org" for i in range(10)]
+    try:
+        r = run_with(tmp_path, {"network": [{"hosts": ["127.0.0.1"], "ports": [port], "protocol": "tls", "sni": {"127.0.0.1": names}}]},
+                     auth={"active_scan": True, "authorized_by": "T", "allowed_hosts": ["127.0.0.1"], "allowed_ports": [port]}, collectors=["network"])
+        rec = next(x for x in r.coverage if x["method"] == "net.tls_handshake")
+        assert "SNI hostnames capped" in rec["reason"] and "8 of 10" in rec["reason"]   # the cap shows up in coverage
+        assert set(names[:8]) <= set(seen)                       # every kept name was actually sent as SNI
+        assert not set(names[8:]) & set(seen)                   # past the cap, nothing is sent
+        assert status_of(r, f"127.0.0.1:{port}") == "assessed"
+    finally:
+        stop.set()
+        srv.close()

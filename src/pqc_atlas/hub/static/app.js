@@ -209,6 +209,12 @@ function fieldInput(f) {
   return h("input", { type: f.secret ? "password" : "text", autocomplete: "off", value: f.default || "", placeholder: f.help || "" });
 }
 const fieldRow = (f, i) => [h("label", {}, f.label, f.required === false ? h("small", {}, " (optional)") : null), i, f.help && (f.default || (f.options || []).length) ? h("div", { class: "help" }, f.help) : null];
+function hostRows(hosts) {
+  const row = (x) => h("div", { class: "step" }, h("div", {}, h("b", {}, x.address), " ", badge(x.kind === "private" ? "internal" : x.kind === "public" ? "external" : "unknown", x.kind || "name"),
+    x.origin ? " " + badge("cdn", "origin") : null), x.hostnames && x.hostnames.length ? h("div", { class: "muted small" }, "hostnames: " + x.hostnames.join(", ")) : null);
+  if (hosts.length <= 8) return h("div", {}, hosts.map(row));
+  return h("details", {}, h("summary", {}, `${hosts.length} hosts`), h("div", {}, hosts.map(row)));   // collapsed when long, so the card stays readable
+}
 function promptCard(j) {
   const p = j.prompt, inputs = {};
   const save = h("input", { type: "checkbox", checked: true }), conf = h("input", { type: "checkbox" });
@@ -216,9 +222,14 @@ function promptCard(j) {
   const fields = p.fields.map((f) => { const i = fieldInput(f); inputs[f.name] = i; return fieldRow(f, i); });
   const collect = () => Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.value]));
   if (inputs.authorized_by && lastAuth) inputs.authorized_by.value = lastAuth;
-  return h("div", { class: "card", "data-prompt": p.id, style: "border-color:var(--acc)" }, h("h2", {}, p.title), p.error ? h("div", { class: "note err" }, p.error) : null, h("p", {}, p.why),
+  const head = [h("h2", {}, p.title), p.error ? h("div", { class: "note err" }, p.error) : null, h("p", {}, p.why), p.hosts ? hostRows(p.hosts) : null];
+  if (p.type === "choice") {
+    return h("div", { class: "card", "data-prompt": p.id, style: "border-color:var(--acc)" }, ...head,
+      h("div", { class: "row", style: "margin-top:10px" }, h("div", { class: "fix" }, (p.options || []).map((o, i) => h("button", { class: i === 0 ? "pri" : "", onclick: () => answer({ choice: o.id }) }, o.label)))));
+  }
+  return h("div", { class: "card", "data-prompt": p.id, style: "border-color:var(--acc)" }, ...head,
     p.targets ? h("p", { class: "small" }, h("b", {}, "Targets: "), p.targets) : null, fields,
-    p.type === "credentials" && p.no_store ? h("p", { class: "help" }, "These values are used once, in memory, and are not stored.") : p.type === "credentials" ? h("label", { class: "inl" }, save, "Store this encrypted so I don't ask again (you can replace or delete it in Connections)") : h("label", { class: "inl" }, conf, p.confirm_label),
+    p.type === "credentials" && p.no_store ? h("p", { class: "help" }, "These values are used once, in memory, and are not stored.") : p.type === "credentials" ? h("label", { class: "inl" }, save, "Store this encrypted so I don't ask again (you can replace or delete it in Connections)") : p.confirm_label ? h("label", { class: "inl" }, conf, p.confirm_label) : null,
     h("div", { class: "row", style: "margin-top:10px" }, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => answer({ values: collect(), save: save.checked, confirm: conf.checked }) }, "Continue"), " ", p.can_skip ? h("button", { onclick: () => answer({ skip: true }) }, "Skip this step") : null)));
 }
 
@@ -255,7 +266,7 @@ async function addView() {
 }
 
 function hostsTab(kind) {
-  const L = { ip: ["IP addresses", "One per line. Ranges such as 10.0.0.0/24 work too.", "192.0.2.10\n192.0.2.11:8443\n198.51.100.0/24"], domain: ["Domains", "One per line, for example example.com.", "example.com\napi.example.com"], ssh: ["SSH servers", "One host name or IP per line.", "192.0.2.10\nserver.example.com"] }[kind];
+  const L = { ip: ["IP addresses", "One per line. Ranges (10.0.0.0/24), host:port (172.16.0.5:8000) and URLs (https://172.16.0.5:8000/x) work too.", "192.0.2.10\n192.0.2.11:8443\n198.51.100.0/24"], domain: ["Domains", "One per line, for example example.com.", "example.com\napi.example.com"], ssh: ["SSH servers", "One host name or IP per line.", "192.0.2.10\nserver.example.com"] }[kind];
   const ta = h("textarea", { rows: 6, placeholder: L[2] }), ports = h("input", { type: "text", placeholder: kind === "ssh" ? "22" : "443, 8443", value: kind === "ssh" ? "22" : "" }), out = h("div", {});
   const sub = kind === "domain" ? h("input", { type: "checkbox" }) : null;
   const go1 = () => guard(async () => {
@@ -269,7 +280,7 @@ function hostsTab(kind) {
     }
     names = [...new Set(names)];
     if (!names.length) return toast("Enter at least one value", true);
-    const text = names.map((n) => (pp && !/:\d/.test(n.replace(/^https?:\/\//, "")) ? `${n}:${pp}` : n)).join("\n");
+    const text = names.map((n) => (pp && !/:\d/.test(n) && !/^https?:\/\//i.test(n) ? `${n}:${pp}` : n)).join("\n");   // URLs and explicit ports are left alone: the backend reads the port from the text
     const r = await api("/api/assets/bulk-text", { method: "POST", json: { text } });
     out.replaceChildren(h("div", { class: "note ok" }, `Added ${r.result.declared} new (${r.result.already_known} already known). `, h("a", { href: "#/inventory" }, "Go to Assets"), kind === "ssh" ? " and choose Assess, with SSH ticked, to log in." : " to assess them."),
       notes.length ? h("div", { class: "note" }, notes.join(" · "), sub ? h("div", { class: "help" }, "Subdomains come from public certificate logs, so only names that ever had a logged certificate appear. The list is never complete.") : null) : null);
@@ -371,6 +382,9 @@ async function assetView(id) {
   const fields = a.fields.map((fv) => { const inp = h("input", { type: "text", value: fv.value == null ? "" : typeof fv.value === "object" ? JSON.stringify(fv.value) : fv.value }); const setf = (state) => guard(async () => { await api("/api/assets/" + enc(id), { method: "PATCH", json: { fields: { [fv.name]: { value: state === "not_applicable" ? null : inp.value, state } } } }); toast("Saved"); reload(); }); return { cells: [fv.label || cap(fv.name), badge(fv.state), inp, h("span", { class: "noprint" }, h("button", { class: "lnk", onclick: () => setf("confirmed") }, "Confirm"), h("button", { class: "lnk", onclick: () => setf("not_applicable") }, "Not applicable"))] }; });
   page(a.name, `${cap(a.type)} · ${a.class_state === "confirmed" ? "type confirmed" : "type inferred"}${a.class_reason ? " (" + a.class_reason + ")" : ""}`, h("div", { class: "fix" }, SCANNABLE.has(a.type) ? h("button", { class: "pri", onclick: () => assessDialog([a]) }, "Assess…") : null, h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${a.name}${a.children?.length ? " and its " + a.children.length + " sub-items" : ""}, with their findings? This cannot be undone.`)) return; await api("/api/assets/" + enc(id), { method: "DELETE" }); toast("Deleted"); go("#/inventory"); }) }, "Delete")),
     h("p", {}, h("a", { href: "#/inventory" }, "← Assets")), needsCard(a.needs),
+    a.dns_only_pending && a.dns_only_pending.length ? h("div", { class: "card" }, h("h2", {}, "Hosts behind this zone that are not assets yet"),
+      h("p", { class: "muted" }, `${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} that ${a.dns_only_pending.length === 1 ? "is" : "are"} not behind the CDN. Private addresses are normal scan targets when this machine can route to them (for example over a VPN).`),
+      h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api(`/api/assets/${enc(id)}/add-dns-only`, { method: "POST", json: {} }); toast(`Added ${r.added} asset${r.added === 1 ? "" : "s"}` + (r.ports ? ` with ports ${r.ports}` : "")); reload(); }) }, `Add the ${a.dns_only_pending.length} DNS-only host${a.dns_only_pending.length === 1 ? "" : "s"} as assets`))) : null,
     h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("div", {}, "Coverage ", badge(a.coverage_status)), h("div", {}, `${open.length} open finding${open.length === 1 ? "" : "s"}`), h("div", {}, "Last assessed ", fmtT(a.last_assessed))), h("p", { class: "muted", style: "margin-bottom:0" }, a.statement)),
     fixes.length ? h("div", { class: "card" }, h("h2", {}, "To check more of this asset"), fixes.map((r) => h("div", { class: "step" }, h("div", {}, r.text), r.act === "route" ? h("button", { onclick: () => go(r.to) }, "Go") : r.act === "assess" ? h("button", { onclick: () => assessDialog([a]) }, "Assess…") : null))) : null,
     a.children?.length ? h("details", {}, h("summary", {}, `Ports and sub-items (${a.children.length})`), h("div", {}, table(["Name", "Type", "Coverage"], a.children.map((c) => ({ id: c.id, cells: [c.name, cap(c.type), badge(c.coverage)] })), (r) => go("#/asset/" + enc(r.id))))) : null,

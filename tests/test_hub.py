@@ -73,7 +73,9 @@ def test_host_list_csv_and_unknown_file(ws):
     p, r = up(ws, "hosts.txt", b"example.com\nwww.example.com\n10.1.2.3\n192.0.2.0/24\nhttps://api.example.net/v1\n")
     assert r["result"]["declared"] == 5
     a = S.list_assets(ws, children=True)["items"]
-    assert {x["type"] for x in a} >= {"domain", "subdomain", "ip_address", "ip_range", "endpoint"}
+    assert {x["type"] for x in a} >= {"domain", "subdomain", "ip_address", "ip_range"}
+    # a URL with a path is its host (with the explicit port), not a separate endpoint asset: TLS is assessed per host:port
+    assert any(x["name"] == "api.example.net" and x["type"] == "subdomain" for x in a)
     assert all(x["coverage"] == "not_assessed" and x["declared"] for x in a)          # declared never looks assessed
     up(ws, "assets.csv", b"name,type,owner\nfw1.corp,firewall,net\ndb1,database,dba\n")
     assert {x["type"] for x in S.list_assets(ws, children=True)["items"]} >= {"firewall", "database"}
@@ -289,3 +291,62 @@ def test_exports_have_no_secret_and_csv_injection_guard(app_server):
     for n in ("inventory.csv", "findings.csv", "coverage.csv", "state.json", "cbom.json", "sarif.json"):
         assert call(base, "/api/export/" + n)[0] == 200
     assert b",=cmd" not in call(base, "/api/export/inventory.csv")[1]
+
+
+from urllib.parse import quote as _enc
+enc = lambda s: _enc(str(s))  # noqa: E731
+
+
+# ---------------------------------------------------------------------------------------------- CDN-discovered hosts
+CF_DOC = {"format": "pqc-atlas-cdn/1", "provider": "cloudflare", "zones": [{"name": "example.org", "status": "active",
+          "settings": {"ssl": "full", "min_tls_version": "1.2"}, "certificates": [], "edge_to_origin": "https_unverified", "records": [
+              {"type": "A", "name": "a.example.org", "content": "10.0.0.9", "proxied": False},
+              {"type": "A", "name": "b.example.org", "content": "10.0.0.9", "proxied": False},
+              {"type": "A", "name": "c.example.org", "content": "10.0.0.9", "proxied": False},
+              {"type": "A", "name": "pub.example.org", "content": "93.184.216.34", "proxied": False},
+              {"type": "A", "name": "www.example.org", "content": "198.51.100.7", "proxied": True}]}]}
+
+
+def test_cdn_upload_asks_about_dns_only_hosts_decline_then_zone_button(app_server):
+    """Upload -> confirm spawns the adopt job; declining keeps the gaps and the zone page button adds them."""
+    import time as _t
+    base, *_ = app_server
+
+    def wait_prompt(jid):
+        for _ in range(200):
+            j = json.loads(call(base, f"/api/jobs/{jid}")[1])
+            if j.get("prompt"):
+                return j["prompt"]
+            _t.sleep(0.05)
+        raise AssertionError("job never asked")
+
+    s, b = call(base, "/api/upload", "POST", json.dumps(CF_DOC).encode(), headers={"X-Filename": "cf.json"})
+    assert s == 200
+    pid = json.loads(b)["id"]
+    s, b = call(base, f"/api/proposals/{pid}/confirm", "POST", {"choice": "cdn_native"})
+    assert s == 200
+    r = json.loads(b)
+    tg = r["result"]["cdn_targets"]
+    assert len(tg) == 3 and {"private", "public"} == {t["kind"] for t in tg}       # private AND public both offered
+    assert r["job_id"]                                                              # the question runs right away
+    p = wait_prompt(r["job_id"])
+    assert p["type"] == "choice" and p["options"][0]["id"] == "add"
+    assert len(p["hosts"]) == 3 and any(len(h["hostnames"]) == 3 for h in p["hosts"])   # 3 names on 10.0.0.9 shown
+    assert call(base, f"/api/jobs/{r['job_id']}/answer", "POST", {"prompt_id": p["id"], "choice": "no"})[0] == 200
+    for _ in range(200):
+        if json.loads(call(base, f"/api/jobs/{r['job_id']}")[1])["status"] == "done":
+            break
+        _t.sleep(0.05)
+    assert not [a for a in json.loads(call(base, "/api/assets")[1])["items"] if a["name"] in ("10.0.0.9", "93.184.216.34")]
+    # a re-import does not ask again (declined is remembered)
+    s, b = call(base, "/api/upload", "POST", json.dumps(CF_DOC).encode(), headers={"X-Filename": "cf2.json"})
+    r2 = json.loads(call(base, f"/api/proposals/{json.loads(b)['id']}/confirm", "POST", {"choice": "cdn_native"})[1])
+    assert not r2["result"]["cdn_targets"] and "job_id" not in r2
+    # the zone page offers them, and the button adds them
+    zone = next(a for a in json.loads(call(base, "/api/assets")[1])["items"] if a["type"] == "cdn_zone")
+    z = json.loads(call(base, f"/api/assets/{enc(zone['id'])}")[1])
+    assert len(z["dns_only_pending"]) == 2
+    s, b = call(base, f"/api/assets/{enc(zone['id'])}/add-dns-only", "POST", {})
+    assert s == 200 and json.loads(b)["added"] == 2
+    nine = next(a for a in json.loads(call(base, "/api/assets")[1])["items"] if a["name"] == "10.0.0.9")
+    assert nine["ports"] == "443" and nine["exposure"] == "internal"

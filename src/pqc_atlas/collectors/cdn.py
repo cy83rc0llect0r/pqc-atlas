@@ -21,6 +21,16 @@ EDGE_LIMIT = "the provider API reports edge CONFIGURATION; the TLS version/group
 MODES = ("http", "https_unverified", "https_verified", "https_unvalidatable", "unknown")
 
 
+def _addr_kind(v) -> str:
+    """'private' for RFC1918/loopback/link-local/ULA addresses, 'public' for other IPs, '' when it is not an IP literal."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(str(v or "").strip())
+    except ValueError:
+        return ""
+    return "private" if (ip.is_private or ip.is_loopback or ip.is_link_local) else "public"
+
+
 def _tlsver(v) -> str | None:
     m = re.fullmatch(r"(?i)(?:tls)?v?1[-._]?([0-3])", str(v).strip())
     return f"TLSv1.{m.group(1)}" if m else None
@@ -162,6 +172,12 @@ def analyze(ctx: Ctx, data: dict, source: str):
             ha = ctx.add_asset(make_asset("cdn_hostname", host, zone.id, hostname=host, proxied=True, record_type=r.get("type"), origin=content or None), "cdn.edge_config")
             ha.parent_id, ha.exposure, ha.exposure_basis = zone.id, "external", "proxied through CDN edge"
             ha.context["wtype"] = "cdn_hostname"
+            own_mode = r.get("edge_to_origin") if r.get("edge_to_origin") in MODES else zmode
+            ctx.cov.record(ha.id, "cdn.edge_config", "partial", f"edge TLS policy is read for the whole zone {dom} (minimum TLS version, SSL mode, ciphers); no per-hostname override was read" if not z.get("hostname_settings") else f"edge TLS policy read for zone {dom} and its per-hostname overrides", plane="edge")
+            ctx.cov.record(ha.id, "cdn.origin_tls", "not_attempted", f"origin {content or '(unknown)'} not probed: assessing it needs an authorised active scan of that address", plane="origin")
+            ha.context["visibility_gaps"] = [
+                {"scope": host, "gap": "origin-side TLS not assessed", "impact": f"traffic from the CDN to the origin ({content or 'address not exposed'}) is {'unencrypted' if own_mode == 'http' else 'encrypted' if own_mode.startswith('https') else 'of unknown encryption'}; what the origin accepts (versions, ciphers, certificate, post-quantum support) was not probed"},
+                {"scope": host, "gap": "edge certificate and cipher details may be missing", "impact": "see the zone page: the certificate served at the edge and the accepted cipher suites come from the zone, not from this hostname"}]
             if r.get("edge_to_origin") in MODES and r.get("edge_to_origin") != zmode:
                 leg(r["edge_to_origin"], host, f"records.{host}.edge_to_origin")
             if not content or HIDDEN_ORIGIN.search(content):
@@ -171,16 +187,34 @@ def analyze(ctx: Ctx, data: dict, source: str):
             if content not in origins:
                 oa = ctx.add_asset(make_asset("other", f"origin:{content}", None, role="cdn_origin", address=content), "cdn.origin_discovery")
                 oa.context["wtype"] = _origin_kind(content)
-                oa.exposure, oa.exposure_basis = ("unknown", "origin reachability from the internet is not known") if True else ("", "")
+                oa.exposure, oa.exposure_basis = "unknown", "origin reachability from this machine is not known"
                 ctx.cov.record(oa.id, "cdn.origin_probe", "not_attempted", "origin not probed: assessing it needs an authorised active scan of the origin address", plane="origin")
                 origins[content] = oa
             ha.context.setdefault("relations", []).append({"kind": "edge_to_origin", "to": origins[content].id})
             origins[content].context.setdefault("relations", []).append({"kind": "origin_of", "to": zone.id})
+        dns_sum = {"private": 0, "public": 0, "name": 0}
         for r in dns_only:
             host = r.get("name") or dom
+            tgt = str(r.get("content") or "")
+            kind = _addr_kind(tgt)
             ha = ctx.add_asset(make_asset("cdn_hostname", host, zone.id, hostname=host, proxied=False, record_type=r.get("type"), origin=r.get("content")), "cdn.edge_config")
             ha.parent_id, ha.context["wtype"] = zone.id, "cdn_hostname"
-            gaps.append({"scope": host, "gap": "DNS-only record: traffic does not pass through the CDN", "impact": "this hostname is served directly by its target (" + str(r.get("content")) + "); the edge TLS policy does not apply to it - assess it as a direct endpoint"})
+            dns_sum[kind or "name"] += 1
+            if kind == "private":
+                ha.exposure, ha.exposure_basis = "internal", f"DNS-only record pointing to the private address {tgt}"
+                why = f"{tgt} is a private address: reachable only if this machine can route to it (for example over a VPN), and from such a machine it is probed like any other target"
+            elif kind == "public":
+                ha.exposure, ha.exposure_basis = "external", f"DNS-only record pointing to the public address {tgt}"
+                why = f"{tgt} is a public address that is served directly. Add it under Assets > Add assets > IP and port to probe its TLS"
+            else:
+                why = f"the record points to {tgt or 'a name'}; assess that name as its own endpoint"
+            ctx.cov.record(ha.id, "cdn.edge_config", "unsupported", "DNS-only record: traffic does not pass through the CDN, so the zone's edge TLS policy does not apply to this hostname", plane="edge")
+            ctx.cov.record(ha.id, "net.tls_handshake", "not_attempted", why, plane="endpoint")
+            ha.context["visibility_gaps"] = [{"scope": host, "gap": "not behind the CDN (DNS-only)", "impact": why}]
+        if dns_only:                                       # one line on the zone instead of one row per hostname
+            bits = [f"{n} {lab}" for n, lab in ((dns_sum["private"], "point to private addresses"), (dns_sum["public"], "point to public addresses"), (dns_sum["name"], "point to other names")) if n]
+            gaps.append({"scope": dom, "gap": f"{len(dns_only)} DNS-only hostname(s) are not behind the CDN: " + ", ".join(bits),
+                         "impact": "the edge TLS policy does not apply to them. Each one is listed under this zone with its own explanation; private addresses are probed like any other target from a machine that can route to them (for example over a VPN)"})
         for ex in z.get("origins") or []:
             addr = str(ex.get("address") or ex.get("host") or "").strip()
             if addr and addr not in origins:

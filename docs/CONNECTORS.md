@@ -31,6 +31,7 @@ Live calls are HTTPS `GET`. The only `POST`s are provider RPCs that read data (A
 * Edge TLS policy findings (min version, TLS 1.3 off, cipher families, static-RSA suites = no forward secrecy). These are *configured*, not *negotiated*.
 * Edge-to-origin: `http` -> plaintext finding; `https_unverified` -> no origin validation finding; `unknown` -> gap. Cloudflare `off/flexible` = http, `full` = unverified, `strict` = verified.
 * Proxied records give origins (declared, unprobed assets). Tunnel targets (`cfargotunnel.com`) = origin not discoverable. DNS-only records = served directly, edge policy does not apply.
+* Hosts a zone reveals that are not assets yet (DNS-only targets and discovered origins, private **and** public, deduplicated by address) are offered right after a fetch or import: add them with a port list, or decline and add them later from the zone page. Private addresses are normal scan targets when this machine can route to them (for example over a VPN); each hostname that shares an address is sent as SNI when it is probed.
 * **A CDN zone is never "assessed" from the edge alone**: `cdn.origin_tls` is always an explicit gap; the origin must be probed (authorised) to assess it.
 
 ## Other importers

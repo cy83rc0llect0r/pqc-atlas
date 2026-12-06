@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 from ..engine import run_scan
-from ..model import Asset, make_asset, now_iso
+from ..model import Asset, make_asset, now_iso, stable_id
 from ..scope import scope_from_dict
 from . import classify as K
 from . import service as S
@@ -153,14 +153,19 @@ def items_from_hostlist(text: str) -> list[dict]:
         c = K.parse_target(l.split()[0]) if l.strip() and not l.strip().startswith("#") else None
         if not c:
             continue
-        wt, val, ports = c
-        it = by.setdefault(val, {"name": val, "wtype": wt, "attrs": {"value": val}, "reason": "inferred from the shape of the value", "_ports": set()})
+        wt, val, ports, note = c
+        it = by.setdefault(val, {"name": val, "wtype": wt, "attrs": {"value": val}, "reason": "inferred from the shape of the value", "_ports": set(), "_notes": []})
         it["_ports"].update(ports)
+        if note and note not in it["_notes"]:
+            it["_notes"].append(note)
     out = []
     for it in by.values():
         ps = sorted(it.pop("_ports"))
+        notes = it.pop("_notes")
         if ps:
             it["attrs"]["ports"] = ",".join(map(str, ps))
+        if notes:
+            it["attrs"]["note"] = "; ".join(notes)       # e.g. 'plain HTTP on port 80, no TLS': nothing to probe for TLS
         out.append(it)
     return out
 
@@ -243,6 +248,8 @@ def execute(ws: Workspace, pid: str, choice: str | None = None, wtype: str | Non
                 raise ValueError("The CDN export contains no zones, so there is nothing to assess. Nothing was imported.")
             res = _scan(ws, f"cdn:{fname}", {"cdn": [{"path": path}]}, src, "import", fname)
             ws.x("UPDATE assets SET archived=1 WHERE archived=0 AND name LIKE 'cdn:%.json' AND cov_status='assessment_failed'")   # leftovers of an earlier failed import
+            # hosts discovered behind the CDN that the user does not manage as assets yet (DNS-only private AND public, origins) -> the caller offers them
+            res["cdn_targets"] = S.cdn_candidate_hosts(ws)
         elif kind == "cloud_envelope":
             env = json.loads(Path(path).read_text("utf-8"))
             d = Path(ws.dir) / "staging" / f"{art['id']}-cloud"
@@ -306,10 +313,12 @@ def add_manual(ws: Workspace, name: str, wtype: str, attrs: dict | None = None, 
         raise ValueError("name is required")
     attrs = dict(attrs or {})
     pt = K.parse_target(name) if not wtype or wtype in ("domain", "subdomain", "ip_address", "server", "vm", "web_server", "service") else None
-    if pt and pt[0] != "endpoint" and pt[1] != name:                 # 'host:443,8443' -> host asset + ports
+    if pt and pt[0] != "endpoint" and pt[1] != name:                 # 'host:443,8443' / 'https://h.example:8443/x' -> host asset + ports
         name = pt[1]
         if pt[2]:
             attrs["ports"] = ",".join(map(str, sorted(set(pt[2]) | set(K.parse_ports(attrs.get("ports", ""))))))
+        if pt[3]:
+            attrs["note"] = pt[3]                                     # e.g. plain HTTP on port 80: no TLS to assess
     if attrs.get("ports"):
         attrs["ports"] = ",".join(map(str, K.parse_ports(attrs["ports"])))
     if not wtype:
@@ -334,6 +343,35 @@ def add_manual(ws: Workspace, name: str, wtype: str, attrs: dict | None = None, 
     ws.x("UPDATE assets SET owner=?, team=?, criticality=?, exposure=CASE WHEN ?='' THEN exposure ELSE ? END WHERE id=?", (owner, team, criticality, exposure, exposure, a.id))
     needs = [{"text": t, "to": k} for t, k in S.NEEDS.get(wtype, [])]
     return {"id": a.id, "type": wtype, "classification": state, "reason": reason, "needs": needs, "ports": attrs.get("ports", "")}
+
+
+def declare_cdn_hosts(ws: Workspace, targets: list[dict], ports: str) -> list[dict]:
+    """Create one DECLARED asset per address for hosts found behind a CDN zone (the user said yes): the hostnames that
+    share the address are kept as aliases (sent as SNI when it is scanned), the ports are stored on the asset, and the
+    source of every field is 'CDN zone <name>'. Private and public are treated alike: exposure is internal/private."""
+    out = []
+    by_zone: dict[str, list] = {}
+    for t in targets:
+        by_zone.setdefault(t.get("zone") or "?", []).append(t)
+    for zone, ts in sorted(by_zone.items()):
+        sid = "src-cdn-" + stable_id("cdn-zone", zone, length=12)
+        if not ws.one("SELECT 1 FROM sources WHERE id=?", (sid,)):
+            ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (sid, "cdn", f"CDN zone {zone}", now_iso()))
+        items = []
+        for t in ts:
+            ps = str(t.get("port") or "") or ",".join(str(p) for p in K.parse_ports(ports)) or "443"
+            al = ",".join(t.get("hostnames") or [])
+            attrs = {}
+            if ps:
+                attrs["ports"] = ps
+            if al:
+                attrs["aliases"] = al
+            items.append({"name": t["address"], "wtype": t.get("wtype") or ("ip_address" if t.get("kind") in ("private", "public") else "domain"),
+                          "attrs": attrs, "reason": f"discovered behind CDN zone {zone}; added on your confirmation",
+                          "exposure": {"private": "internal", "public": "external"}.get(t.get("kind"), "unknown")})
+        _declare(ws, items, sid, f"CDN zone {zone}")
+        out += [{"name": it["name"], "type": it["wtype"], "ports": it["attrs"].get("ports", ""), "aliases": it["attrs"].get("aliases", "")} for it in items]
+    return out
 
 
 def ingest_k8s(ws: Workspace, data: dict, source_id: str) -> dict:

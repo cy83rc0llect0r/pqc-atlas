@@ -121,13 +121,15 @@ def test_job_prompts_for_missing_key_saves_it_continues_and_asks_before_probing_
     wait(job, "waiting_input")
     assert job.prompt["error"] and job.prompt["id"] != pr["id"]
     assert job.answer(job.prompt["id"], {"values": {"token": "GOOD", "base_url": url}, "save": True})
-    wait(job, "waiting_input")                       # CDN gave an origin: asks before probing it
-    assert job.prompt["type"] == "authorize" and "10.0.0.5" in job.prompt["targets"]
-    assert job.answer(job.prompt["id"], {"skip": True})
+    wait(job, "waiting_input")                       # CDN gave an origin: asks whether to add it as an asset before probing it
+    pr = job.prompt
+    assert pr["type"] == "choice" and pr["options"][0]["id"] == "add" and "10.0.0.5" in json.dumps(pr["hosts"])
+    assert job.answer(pr["id"], {"choice": "no"})
     wait(job, "done")
     assert [s["status"] for s in job.steps] == ["done", "skipped"]
     origin = next(a for a in S.list_assets(ws, children=True)["items"] if a["name"] == "origin:10.0.0.5")
     assert origin["coverage"] == "not_assessed"        # declining leaves the gap, never a silent pass
+    assert ws.get_setting("cdn_declined_hosts") == ["10.0.0.5"]   # remembered, so the next refresh does not ask again
     assert len(Vault(ws).list()) == 1                  # the working key was stored (the rejected one was replaced, not piled up)
     srv.shutdown()
 
@@ -564,3 +566,189 @@ def test_forbidden_reply_becomes_a_short_message_with_the_missing_permission(ws,
     cp = next(u for u in z["unavailable"] if u["what"] == "certificate packs")["reason"]
     assert "Unauthorized to access requested resource" in cp and "SSL and Certificates" in cp and "{" not in cp
     srv.shutdown()
+
+
+def test_cdn_hostname_pages_explain_themselves_and_zone_groups_dns_only_gaps(ws):
+    from pqc_atlas.hub import ingest as I, service as S
+    doc = {"format": "pqc-atlas-cdn/1", "provider": "cloudflare", "zones": [{"name": "example.org", "status": "active", "settings": {"ssl": "full", "min_tls_version": "1.2"}, "certificates": [],
+           "records": [{"type": "A", "name": "internal.example.org", "content": "10.1.2.3", "proxied": False}, {"type": "A", "name": "pub.example.org", "content": "93.184.216.34", "proxied": False},
+                       {"type": "A", "name": "www.example.org", "content": "198.51.100.7", "proxied": True}], "edge_to_origin": "https_unverified"}]}
+    p = I.propose(ws, "cloudflare-x.json", json.dumps(doc).encode()); I.execute(ws, p["id"], p["chosen"])
+    def detail(n): return S.asset_detail(ws, ws.one("SELECT id FROM assets WHERE name=? AND archived=0", (n,))["id"])
+    d = detail("internal.example.org")
+    assert d["exposure"] == "internal" and d["coverage_records"] and "private address" in d["visibility_gaps"][0]["impact"]
+    assert "Add assets" in detail("pub.example.org")["visibility_gaps"][0]["impact"]
+    w = detail("www.example.org")
+    assert {c["method"] for c in w["coverage_records"]} >= {"cdn.edge_config", "cdn.origin_tls"} and w["visibility_gaps"]
+    z = detail("cloudflare:example.org")
+    assert sum("DNS-only" in g["gap"] for g in z["visibility_gaps"]) == 1
+
+
+# --------------------------------------------------------------- CDN-discovered hosts: private addresses as normal targets
+CDN_DNSONLY = {"format": "pqc-atlas-cdn/1", "provider": "cloudflare", "zones": [{"name": "example.org", "status": "active", "settings": {"ssl": "full", "min_tls_version": "1.2"},
+               "certificates": [], "edge_to_origin": "https_unverified", "records": [
+                   {"type": "A", "name": "a.example.org", "content": "10.0.0.7", "proxied": False},
+                   {"type": "A", "name": "b.example.org", "content": "10.0.0.7", "proxied": False},
+                   {"type": "A", "name": "c.example.org", "content": "10.0.0.7", "proxied": False},
+                   {"type": "A", "name": "d.example.org", "content": "10.0.0.8", "proxied": False},
+                   {"type": "A", "name": "pub.example.org", "content": "93.184.216.34", "proxied": False},
+                   {"type": "A", "name": "www.example.org", "content": "198.51.100.7", "proxied": True}]}]}
+
+
+def test_parse_target_accepts_urls_ipv6_brackets_and_plain_http():
+    from pqc_atlas.hub import classify as K
+    assert K.parse_target("https://172.16.0.5:8000") == ("ip_address", "172.16.0.5", [8000], "")
+    assert K.parse_target("https://host.internal:8443/path") == ("domain", "host.internal", [8443], "")
+    assert K.parse_target("172.16.0.5:8000") == ("ip_address", "172.16.0.5", [8000], "")
+    assert K.parse_target("host:8000") == ("server", "host", [8000], "")
+    assert K.parse_target("[fd00::1]:8443") == ("ip_address", "fd00::1", [8443], "")
+    assert K.parse_target("fd00::1") == ("ip_address", "fd00::1", [], "")
+    assert K.parse_target("10.0.0.7") == ("ip_address", "10.0.0.7", [], "")
+    assert K.parse_target("example.com:443,8443") == ("domain", "example.com", [443, 8443], "")
+    # http:// without a port: no TLS to assess, so a note instead of a silent 443 default
+    assert K.parse_target("http://172.16.0.5") == ("ip_address", "172.16.0.5", [80], "plain HTTP on port 80, no TLS")
+    assert K.parse_target("http://host.internal/x") == ("domain", "host.internal", [80], "plain HTTP on port 80, no TLS")
+    assert K.parse_target("http://host.internal:8080") == ("domain", "host.internal", [8080], "")   # explicit port: scan exactly it
+    assert K.parse_target("# comment") is None and K.parse_target("not_a host!") is None
+
+
+def test_scan_targets_reads_url_and_ipv6_forms_and_aliases():
+    t = J.scan_targets([{"name": "https://172.16.0.5:8000/x", "type": "ip_address", "ports": ""},
+                        {"name": "172.16.0.5:8000", "type": "ip_address", "ports": ""},
+                        {"name": "[fd00::1]:8443", "type": "ip_address", "ports": ""},
+                        {"name": "fd00::1", "type": "ip_address", "ports": "9443"},
+                        {"name": "origin:10.0.0.5", "type": "other", "ports": ""},
+                        {"name": "h.internal", "type": "server", "ports": "22", "aliases": "a.example.org, b.example.org"}])
+    assert t["hosts"] == ["10.0.0.5", "172.16.0.5", "fd00::1", "h.internal"]
+    assert t["ports"] == [22, 8000, 8443, 9443]
+    assert {(tuple(g["hosts"]), tuple(g["ports"])) for g in t["groups"]} == {(("10.0.0.5",), (443,)), (("172.16.0.5",), (8000,)), (("fd00::1",), (8443, 9443)), (("h.internal",), (22,))}
+    # hostnames that share an address are kept with it: each is sent as SNI when it is scanned (a hostname asset is its own first SNI name)
+    sni = [g for g in t["groups"] if g["hosts"] == ["h.internal"]][0]["sni"]
+    assert sni == {"h.internal": ["h.internal", "a.example.org", "b.example.org"]}
+
+
+def test_cdn_found_hosts_are_grouped_deduped_job_asks_and_yes_creates_assets(ws):
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "cf.json", json.dumps(CDN_DNSONLY).encode())
+    res = I.execute(ws, p["id"], p["chosen"])
+    tg = res["result"]["cdn_targets"]
+    # grouped and deduplicated by address: 3 names on 10.0.0.7 -> one entry; private AND public both offered
+    assert len([t for t in tg if t["kind"] == "private"]) == 3 and len([t for t in tg if t["kind"] == "public"]) == 1
+    by_addr = {t["address"]: t for t in tg}
+    assert sorted(by_addr["10.0.0.7"]["hostnames"]) == ["a.example.org", "b.example.org", "c.example.org"]
+    assert by_addr["198.51.100.7"]["origin"] and by_addr["93.184.216.34"]["origin"] is False
+    jobs = J.Jobs(ws, Vault(ws))
+    job = jobs.start_cdn_adopt()
+    wait(job, "waiting_input")
+    pr = job.prompt
+    assert pr["type"] == "choice" and pr["options"] == [{"id": "add", "label": "Add them"}, {"id": "no", "label": "Not now"}]
+    assert "private" in pr["why"] and "VPN" in pr["why"] and len(pr["hosts"]) == 4     # the card shows what "4 hosts" means
+    assert job.answer(pr["id"], {"choice": "add"})
+    wait(job, "waiting_input")                                     # ports question
+    assert job.prompt["type"] == "cdn_ports" and job.prompt["fields"][0]["default"] == "443"
+    assert job.answer(job.prompt["id"], {"values": {"ports": "443,8000"}})
+    wait(job, "waiting_input")                                     # scan now? (asked after the ports answer is stored)
+    assert ws.get_setting("cdn_scan_ports") == "443,8000"           # remembered: not asked again on the next refresh
+    assert job.answer(job.prompt["id"], {"choice": "no"})
+    wait(job, "done")
+    # one asset per address (not per hostname), all shared names kept as aliases, private stays internal
+    d7 = S.asset_detail(ws, ws.one("SELECT id FROM assets WHERE name='10.0.0.7'")["id"])
+    assert d7["type"] == "ip_address" and d7["exposure"] == "internal" and d7["ports"] == "443,8000"
+    aliases = next(f["value"] for f in d7["fields"] if f["name"] == "aliases")
+    assert sorted(aliases.split(",")) == ["a.example.org", "b.example.org", "c.example.org"]
+    assert next(f["src"] for f in d7["fields"] if f["name"] == "ports").startswith("CDN zone example.org")
+    d_pub = S.asset_detail(ws, ws.one("SELECT id FROM assets WHERE name='93.184.216.34'")["id"])
+    assert d_pub["exposure"] == "external" and d_pub["ports"] == "443,8000"
+    # a second import of the same zone does not ask again: everything is an asset the user manages now
+    p2 = I.propose(ws, "cf2.json", json.dumps(CDN_DNSONLY).encode())
+    assert not I.execute(ws, p2["id"], p2["chosen"])["result"]["cdn_targets"]
+    assert jobs.start_cdn_adopt() is None
+
+
+def test_declining_creates_no_assets_keeps_gaps_and_the_zone_page_can_add_them(ws):
+    from pqc_atlas.hub import ingest as I
+    p = I.propose(ws, "cf.json", json.dumps(CDN_DNSONLY).encode())
+    res = I.execute(ws, p["id"], p["chosen"])
+    assert len(res["result"]["cdn_targets"]) == 4
+    jobs = J.Jobs(ws, Vault(ws))
+    job = jobs.start_cdn_adopt()
+    wait(job, "waiting_input")
+    assert job.answer(job.prompt["id"], {"choice": "no"})
+    wait(job, "done")
+    assert [s["status"] for s in job.steps] == ["skipped"]
+    assert not ws.one("SELECT 1 FROM assets WHERE name IN ('10.0.0.7', '10.0.0.8', '93.184.216.34')")     # nothing was created
+    assert sorted(ws.get_setting("cdn_declined_hosts")) == ["10.0.0.7", "10.0.0.8", "198.51.100.7", "93.184.216.34"]
+    # the gaps stay: each DNS-only hostname still explains itself, and the zone still groups them
+    d = S.asset_detail(ws, ws.one("SELECT id FROM assets WHERE name='a.example.org'")["id"])
+    assert "private address" in d["visibility_gaps"][0]["impact"] and "VPN" in d["visibility_gaps"][0]["impact"]
+    zone = ws.one("SELECT id FROM assets WHERE core_type='cdn_zone'")["id"]
+    z = S.asset_detail(ws, zone)
+    assert any("DNS-only" in g["gap"] for g in z["visibility_gaps"])
+    assert len(z["dns_only_pending"]) == 3                                                     # declined ones included on the zone page
+    # a refresh does not re-ask for the declined hosts...
+    p2 = I.propose(ws, "cf2.json", json.dumps(CDN_DNSONLY).encode())
+    assert not I.execute(ws, p2["id"], p2["chosen"])["result"]["cdn_targets"]
+    # ...but the zone page button adds them, with the ports the user chose last time
+    added = I.declare_cdn_hosts(ws, z["dns_only_pending"], str(ws.get_setting("cdn_scan_ports", "") or "443"))
+    assert sorted(x["name"] for x in added) == ["10.0.0.7", "10.0.0.8", "93.184.216.34"]
+    d7 = S.asset_detail(ws, ws.one("SELECT id FROM assets WHERE name='10.0.0.7'")["id"])
+    assert d7["ports"] == "443" and d7["exposure"] == "internal"
+
+
+def test_url_with_path_gives_one_asset_with_exactly_that_port(ws):
+    from pqc_atlas.hub import ingest as I
+    items = I.items_from_hostlist("https://172.16.0.5:8000/x\n")
+    assert len(items) == 1 and items[0]["name"] == "172.16.0.5" and items[0]["attrs"]["ports"] == "8000"
+    I.add_manual(ws, "https://172.16.0.5:8000/x", "", {})
+    a = [x for x in S.list_assets(ws)["items"] if x["name"] == "172.16.0.5"]
+    assert len(a) == 1 and a[0]["ports"] == "8000"          # exactly one asset, with the port from the text
+    t = J.scan_targets([{"name": "172.16.0.5", "type": "ip_address", "ports": "8000"}])
+    assert t["groups"] == [{"hosts": ["172.16.0.5"], "ports": [8000]}]      # never also 443
+    I.add_manual(ws, "https://host.internal:8443/path", "", {})
+    assert ws.one("SELECT 1 FROM assets WHERE name='host.internal'") and "8443" in (ws.one("SELECT attrs_json FROM assets WHERE name='host.internal'")["attrs_json"] or "")
+    I.add_manual(ws, "[fd00::1]:8443", "", {})
+    row = ws.one("SELECT attrs_json FROM assets WHERE name='fd00::1'")
+    assert row and "8443" in (row["attrs_json"] or "")
+
+
+def test_plain_http_is_a_note_and_an_open_port_without_tls_is_not_a_failure(ws):
+    from pqc_atlas.hub import ingest as I
+
+    class PlainHTTP(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+    srv, _ = serve(PlainHTTP)
+    port = srv.server_address[1]
+    items = I.items_from_hostlist("http://172.16.0.5\n")
+    assert items[0]["attrs"]["note"] == "plain HTTP on port 80, no TLS" and items[0]["attrs"]["ports"] == "80"
+    # a port that answers but speaks no TLS: a coverage result, not a scan failure
+    t = J.scan_targets([{"name": "127.0.0.1", "type": "ip_address", "ports": str(port)}])
+    r = J.active_scan(ws, "TICKET-PLAINTXT", t["hosts"], t["cidrs"], [port])
+    ep = ws.one("SELECT id FROM assets WHERE core_type='network_endpoint' AND name=?", (f"127.0.0.1:{port}",))
+    assert ep
+    recs = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (ep["id"],))]
+    tls = [c for c in recs if c["method"] == "net.tls_handshake"]
+    assert tls and tls[0]["result"] == "unsupported" and "not TLS" in tls[0]["reason"]
+    assert not any(c["result"] == "failed" for c in recs), "a non-TLS port must not be a failed scan"
+    srv.shutdown()
+
+
+def test_sni_aliases_are_sent_when_probing_and_the_cap_is_said(ws, tls_servers):
+    port = tls_servers["classical"]
+    names = ", ".join(f"n{i}.example.org" for i in range(10))
+    t = J.scan_targets([{"name": "127.0.0.1", "type": "ip_address", "ports": str(port), "aliases": names}])
+    assert t["groups"][0]["sni"]["127.0.0.1"] == [f"n{i}.example.org" for i in range(10)]
+    J.active_scan(ws, "TICKET-SNI", t["hosts"], t["cidrs"], [port], groups=t["groups"])
+    ep = ws.one("SELECT id FROM assets WHERE core_type='network_endpoint' AND name=?", (f"127.0.0.1:{port}",))
+    rec = json.loads(next(x["rec_json"] for x in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (ep["id"],))
+                          if json.loads(x["rec_json"])["method"] == "net.tls_handshake"))
+    assert "SNI hostnames capped" in rec["reason"] and "8 of 10" in rec["reason"]      # the cap is said, not silent
+    # confirming private targets (127.0.0.1) shows in the audit log
+    assert any(json.loads(l)["action"] == "private_targets_confirmed" for l in (ws.dir / "audit.jsonl").read_text().splitlines() if l.strip())
+
+
+def test_old_private_reachability_wording_is_gone():
+    import inspect
+    from pqc_atlas.collectors import cdn as C
+    src = inspect.getsource(C)
+    assert "cannot be reached from the internet" not in src
+    assert "reachable only if this machine can route to it" in src

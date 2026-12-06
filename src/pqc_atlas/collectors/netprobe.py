@@ -149,6 +149,9 @@ def _sni(host: str) -> str | None:
         return host
 
 
+SNI_CAP = 8        # certificates are fetched once per hostname: cap the probing so one address with dozens of names stays bounded
+
+
 def ssl_certs(ctx: Ctx, host, port, proto, sni) -> tuple[list[bytes], dict]:
     """Retrieve certificate chain via the ssl module (works for TLS 1.3). Security level relaxed: we observe, not trust."""
     s = open_conn(ctx, host, port, proto)
@@ -186,11 +189,16 @@ def _group_algo(name: str) -> str:
     return D.TLS_GROUP_TO_ALGO.get(name, kb.UNKNOWN)
 
 
-def probe_tls(ctx: Ctx, ep, host: str, port: int, proto: str) -> dict:
-    """Run the probe suite. Returns a result dict used for observations & coverage."""
-    sni = _sni(host)
+def probe_tls(ctx: Ctx, ep, host: str, port: int, proto: str, snis: list[str] | None = None) -> dict:
+    """Run the probe suite. Returns a result dict used for observations & coverage.
+    `snis` are the hostnames that share this address: each is sent as SNI, because without the right SNI a server
+    may answer with a default certificate and give wrong findings. Capped at SNI_CAP; the cap is reported."""
+    names = [s.strip() for s in dict.fromkeys(snis or []) if s and s.strip()]
+    capped = (len(names), SNI_CAP) if len(names) > SNI_CAP else None
+    use = names[:SNI_CAP]
+    sni = use[0] if use else _sni(host)
     R: dict = {"versions": {}, "groups_supported": [], "negotiated": None, "tls12": None, "suites12": [], "suites13": [],
-               "certs": [], "cert_source": None, "errors": [], "probes": 0}
+               "certs": [], "cert_source": None, "errors": [], "probes": 0, "sni_names": use, "sni_certs": [], "sni_capped": capped}
 
     def run(hello, label):
         R["probes"] += 1
@@ -267,6 +275,15 @@ def probe_tls(ctx: Ctx, ep, host: str, port: int, proto: str) -> dict:
         R["errors"].append(f"ssl-module certificate retrieval: {e}")
     if not R["certs"] and R["tls12"] and R["tls12"].certificates:
         R["certs"], R["cert_source"] = R["tls12"].certificates, "tls12-flight"
+    # 6) certificates per hostname: same address, different SNI can serve a different (or default) certificate
+    for name in use[1:]:
+        try:
+            chain, _info = ssl_certs(ctx, host, port, proto, name)
+        except ProbeError as e:
+            R["errors"].append(f"certificate with SNI {name}: {e}")
+            continue
+        if chain:
+            R["sni_certs"].append({"sni": name, "chain": chain})
     return R
 
 
@@ -345,6 +362,12 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
         cert_observations(ctx, ep, der, f"{loc}#cert{i}", M, kind="confirmed_observed", usage="observed_in_use",
                           extra_attrs={"chain_position": i, "chain_source": R.get("cert_source"), "trust_tags": [] if i == 0 else []},
                           limitations=["certificate as presented by the server; trust-path validation not performed"])
+    # certificates fetched per hostname (same address, SNI selects the certificate actually served)
+    for sc in R.get("sni_certs", []):
+        for i, der in enumerate(sc["chain"][:10]):
+            cert_observations(ctx, ep, der, f"{loc} sni={sc['sni']}#cert{i}", M, kind="confirmed_observed", usage="observed_in_use",
+                              extra_attrs={"chain_position": i, "chain_source": "ssl-module", "sni": sc["sni"], "trust_tags": []},
+                              limitations=[f"certificate as presented for hostname {sc['sni']} (sent as SNI); trust-path validation not performed"])
     # TLS1.3 handshake signature is encrypted -> inferred from leaf key
     if chain and R["versions"].get("TLSv1.3"):
         from . import x509
@@ -583,7 +606,7 @@ def ssh_observations(ctx: Ctx, ep, R: dict, loc: str):
 
 # ---------------- collector entry ----------------------------------------------------------------
 
-def scan_endpoint(ctx: Ctx, host: str, port: int, proto: str):
+def scan_endpoint(ctx: Ctx, host: str, port: int, proto: str, snis: list[str] | None = None):
     loc = f"{host}:{port}"
     exposure, basis = classify_ip_exposure(host)
     ep = make_asset("network_endpoint", loc, None, host=host, port=port, protocol=proto)
@@ -610,16 +633,26 @@ def scan_endpoint(ctx: Ctx, host: str, port: int, proto: str):
             ssh_observations(ctx, ep, R, loc)
             ctx.cov.record(ep.id, "net.ssh_kexinit", "success", "KEXINIT parsed", plane="network", banner=R["banner"])
         else:
-            R = probe_tls(ctx, ep, host, port, proto)
-            if not R["versions"] or all(v is None for v in R["versions"].values()) and not R.get("negotiated"):
-                msg = "; ".join(R["errors"]) or "no TLS response"
-                ctx.cov.record(ep.id, "net.tls_handshake", "failed", msg, plane="network")
-                ctx.cov.record(ep.id, "net.pq_group_probe", "failed", msg, plane="network")
+            R = probe_tls(ctx, ep, host, port, proto, snis)
+            cap = R.get("sni_capped")
+            if not R["versions"] or (all(v is None for v in R["versions"].values()) and not R.get("negotiated")):
+                if any("no TLS response" in e for e in R["errors"]):
+                    # the port answers the connection but speaks no TLS: a coverage result, not a scan failure
+                    msg = "port answers the connection but not with TLS: recorded as 'not TLS', not as a failure (a filter that drops after connect would look the same)"
+                    ctx.cov.record(ep.id, "net.tls_handshake", "unsupported", msg, plane="network")
+                    ctx.cov.record(ep.id, "net.pq_group_probe", "unsupported", "not a TLS endpoint: no PQ groups to probe", plane="network")
+                else:
+                    msg = "; ".join(R["errors"]) or "no TLS response"
+                    ctx.cov.record(ep.id, "net.tls_handshake", "failed", msg, plane="network")
+                    ctx.cov.record(ep.id, "net.pq_group_probe", "failed", msg, plane="network")
             else:
                 tls_observations(ctx, ep, R, loc)
                 partial = bool(R["errors"]) and not R["certs"]
+                reason = "; ".join(R["errors"]) or "handshake probes completed"
+                if cap:
+                    reason += f"; SNI hostnames capped: certificates checked for {cap[1]} of {cap[0]} names on this address"
                 ctx.cov.record(ep.id, "net.tls_handshake", "partial" if partial else "success",
-                               "; ".join(R["errors"]) or "handshake probes completed", plane="network", probes=R["probes"], cert_source=R.get("cert_source"))
+                               reason, plane="network", probes=R["probes"], cert_source=R.get("cert_source"))
                 tls13 = R["versions"].get("TLSv1.3")
                 ctx.cov.record(ep.id, "net.pq_group_probe", "success" if tls13 is not None else "partial",
                                "PQ/hybrid group support probed via HelloRetryRequest" if tls13 else "TLS 1.3 not supported by server: PQ groups cannot be negotiated; probe not applicable",
@@ -653,6 +686,7 @@ def collect(ctx: Ctx):
     from concurrent.futures import ThreadPoolExecutor
     jobs = []
     for t in ctx.scope.targets.get("network", []):
+        snimap = t.get("sni") or {}
         for host in expand_hosts(ctx, t):
             for port in (t.get("ports") or [443]):
                 if not ctx.scope.in_shard(f"{host}:{port}"):
@@ -660,7 +694,7 @@ def collect(ctx: Ctx):
                 proto = t.get("protocol", "auto")
                 if proto == "auto":
                     proto = DEFAULT_PORT_PROTO.get(int(port), "tls")
-                jobs.append((host, int(port), proto))
+                jobs.append((host, int(port), proto, snimap.get(host) or []))
     def run(j):
         try:
             scan_endpoint(ctx, *j)

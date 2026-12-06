@@ -109,24 +109,37 @@ def parse_ports(v) -> list[int]:
     return sorted(out)
 
 
-def parse_target(tok: str) -> tuple[str, str, list[int]] | None:
-    """One pasted token -> (workspace type, host or value, ports). 'host:443,8443', 'https://host:8443' and 'host' all give the same host asset,
-    so a host is never re-added per port. A URL with a real path stays an endpoint asset."""
-    tok = tok.strip().strip(";")
+def parse_target(tok: str) -> tuple[str, str, list[int], str] | None:
+    """One pasted token -> (workspace type, host or value, ports, note). 'host:443,8443' and URLs such as
+    'https://h.example:8443/path' all give the same host asset (a host is never re-added per port; a URL path is
+    dropped because TLS is assessed per host:port). An explicit port is scanned exactly as given, never widened
+    with 443. 'http://' WITHOUT a port is recorded as plain HTTP on port 80 (a note, not a TLS target); bare IPv6
+    stays whole ('fd00::1'), bracketed forms may carry a port ('[fd00::1]:8443')."""
+    tok = tok.strip().strip(";,")
     if not tok or tok.startswith("#"):
         return None
-    m = re.match(r"^https?://([^/?#]+)(/[^?#]*)?(\?.*)?(#.*)?$", tok, re.I)
+    scheme = ""
+    m = re.match(r"^(https?)://([^/?#]+)", tok, re.I)
     if m:
-        if (m[2] or "/") != "/" or m[3]:
-            return "endpoint", tok, []
-        tok = m[1]
-    m = re.match(r"^(\[[0-9a-f:]+\]|[a-z0-9.*-]+):(\d{1,5}(?:,\d{1,5})*)$", tok, re.I)
-    if m:
-        c = classify_host_token(m[1].strip("[]"))
-        if c and c[0] != "endpoint":
-            return c[0], c[1], parse_ports(m[2])
-    c = classify_host_token(tok)
-    return (c[0], c[1], []) if c else None
+        scheme, tok = m[1].lower(), m[2]                       # any path/query/fragment after the host is dropped
+    host, ports = tok, []
+    b = re.fullmatch(r"\[([0-9a-f:]+)\](?::(\d{1,5}))?", tok, re.I)
+    if b:
+        host, ports = b[1], [int(b[2])] if b[2] else []
+    elif tok.count(":") == 1:
+        h, p = tok.split(":", 1)
+        if re.fullmatch(r"\d{1,5}(?:,\d{1,5})*", p):
+            host, ports = h, parse_ports(p)
+    c = classify_host_token(host)
+    if not c and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", host, re.I) and not host.startswith("*."):
+        c = ("server", host)                                   # single-label hostname ('host:8000') is still a target
+    if not c:
+        return None
+    note = ""
+    if scheme == "http" and not ports:                         # no port given: nothing to scan but port 80, and no TLS there
+        ports = [80]
+        note = "plain HTTP on port 80, no TLS"
+    return c[0], c[1], list(ports), note
 
 
 @recognizer

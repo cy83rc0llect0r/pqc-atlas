@@ -1,17 +1,19 @@
 """Assessment jobs: a background run that works through steps (authorised network probes, connector refreshes, origin probes, live Kubernetes) and can
-PAUSE to ask the user for something it needs - an API key, or authorisation to probe addresses it just discovered. The answer is stored (credentials go
-to the encrypted vault), the step is retried, and the run continues. Declining marks the step skipped and the asset stays a reported gap.
-Prompts carry field specs only, never values; job logs never contain secrets."""
+PAUSE to ask the user for something it needs - an API key, an authorisation to probe addresses it just discovered, or a decision about hosts found
+behind a CDN. The answer is stored (credentials go to the encrypted vault), the step is retried, and the run continues. Declining marks the step
+skipped and the asset stays a reported gap. Prompts carry field specs only, never values; job logs never contain secrets."""
 from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import secrets
 import shutil
 import threading
 import time
 from pathlib import Path
 
+from ..audit import AuditLog
 from ..engine import run_scan
 from ..model import now_iso
 from ..scope import ScopeError, scope_from_dict
@@ -35,35 +37,91 @@ def summary_line(r: dict) -> str:
     return f"{plural(r.get('assets', 0), 'asset')}, {plural(r.get('findings', 0), 'finding')}." + (f" {cov[0].upper() + cov[1:]}." if cov else "")
 
 
-SCANNABLE = {"domain", "subdomain", "ip_address", "ip_range", "endpoint", "server", "vm", "web_server", "load_balancer", "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "service"}
+SCANNABLE = S.SCANNABLE_TYPES
 PROMPT_TIMEOUT = 24 * 3600
 
 
+def _split_host(n: str) -> tuple[str, list[int]]:
+    """An asset name -> (host, [explicit ports]). Understands 'origin:' prefixes, 'scheme://', paths, 'host:port',
+    'host:443,8443' and '[IPv6]:port'; a bare IPv6 address stays whole."""
+    n = n.strip()
+    if n.lower().startswith("origin:"):
+        n = n[7:]
+    if "://" in n:
+        n = n.split("://", 1)[1]
+    n = n.split("/", 1)[0]
+    b = re.fullmatch(r"\[([0-9a-f:]+)\](?::(\d{1,5}))?", n, re.I)
+    if b:
+        return b[1], [int(b[2])] if b[2] else []
+    if n.count(":") == 1:
+        h, p = n.split(":", 1)
+        if re.fullmatch(r"\d{1,5}(?:,\d{1,5})*", p):
+            return h, [int(x) for x in p.split(",")]
+    return n, []
+
+
 def scan_targets(items: list[dict], default_ports: list | None = None) -> dict:
-    """assets -> {hosts, cidrs, ports, groups}. groups = [{hosts, ports}] so each host is probed on its own ports and never re-added per port.
-    A host with ports of its own is probed on exactly those. A host with none uses default_ports (what the user typed in the dialog), else 443. Wildcards are never expanded (they only authorise)."""
-    from .classify import parse_ports
-    hosts, cidrs, ports, per = [], [], set(), {}
+    """assets -> {hosts, cidrs, ports, groups, sni}. groups = [{hosts, ports, sni}] so each host is probed on its own
+    ports and never re-added per port; sni maps a host to the hostnames that share it (each is sent as SNI, because
+    without the right SNI a server may serve a default certificate). A host with ports of its own is probed on exactly
+    those (an explicit port is never widened with 443). A host with none uses default_ports (what the user typed in the
+    dialog), else 443. Wildcards are never expanded (they only authorise)."""
+    hosts, cidrs, ports, per, sni = [], [], set(), {}, {}
     for a in items:
         n = (a.get("name") or "").strip()
-        own = parse_ports(a.get("ports") or "")
+        own = K.parse_ports(a.get("ports") or "")
         if a.get("type") == "ip_range":
             cidrs.append(n)
             ports.update(own)
             continue
-        n = n.removeprefix("origin:").split("://", 1)[-1].split("/", 1)[0]
-        if n.count(":") == 1 and n.rsplit(":", 1)[1].isdigit():
-            n, p = n.rsplit(":", 1)
-            own = sorted(set(own) | {int(p)})
-        if n and not n.startswith("*."):
-            hosts.append(n)
-            per.setdefault(n, set()).update(own)
+        host, explicit = _split_host(n)
+        own = sorted(set(own) | set(explicit))
+        if host and not host.startswith("*."):
+            hosts.append(host)
+            per.setdefault(host, set()).update(own)
             ports.update(own)
+            aliases = [x.strip() for x in re.split(r"[,\s]+", str(a.get("aliases") or "")) if x.strip()]
+            if aliases:
+                try:
+                    ipaddress.ip_address(host.strip("[]"))
+                    names = aliases                        # an IP has no name of its own: the aliases are the SNI names
+                except ValueError:
+                    names = [host] + aliases              # a hostname asset is itself the first SNI name
+                lst = sni.setdefault(host, [])
+                for nm in names:
+                    if nm not in lst:
+                        lst.append(nm)
     groups: dict = {}
     for h, ps in per.items():
         groups.setdefault(tuple(sorted(ps or set(default_ports or [443]))), []).append(h)
-    return {"hosts": sorted(set(hosts)), "cidrs": sorted(set(cidrs)), "ports": sorted(ports),
-            "groups": [{"hosts": sorted(v), "ports": list(k)} for k, v in sorted(groups.items())]}
+    gs = []
+    for k, v in sorted(groups.items()):
+        g = {"hosts": sorted(v), "ports": list(k)}
+        s = {h: sni[h] for h in sorted(v) if h in sni}
+        if s:
+            g["sni"] = s
+        gs.append(g)
+    return {"hosts": sorted(set(hosts)), "cidrs": sorted(set(cidrs)), "ports": sorted(ports), "groups": gs}
+
+
+def _private_targets(hosts: list, cidrs: list) -> list[str]:
+    """Private addresses among the scan targets (they are normal targets here: through a VPN they route like public ones)."""
+    out = []
+    for h in hosts:
+        try:
+            ip = ipaddress.ip_address(str(h).strip("[]"))
+            if ip.is_private or ip.is_loopback or ip.is_link_local:
+                out.append(str(h))
+        except ValueError:
+            continue
+    for c in cidrs:
+        try:
+            net = ipaddress.ip_network(str(c), strict=False)
+            if net.is_private:
+                out.append(str(c))
+        except ValueError:
+            continue
+    return out
 
 
 def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, rate: int = 10, excluded: list | None = None, label: str = "", groups: list | None = None) -> dict:
@@ -71,10 +129,14 @@ def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, r
     proto = "auto"
     tg += [{"cidr": c, "ports": ports, "protocol": proto} for c in cidrs]
     if groups:
-        tg += [{"hosts": g["hosts"], "ports": g["ports"], "protocol": proto} for g in groups]
+        tg += [{"hosts": g["hosts"], "ports": g["ports"], "protocol": proto, **({"sni": g["sni"]} if g.get("sni") else {})} for g in groups]
         ports = sorted({*ports, *(p for g in groups for p in g["ports"])})
     elif hosts:
         tg.append({"hosts": hosts, "ports": ports, "protocol": proto})
+    priv = _private_targets(hosts, cidrs)
+    if priv:                                             # the user confirmed private targets: that confirmation belongs in the audit log
+        AuditLog(Path(ws.dir) / "audit.jsonl").log("private_targets_confirmed", targets=priv[:50], authorized_by=authorized_by,
+                                                  note="private addresses were offered and explicitly confirmed by the user; probing them needs a route from this machine (for example over a VPN)")
     sc = scope_from_dict({"run": {"name": "active-scan", "workers": 8, "timeout_seconds": 5, "retries": 1, "rate_limit_per_second": max(1, min(int(rate), 50))},
                           "authorization": {"active_scan": True, "authorized_by": authorized_by, "allowed_networks": cidrs, "allowed_hosts": hosts, "allowed_ports": ports, "excluded_hosts": excluded or []},
                           "targets": {"network": tg}}, Path(ws.dir))
@@ -391,23 +453,89 @@ class Jobs:
         detail = f"{n} item(s) via {data.get('requests', '?')} read-only request(s)" + (f"; {gaps} part(s) unavailable (see Coverage)" if gaps else "")
         self.ws.x("UPDATE sources SET last_run=?, last_status='ok', last_detail=? WHERE id=?", (now_iso(), detail, src))
         st["status"], st["detail"] = "done", detail
-        # CDN: origins were discovered but not probed -> ask whether to probe them now
+        # CDN: hosts were discovered behind the CDN -> offer to add them as assets (and scan them, authorised)
         if data.get("format") == "pqc-atlas-cdn/1":
-            origins = [r for r in self.ws.q("SELECT id,name,type FROM assets WHERE archived=0 AND name LIKE 'origin:%' AND cov_status='not_assessed'")]
-            if origins:
-                self._origins(job, origins)
+            cands = (res.get("result") or {}).get("cdn_targets") or []
+            if cands:
+                self._adopt_discovered(job, cands)
 
-    def _origins(self, job: Job, origins: list):
-        st = job.step(f"Probe {plural(len(origins), 'origin address', )} found behind the CDN")
-        addrs = [{"name": o["name"].split(":", 1)[1], "type": "ip_address" if all(ch in "0123456789.:abcdef" for ch in o["name"].split(":", 1)[1].lower()) else "domain"} for o in origins]
-        t = scan_targets(addrs)
-        by = self._authorize(job, "The CDN only shows the edge. To assess the origin side, these addresses must be probed directly.", None, t)
+    # --------------------------------------------------------------- hosts discovered behind a CDN (DNS-only private/public, origins)
+    def start_cdn_adopt(self) -> Job | None:
+        """Used after a CDN import that ran outside a job (upload -> confirm): a small background run that asks the
+        same question. Returns None when there is nothing to offer (everything is already an asset or was declined)."""
+        cands = S.cdn_candidate_hosts(self.ws)
+        if not cands:
+            return None
+        job = Job("CDN: hosts found behind the zone")
+        self.jobs[job.id] = job
+        threading.Thread(target=self._adopt_job, args=(job, cands), daemon=True).start()
+        return job
+
+    def _adopt_job(self, job: Job, cands: list):
+        try:
+            self._adopt_discovered(job, cands)
+            job.status = "done"
+            job.note("Finished.")
+        except Cancelled:
+            job.status = "cancelled"
+            for s in job.steps:
+                if s["status"] in ("pending", "running"):
+                    s["status"], s["detail"] = "cancelled", s["detail"] or "Stopped by you"
+        except Exception as e:  # noqa: BLE001
+            job.status = "failed"
+            job.note(f"Unexpected error: {type(e).__name__}")
+        finally:
+            job.finished = now_iso()
+            job.prompt = None
+            self._remember(job)
+
+    def _adopt_discovered(self, job: Job, targets: list):
+        """Ask once for all hosts found behind the CDN that are not assets yet (deduplicated by address, private and
+        public counted), then create one asset per address with the chosen ports and the shared hostnames as aliases."""
+        st = job.step(f"Offer {plural(len(targets), 'discovered host')} as assets")
+        priv = sum(1 for t in targets if t.get("kind") == "private")
+        pub = sum(1 for t in targets if t.get("kind") == "public")
+        byname = len(targets) - priv - pub
+        bits = ", ".join([f"{priv} private", f"{pub} public"] + ([f"{byname} by name"] if byname else []))
+        a = job.ask({"type": "choice", "title": f"Add {plural(len(targets), 'host')} as assets?",
+                     "why": f"I found {plural(len(targets), 'host')} that {'are' if len(targets) > 1 else 'is'} not behind the CDN ({bits}). "
+                            "Private addresses are normal scan targets as long as this machine can route to them (for example over a VPN).",
+                     "hosts": [{"address": t["address"], "kind": t["kind"], "hostnames": t["hostnames"], "origin": t["origin"], "zone": t["zone"]} for t in targets],
+                     "options": [{"id": "add", "label": "Add them"}, {"id": "no", "label": "Not now"}]})
+        if not a or a.get("choice") != "add":
+            cur = set(self.ws.get_setting("cdn_declined_hosts", [])) | {t["address"] for t in targets}
+            self.ws.set_setting("cdn_declined_hosts", sorted(cur))          # remember, so the next refresh does not ask again
+            st["status"], st["detail"] = "skipped", "Not added: they stay listed as gaps on the zone page, where you can add them later"
+            return
+        ports = str(self.ws.get_setting("cdn_scan_ports", "") or "").strip()
+        if not ports:                                                       # remembered from the last time: not asked again
+            a2 = job.ask({"type": "cdn_ports", "title": "Which ports should I scan on them?",
+                           "why": "One port list for all of them (you can change it later on each asset). Leave it at 443 if you are not sure.",
+                           "fields": [{"name": "ports", "label": "Ports", "secret": False, "required": True, "default": "443", "options": [], "help": "Comma separated, for example 443, 8000"}],
+                           "can_skip": False})
+            ports = ((a2 or {}).get("values") or {}).get("ports", "") if a2 else ""
+            ports = ",".join(str(p) for p in K.parse_ports(ports)) or "443"
+            self.ws.set_setting("cdn_scan_ports", ports)
+        added = I.declare_cdn_hosts(self.ws, targets, ports)
+        st["status"], st["detail"] = "done", f"Added {plural(len(added), 'asset')} with ports {ports}, tagged with their CDN zone"
+        a3 = job.ask({"type": "choice", "title": "Scan them now?",
+                      "why": "This sends TLS handshakes only: no logins, no application data. The next step still asks for your authorisation reference.",
+                      "options": [{"id": "yes", "label": "Scan now"}, {"id": "no", "label": "Not now"}]})
+        if not a3 or a3.get("choice") != "yes":
+            job.note("They stay 'not assessed' until you assess them.")
+            return
+        self._probe_new(job, added)
+
+    def _probe_new(self, job: Job, added: list):
+        st = job.step(f"Probe {plural(len(added), 'new asset')}")
+        t = scan_targets([{"name": x["name"], "type": x["type"], "ports": x["ports"], "aliases": x["aliases"]} for x in added])
+        by = self._authorize(job, "These targets came out of your CDN zone data. Probing sends TLS handshakes only (no logins, no application data).", None, t)
         if not by:
-            st["status"], st["detail"] = "skipped", "Origins not probed: the CDN zone stays partially assessed (origin side is a gap)"
+            st["status"], st["detail"] = "skipped", "Not authorised: they stay not assessed"
             return
         st["status"] = "running"
         try:
-            r = active_scan(self.ws, by, t["hosts"], t["cidrs"], [443], 5, None, "origin probe")
+            r = active_scan(self.ws, by, t["hosts"], t["cidrs"], t["ports"] or [443], 5, None, "cdn discovered hosts", t["groups"])
             st["status"], st["detail"] = "done", summary_line(r)
         except (ScopeError, ValueError) as e:
             st["status"], st["detail"] = "failed", str(e)

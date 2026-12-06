@@ -93,7 +93,7 @@ Then in the browser:
 
 1. **Assets → Add assets** — choose *IP and port*, *Domain*, *SSH* or *CDN*.
 2. **Assess** — pick what to probe. If you give no port, you are asked; with no answer, `443` is used. If you give ports, **only those** are probed.
-3. **Connections** — add a CDN account (ArvanCloud, Cloudflare, Sotoon) for what can't be seen from outside.
+3. **Connections** — add a CDN account (ArvanCloud, Cloudflare, Sotoon) for what can't be seen from outside. Hosts the zone reveals that are not assets yet (DNS-only and origin addresses, private ones too) are offered right away; private addresses are probed like any other target when this machine can route to them (for example over a VPN).
 4. **Findings → Roadmap → Reports** — triage, assign, export.
 
 Protect the credential vault with a passphrase that is never written to disk:
