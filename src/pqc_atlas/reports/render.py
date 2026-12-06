@@ -40,8 +40,8 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
     w("\n## 3. Risk report (Report C)\n")
     w(f"{K['timeline_statement']} HNDL planning horizon assumption: **{K['hndl_horizon_years_assumption']} years** (configurable). Dimensions are rated separately - there is no combined score ({K['methodology']}).\n")
     w("### Priority tiers by track\n" + _table(["Tier/track", "Findings"], [[k, v] for k, v in K["tier_counts"].items()]))
-    w("\n### Top findings\n" + _table(["Prio", "Track", "Asset", "Algorithm", "Purpose", "Usage", "Classical", "Quantum", "HNDL", "Exposure", "Readiness", "Evidence", "Conf."],
-                                     [[r["priority"], r["track"], r["asset_name"], r["algorithm"], r["purpose"], r["usage_state"], r["classical_risk"], r["quantum_risk"], r["hndl"], r["operational_exposure"], r["migration_readiness"], r["evidence_quality"], r["confidence"]] for r in K["top_findings"][:40]]))
+    w("\n### Top findings\n" + _table(["Prio", "Track", "Asset", "Algorithm", "Purpose", "Usage", "Classical", "Quantum", "HNDL", "Exposure", "Readiness", "Evidence", "Conf.", "Caveats"],
+                                     [[r["priority"], r["track"], r["asset_name"], r["algorithm"], r["purpose"], r["usage_state"], r["classical_risk"], r["quantum_risk"], r["hndl"], r["operational_exposure"], r["migration_readiness"], r["evidence_quality"], r["confidence"], "; ".join(r.get("limitations") or [])] for r in K["top_findings"][:40]]))
     w("\n### Harvest-now-decrypt-later exposure (confidentiality mechanisms only)\n" + _table(["Asset", "Algorithm", "HNDL", "Exposure", "Usage", "Evidence"], [[r["asset_name"], r["algorithm"], r["hndl"], r["operational_exposure"], r["usage_state"], r["evidence_quality"]] for r in K["hndl_exposed"][:30]]))
     w("\n### By algorithm\n" + _table(["Algorithm", "Findings", "Assets", "Quantum class", "Highest priority"], [[r["algorithm"], r["findings"], r["assets"], r["quantum_class"], r["highest_priority"]] for r in K["by_algorithm"][:40]]))
     w("\n## 4. Coverage report (Report D)\n")
@@ -124,7 +124,7 @@ def html_report(run: RunResult, bundle: dict | None = None) -> str:
     inv = b["inventory"]
     opts = lambda key: "".join(f'<option>{html.escape(str(v))}</option>' for v in sorted({r[key] for r in inv}))
     slim = [{k: r[k] for k in ("priority", "asset_name", "asset_type", "asset_status", "algorithm", "purpose", "params", "pqc_state", "usage_state", "classical_risk", "quantum_risk", "hndl", "operational_exposure",
-                                 "migration_readiness", "evidence_quality", "confidence", "location", "title")} for r in inv]
+                               "migration_readiness", "evidence_quality", "confidence", "location", "title", "limitations")} for r in inv]
     data = json.dumps(slim).replace("</", "<\\/")
     return HTML_TMPL.format(title=f"PQC readiness - {html.escape(run.scope_name)}", run_id=html.escape(run.run_id), started=run.started, finished=run.finished, tool=html.escape(run.tool_version), kb=html.escape(run.kb_version),
                             prios=opts("priority"), states=opts("pqc_state"), usages=opts("usage_state"), astat=opts("asset_status"), md=html.escape(markdown(run, b, 60)), data=data)

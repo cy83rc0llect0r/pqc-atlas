@@ -140,10 +140,10 @@ class App:
     def export(self, name: str):
         run = S.current_run(self.ws, include_closed=False)
         if name == "findings.csv":
-            rows = [["finding_id", "asset", "asset_type", "priority", "track", "status", "owner", "team", "algorithm", "usage_state", "evidence_quality", "confidence", "title", "location", "first_seen", "last_seen"]]
+            rows = [["finding_id", "asset", "asset_type", "priority", "track", "status", "owner", "team", "algorithm", "usage_state", "evidence_quality", "confidence", "title", "location", "first_seen", "last_seen", "limitations"]]
             for f in S.list_findings(self.ws, include_closed=True, limit=2000)["items"]:
                 rows.append([f["id"], f["asset_name"], f["asset_type"], f.get("priority"), f.get("track"), f["status"], f.get("owner", ""), f.get("team", ""), f.get("algorithm"), f.get("usage_state"),
-                             f.get("evidence_quality"), f.get("confidence"), f.get("title"), f.get("location"), f.get("first_seen"), f.get("last_seen")])
+                             f.get("evidence_quality"), f.get("confidence"), f.get("title"), f.get("location"), f.get("first_seen"), f.get("last_seen"), "; ".join(f.get("limitations") or [])])
             return ("text/csv", _csv(rows))
         if name == "report.html":
             return ("text/html", PRINT.html_report(self.ws))

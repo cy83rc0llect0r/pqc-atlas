@@ -205,7 +205,7 @@ def risk_report(run: RunResult, top: int = 50) -> dict:
         "timeline_statement": "Cryptographically relevant quantum computer timelines are uncertain and are NOT asserted. The HNDL horizon is a configurable planning assumption, not a prediction.",
         "tier_counts": {f"{t}/{tr}": n for (t, tr), n in sorted(tiers.items())},
         "by_level": {d: dict(Counter(r[d] for r in rows)) for d in ("classical_risk", "quantum_risk", "hndl", "operational_exposure", "evidence_quality", "confidence")},
-        "top_findings": [{k: r[k] for k in ("finding_id", "priority", "track", "asset_name", "algorithm", "purpose", "usage_state", "classical_risk", "quantum_risk", "hndl", "operational_exposure", "migration_readiness", "evidence_quality", "confidence", "title", "location")} for r in rows[:top]],
+        "top_findings": [{k: r[k] for k in ("finding_id", "priority", "track", "asset_name", "algorithm", "purpose", "usage_state", "classical_risk", "quantum_risk", "hndl", "operational_exposure", "migration_readiness", "evidence_quality", "confidence", "title", "location", "limitations")} for r in rows[:top]],
         "hndl_exposed": [{k: r[k] for k in ("finding_id", "asset_name", "algorithm", "hndl", "operational_exposure", "usage_state", "evidence_quality", "title")} for r in hndl[:top]],
         "classical_hygiene_count": len(classical), "quantum_migration_count": len(quantum),
         "by_algorithm": alg_rows, "unresolved": [r for r in rows if r["status"] == "unresolved" or r["algorithm"] == "UNKNOWN"][:200],

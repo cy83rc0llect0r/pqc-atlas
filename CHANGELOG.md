@@ -15,6 +15,9 @@ All notable changes to this project are documented in this file. The format is b
 - Edge findings for HSTS disabled and for plain HTTP not being redirected to HTTPS (low severity), from the shared settings keys.
 - A 403 from Cloudflare now names the permission the failed endpoint needs (per endpoint, not a generic hint).
 
+### Added
+- Finding caveats (e.g. "handshake not completed (no decapsulation key)") now travel into every export: a `limitations` property in SARIF, a `limitations` column in findings.csv, a Caveats column in the report's Top-findings table, and a per-asset caveats note in the printable report.
+
 ### Fixed
 - ArvanCloud: record contents for TXT (`text`), SRV (`target`) and ANAME (`location`) value objects were dropped (became null); only A/AAAA/CNAME/NS/MX values were read. Record values are now read by the keys the published 4.0 OpenAPI spec documents.
 - ArvanCloud: the "0 domains" hint suggested a base URL that does not exist; it now names the alternative servers from the API's own specification.

@@ -190,3 +190,32 @@ def test_hybrid_finding_is_explained_and_never_empty(tmp_path, tls_servers):
     assert wf["why"] and "proof of what was checked" in wf["why"][0]
     assert wf["recommended"] and "assessed separately" in wf["recommended"][0]
     ws.close()
+
+
+def test_hybrid_caveats_reach_every_export(tmp_path, tls_servers):
+    """The hybrid finding's caveats ('handshake not completed', 'selection reflects this ClientHello')
+    must appear in SARIF, findings.csv, report.html and the printable report - additive columns only."""
+    import json
+    r = probe(tmp_path, tls_servers["hybrid"])
+    from pqc_atlas.reports.exports import sarif
+    from pqc_atlas.reports import render
+    sj = json.loads(sarif(r))
+    hy = next(x for x in sj["runs"][0]["results"] if "X25519MLKEM768" in json.dumps(x))
+    lims = json.dumps(hy["properties"]["limitations"])
+    assert "handshake not completed" in lims and "selection reflects this ClientHello" in lims
+    html = render.html_report(r)
+    assert "handshake not completed" in html and "selection reflects this ClientHello" in html
+    # hub-backed exports: findings.csv and the printable report
+    from pqc_atlas.hub import service as S
+    from pqc_atlas.hub.db import Workspace
+    from pqc_atlas.hub.vault import Vault
+    from pqc_atlas.hub.server import App
+    from pqc_atlas.hub.printable import html_report as printable
+    ws = Workspace(tmp_path / "ws")
+    S.ingest_run(ws, r, "src-t", "scan", "t")
+    app = App(ws, Vault(ws), "TOK")
+    _, csv_data = app.export("findings.csv")
+    assert "limitations" in csv_data.splitlines()[0] and "handshake not completed" in csv_data
+    p = printable(ws)
+    assert "handshake not completed" in p and "selection reflects this ClientHello" in p
+    ws.close()

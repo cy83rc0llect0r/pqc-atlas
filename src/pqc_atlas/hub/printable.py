@@ -105,7 +105,9 @@ def html_report(ws, title: str = "Cryptography readiness report") -> str:
             def count_span(x):
                 return f' <span class=n>({x["count"]} values)</span>' if x["count"] > 1 else ""
             rows = "".join(f'<tr><td class="p p-{E(str(x.get("priority")))}">{E(str(x.get("priority")))}</td><td>{E(x["title"])}{count_span(x)}</td><td>{E(str(x.get("status", "")).replace("_", " "))}</td></tr>' for x in merge(its))
-            body.append(f'<div class="card"><h4>{E(cname)}</h4><table><thead><tr><th>Priority</th><th>Finding</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table></div>')
+            caveats = sorted({l for x in its for l in (x.get("limitations") or [])})
+            note = f'<div class="note">Caveats: {E("; ".join(caveats))}</div>' if caveats else ""
+            body.append(f'<div class="card"><h4>{E(cname)}</h4><table><thead><tr><th>Priority</th><th>Finding</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table>{note}</div>')
         body.append("</section>")
     gaps = [a for a in cov["assets"] if a["status"] != "assessed"]
     gap_rows = "".join(f'<tr><td>{E(a["name"])}</td><td>{E(COV.get(a["status"], a["status"]))}</td><td>{E("; ".join(_missing(m) for m in (a.get("missing_methods") or [])[:3]) or "Nothing has been observed yet")}</td></tr>' for a in gaps)

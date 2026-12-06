@@ -92,6 +92,7 @@ def sarif(run: RunResult) -> str:
                "message": {"text": f"{r['title']} [{r['algorithm']}/{r['purpose']}; usage={r['usage_state']}; evidence={r['evidence_quality']}; confidence={r['confidence']}]"},
                "partialFingerprints": {"pqc_atlasFinding/v1": r["finding_id"]},
                "properties": {k: r[k] for k in ("classical_risk", "quantum_risk", "quantum_class", "hndl", "operational_exposure", "migration_readiness", "evidence_quality", "confidence", "business_criticality", "priority", "track", "usage_state", "asset_status")},
+               **({"properties": {"limitations": r["limitations"]}} if r.get("limitations") else {}),   # honest caveats travel with the finding into every export
                "logicalLocations": [{"name": r["asset_name"], "kind": r["asset_type"]}]}
         if m and ("/" in loc or "." in (m.group("path") or "")) and not loc.startswith(("k8s:", "tls:", "ssh:")) and " " not in (m.group("path") or ""):
             pl = {"artifactLocation": {"uri": m.group("path").replace("\\", "/")}}
