@@ -57,7 +57,17 @@ class App:
         self.ws, self.vault, self.token = ws, vault, token
         self.jobs = J.Jobs(ws, vault)
         S.rollup(ws)                                   # tidy results stored by earlier versions
-        self.lock = threading.Lock()
+        # Concurrency: a hub can be used by several people at once. There is deliberately NO global request
+        # lock: every write goes through the workspace's SQLite transaction (WAL, RLock-serialised), so
+        # concurrent writes are safe and never block reads. The only serialisations kept are the ones a
+        # resource genuinely needs: one refresh per stored connection at a time (connector runs), and one
+        # answer per open prompt (already enforced by the prompt id in jobs.py). Slow work never holds a
+        # lock another request needs - it runs in background jobs.
+        self.connector_runs = {}                       # credential id -> Lock: one run per connection at a time
+
+    def connector_lock(self, key: str) -> threading.Lock:
+        with threading.Lock():
+            return self.connector_runs.setdefault(key, threading.Lock())
 
     # -------------------------------------------------------------------------------------------------- routes
     def get(self, path: str, qs: dict):
@@ -432,19 +442,22 @@ class App:
         src = f"src-conn-{kind}"
         if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
             self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "connector", c.label, S.now_iso()))
-        try:
-            data = c.fetch(cfg)
-        except CN.ConnectorError as e:
-            self.ws.x("UPDATE sources SET last_run=?, last_status='failed', last_detail=? WHERE id=?", (S.now_iso(), str(e)[:300], src))
-            raise ApiError(502, f"{c.label}: {e}") from None
-        finally:
-            cfg.clear()
-        blob = json.dumps(data, indent=1).encode()
-        p = I.propose(self.ws, f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}.json", blob)
-        res = I.execute(self.ws, p["id"], "cdn_native")
-        n = len(data.get("zones", []))
-        self.ws.x("UPDATE sources SET last_run=?, last_status='ok', last_detail=? WHERE id=?", (S.now_iso(), f"{n} zone(s), {data.get('requests', '?')} read-only API request(s)", src))
-        return self._maybe_adopt({"zones": n, "api_requests": data.get("requests"), "result": res["result"], "credential_id": cid})
+        # one run per stored connection at a time (the only serialization kept: a provider API must not be
+        # hit twice concurrently with the same key); different connections run in parallel
+        with self.connector_lock(cid or f"adhoc:{kind}"):
+            try:
+                data = c.fetch(cfg)
+            except CN.ConnectorError as e:
+                self.ws.x("UPDATE sources SET last_run=?, last_status='failed', last_detail=? WHERE id=?", (S.now_iso(), str(e)[:300], src))
+                raise ApiError(502, f"{c.label}: {e}") from None
+            finally:
+                cfg.clear()
+            blob = json.dumps(data, indent=1).encode()
+            p = I.propose(self.ws, f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}.json", blob)
+            res = I.execute(self.ws, p["id"], "cdn_native")
+            n = len(data.get("zones", []))
+            self.ws.x("UPDATE sources SET last_run=?, last_status='ok', last_detail=? WHERE id=?", (S.now_iso(), f"{n} zone(s), {data.get('requests', '?')} read-only API request(s)", src))
+            return self._maybe_adopt({"zones": n, "api_requests": data.get("requests"), "result": res["result"], "credential_id": cid})
 
     def active_scan(self, b: dict):
         if not b.get("confirm_authorized"):
@@ -588,8 +601,9 @@ def make_handler(app: App, port_getter):
                         fn = path.rsplit("/", 1)[-1]
                         return self._send(200, r[1].encode(), r[0], {"Content-Disposition": f'attachment; filename="{fn}"'} if "report.html" not in fn else {})
                     return self._json(200, r)
-                with app.lock:
-                    r = {"POST": lambda: app.post(path, body, raw, self.headers), "PUT": lambda: app.put(path, body), "PATCH": lambda: app.patch(path, body), "DELETE": lambda: app.delete(path)}[method]()
+                # no global lock: writes serialise at the SQLite transaction level (WAL). Slow work runs in
+                # background jobs, so a request thread only ever does short DB work while holding nothing.
+                r = {"POST": lambda: app.post(path, body, raw, self.headers), "PUT": lambda: app.put(path, body), "PATCH": lambda: app.patch(path, body), "DELETE": lambda: app.delete(path)}[method]()
                 return self._json(200, r)
             except ApiError as e:
                 return self._json(e.code, {"error": e.msg})

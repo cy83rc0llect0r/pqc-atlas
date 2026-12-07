@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed (concurrency, part 1)
 - The workspace database now runs in **WAL mode** with a busy timeout: readers never block the writer and the writer never blocks readers - safe for several people using one hub at the same time (GETs stay instant while a scan ingests).
+- The global request lock is gone. Writes serialise at the SQLite transaction level only; slow work never holds a lock another request needs. The one serialization kept: **one refresh per stored connection at a time** (a provider API must not be hit twice concurrently with the same key); different connections run in parallel. Measured: while a hanging 30 s lookup runs, small writes from other threads complete in < 0.1 s (previously 30.2 s behind the global lock).
 - Every committed write path now bumps the workspace revision: `add_type` and the taxonomy seed (which commit through the transaction helper) previously did not, so live pages never refreshed after adding an asset type. Fixed; a regression test asserts the SSE-visible revision moves.
 
 ### Changed

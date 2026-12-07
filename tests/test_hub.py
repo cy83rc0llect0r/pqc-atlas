@@ -434,3 +434,33 @@ def test_pagination_is_ten_per_page_server_side(app_server):
     assert cov1["gaps_total"] == cov2["gaps_total"] == 23
     assert len(cov1["gaps"]) == 10 and len(cov2["gaps"]) == 10
     assert {g["asset"] for g in cov1["gaps"]} and not ({g["asset"] for g in cov1["gaps"]} & {g["asset"] for g in cov2["gaps"]})
+
+
+def test_concurrent_posts_do_not_block_behind_slow_work(app_server):
+    """The hub can be used by several people at once: while one slow operation runs (a hanging lookup),
+    small writes from other threads complete in well under a second and GETs stay fast. Regression: the
+    global request lock used to queue every POST behind the slow one (measured 30.2 s for a crt.sh timeout)."""
+    import threading, time
+    base, *_ = app_server
+    results = {}
+    # a hanging subdomain lookup: crt.sh with an unroutable domain inside the handler (up to its timeout)
+    t0 = time.time()
+    th = threading.Thread(target=lambda: results.update(slow=call(base, "/api/subdomains", "POST", {"domain": "slowtest.invalid"})))
+    th.start()
+    time.sleep(1.5)
+    # three concurrent small writes + a GET while the slow one is in flight
+    def small(i):
+        results[f"post{i}"] = (round(time.time() - t_start, 2), call(base, "/api/types", "POST", {"id": f"conc{i}", "label": "C"})[0])
+    t_start = time.time()
+    writers = [threading.Thread(target=small, args=(i,)) for i in range(3)]
+    for w in writers: w.start()
+    t_get0 = time.time()
+    s, _ = call(base, "/api/summary")
+    results["get"] = (s, round(time.time() - t_get0, 2))
+    for w in writers: w.join()
+    th.join()
+    for i in range(3):
+        assert results[f"post{i}"][1] == 200, "concurrent small writes must succeed"
+        assert results[f"post{i}"][0] < 1.0, f"small POST took {results[f'post{i}'][0]}s while slow work ran: lock contention returned"
+    assert results["get"][0] == 200 and results["get"][1] < 1.0, "GETs must stay fast"
+    assert results["slow"][0] in (200, 502), "the slow lookup completes (result depends on network reachability from the test machine)"
