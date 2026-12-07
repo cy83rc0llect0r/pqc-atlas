@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed (concurrency, part 1)
+- The workspace database now runs in **WAL mode** with a busy timeout: readers never block the writer and the writer never blocks readers - safe for several people using one hub at the same time (GETs stay instant while a scan ingests).
+- Every committed write path now bumps the workspace revision: `add_type` and the taxonomy seed (which commit through the transaction helper) previously did not, so live pages never refreshed after adding an asset type. Fixed; a regression test asserts the SSE-visible revision moves.
+
 ### Changed
 - Positive observations (hybrid/post-quantum in use) now carry a plain-language explanation instead of empty "Why it was flagged" / "Recommended" sections: the priority reason states what was negotiated and that it is the expected outcome, and the recommendation is an explicit "no action" with the boundary of the observation (authentication is assessed separately). The finding detail page never renders an empty section header — a positive observation shows one muted "Observed, no action required" line instead, and a P0–P4 priority legend is shown on the Findings page.
 

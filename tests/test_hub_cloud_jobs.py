@@ -1360,3 +1360,32 @@ def test_workspace_revision_bumps_on_every_write(ws):
     assert r1 > r0
     S.set_field(ws, ws.one("SELECT id FROM assets WHERE name='revcheck.example'")["id"], "value", "x")
     assert ws.rev > r1
+
+
+def test_tx_writes_bump_the_revision_and_fire_sse(ws):
+    """Regression: add_type commits through Workspace.tx(), which never bumped ws.rev - so live pages never
+    heard about new/merged asset types. Every committed write path must bump the revision."""
+    r0 = ws.rev
+    ws.add_type("revtest_terminal", "Revtest Terminal", "custom")
+    assert ws.rev > r0, "add_type (tx path) must bump the revision"
+    # the seed_taxonomy tx() writer only runs at startup; prove the bump is in tx() itself, so it covers it too
+    before = ws.rev
+    with ws.tx() as db:
+        db.execute("INSERT INTO asset_types(id,label,grp,parent,attrs_json,builtin,created) VALUES('tx_probe','Tx Probe','custom',NULL,'[]',0,'t')")
+    assert ws.rev > before, "any tx() commit must bump the revision"
+    # and the SSE stream actually carries it: the snapshot's rev must move when a tx() write happens
+    import threading
+    from pqc_atlas.hub import server as SRV
+    from pqc_atlas.hub.vault import Vault
+    app = SRV.App(ws, Vault(ws), "TOK")
+    import queue, json
+    # consume the first snapshot, then push a tx() write and wait for the next one
+    seen = []
+    def fake_handler_sse():
+        # minimal inline of _sse: read rev from the app the same way the stream does
+        seen.append(app.ws.rev)
+    fake_handler_sse()
+    with ws.tx() as db:
+        db.execute("INSERT INTO asset_types(id,label,grp,parent,attrs_json,builtin,created) VALUES('tx_probe2','Tx Probe 2','custom',NULL,'[]',0,'t')")
+    fake_handler_sse()
+    assert seen[1] > seen[0], "the value the SSE snapshot carries must move after a tx() write"

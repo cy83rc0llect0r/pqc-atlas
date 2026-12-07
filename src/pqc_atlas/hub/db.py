@@ -54,12 +54,18 @@ class Workspace:
         (self.dir / "artifacts").mkdir(exist_ok=True)
         (self.dir / "staging").mkdir(exist_ok=True)
         self._lock = threading.RLock()
+        self.rev = 0                 # bumped on every write: the UI's live pages refresh when it changes (pushed over SSE)
         self.db = sqlite3.connect(str(self.dir / "workspace.db"), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        # WAL: readers never block the writer and the writer never blocks readers - the concurrency the hub is
+        # built on (several tabs / users GET while a scan ingests). busy_timeout: a second writer waits instead of
+        # failing; the RLock already serialises our own threads, so in practice it never trips.
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=10000")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         with self._lock:
             self.db.executescript(SCHEMA)
         self.seed_taxonomy()
-        self.rev = 0                 # bumped on every write: the UI's live pages refresh when it changes (pushed over SSE)
 
     # -- low level ---------------------------------------------------------------------------------------------------
     def q(self, sql: str, args=()) -> list[dict]:
@@ -83,6 +89,7 @@ class Workspace:
             try:
                 yield self.db
                 self.db.commit()
+                self.rev += 1                 # every committed write bumps the revision: live pages refresh (SSE)
             except BaseException:
                 self.db.rollback()
                 raise
