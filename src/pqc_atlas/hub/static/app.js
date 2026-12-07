@@ -684,7 +684,7 @@ async function cdnRangesCard() {
   const draw = () => guard(async () => {
     const d = await api("/api/cdn-ranges");
     const row = (s) => h("div", { class: "step" }, h("div", {}, h("b", {}, s.provider), " ", badge("connected", s.list_kind), " ",
-      s.stale ? badge("not_assessed", `stale (${s.age_days} days)`) : (s.age_days != null ? h("span", { class: "muted small" }, `${s.age_days} days old`) : null),
+      s.stale ? badge("not_assessed", `stale (${s.age_days} days)`) : (s.age_days != null ? h("span", { class: "muted small" }, `${s.age_days} days old`) : null)),
       h("div", { class: "muted small" }, `${s.valid} range(s)` + ((s.invalid || 0) ? ` · ${s.invalid} invalid line(s) skipped` : "") +
         ((s.private_flagged || []).length ? ` · ${(s.private_flagged || []).length} private/reserved (accepted, flagged)` : "") + (s.url ? ` · ${s.url}` : "")),
       h("div", { class: "fix", style: "margin-top:4px" }, h("button", { class: "dng", onclick: () => guard(async () => { await api(`/api/cdn-ranges/${enc(s.provider)}/${s.list_kind}`, { method: "DELETE", json: {} }); toast("Removed"); draw(); }) }, "Remove")));
