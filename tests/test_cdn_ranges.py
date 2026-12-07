@@ -485,3 +485,52 @@ def test_attribution_anchor_is_not_inventory_but_its_detail_stays(tmp_path, tls_
         assert ws.one("SELECT status FROM findings WHERE id='f-legacy'")["status"] == "resolved"
     finally:
         ws.close()
+
+
+def test_llm_retry_route_and_per_asset_assess_data(tmp_path, tls_servers):
+    """The LLM report retry route re-runs the writer over the whole workspace (a failed step or a better report),
+    and the Assets rows expose what the per-row Assess/Re-assess button needs (scannable type + coverage)."""
+    from pqc_atlas.hub import jobs as J, service as S
+    from pqc_atlas.hub import llm as LLM
+    from pqc_atlas.hub import server as SRV
+    from pqc_atlas.hub.db import Workspace
+    from pqc_atlas.hub.vault import Vault
+    import json as _json
+    port = tls_servers["classical"]
+    ws = Workspace(tmp_path / "w")
+    app = SRV.App(ws, Vault(ws), "TOK")
+    try:
+        # per-row assess data: type is scannable, coverage distinguishes Assess from Re-assess
+        S.list_assets  # noqa: B018
+        from pqc_atlas.hub import ingest as I
+        I._declare(ws, [{"name": "h.example", "wtype": "domain", "attrs": {"ports": "443"}}], "src-manual", "t")
+        a = S.list_assets(ws)["items"][0]
+        assert a["type"] == "domain" and a["coverage"] == "not_assessed" and not a["cdn"]
+        # retry route: writer not configured -> a clean 400 naming the problem, no traceback
+        with pytest.raises(SRV.ApiError, match="report writer"):
+            app.post("/api/llm/retry", {}, None, {})
+        # configure a fake provider: the retry writes a fresh report over all assets and stores it
+        got = {}
+        import threading as _th
+        from http.server import BaseHTTPRequestHandler as _B, HTTPServer as _H
+        class FakeLLM(_B):
+            def log_message(self, *x): pass
+            def do_POST(self):
+                got["n"] = got.get("n", 0) + 1
+                self.rfile.read(int(self.headers["Content-Length"]))
+                b = _json.dumps({"content": [{"type": "text", "text": "Retry report text"}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        srv = _H(("127.0.0.1", 0), FakeLLM)
+        _th.Thread(target=srv.serve_forever, daemon=True).start()
+        ws.set_setting("llm", {"enabled": True, "provider": "openai", "model": "m1", "base_url": f"http://127.0.0.1:{srv.server_address[1]}", "auto": False})
+        v = Vault(ws); v.put("llm", "k", {"api_key": "SK"})
+        app.vault = v
+        r = app.post("/api/llm/retry", {}, None, {})
+        assert r["ok"] and r["report"]["text"] == "Retry report text" and r["report"]["scope"] == "all assets"
+        assert got["n"] == 1
+        assert LLM.reports(ws)[0]["text"] == "Retry report text"       # stored under Reports
+        r2 = app.post("/api/llm/retry", {}, None, {})                  # a retry of the retry: a NEW report
+        assert r2["ok"] and got["n"] == 2
+        srv.shutdown()
+    finally:
+        ws.close()

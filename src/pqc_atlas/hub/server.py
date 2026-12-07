@@ -232,6 +232,13 @@ class App:
             off = S._cdn_ranges_off(self.ws)
             S._set_cdn_ranges_off(self.ws, off - {S.norm_provider(m[1])})     # back to the bundled default / stored list
             return {"ok": True, "provider": S.norm_provider(m[1])}
+        m = re.fullmatch(r"/api/llm/retry", path)
+        if m:
+            # explicit user action: re-run the report writer over the whole workspace (a failed or a mediocre report)
+            try:
+                return {"ok": True, "report": LLM.generate(self.ws, self.vault, None, "all assets")}
+            except LLM.ConnectorError as e:
+                raise ApiError(400, str(e)) from None
         m = re.fullmatch(r"/api/connectors/([\w-]+)/run", path)
         if m:
             return self.run_connector(m[1], body)

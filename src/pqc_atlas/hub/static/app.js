@@ -87,6 +87,23 @@ const addBtn = () => h("button", { class: "pri", onclick: () => go("#/add") }, "
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat(9).filter((c) => c != null && c !== false));
 function modal(...content) { const m = $("#modal"); m.replaceChildren(h("div", { class: "modal", onclick: (e) => e.target.classList.contains("modal") && closeModal() }, h("div", { class: "card" }, ...content))); }
 const closeModal = () => $("#modal").replaceChildren();
+async function retryLLM(label) {
+  // a synchronous call that can take half a minute: show what is happening the whole time, then the outcome
+  const spin = h("span", { class: "dot", style: "display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--acc);animation:runpulse 1.6s ease-in-out infinite;margin-right:8px" });
+  const body = h("div", {}, h("p", { class: "muted" }, "The model gets counts, asset names and finding titles only. This usually takes 10-30 seconds."));
+  modal(h("h2", {}, label), h("p", {}, spin, "Sending the summary to the provider…"), body, h("p", { class: "help" }, "You can leave this open; nothing else is blocked."));
+  try {
+    const r = await api("/api/llm/retry", { method: "POST", json: {} });
+    modal(h("h2", {}, "Report written"), h("p", {}, `Written by ${r.report.model}. It is kept under Reports.`),
+      h("div", { class: "fix" }, h("button", { class: "pri", onclick: closeModal }, "Close"), " ", h("button", { onclick: () => { closeModal(); go("#/export"); } }, "Open in Reports")));
+    return r;
+  } catch (e) {
+    modal(h("h2", {}, "Could not write the report"), h("div", { class: "note err" }, String(e.message || e)),
+      h("p", { class: "help" }, "Check the provider settings (model, base URL, key) and try again."),
+      h("p", {}, h("button", { class: "pri", onclick: closeModal }, "Close")));
+    return null;
+  }
+}
 
 const NAV = [["", "Overview"], ["inventory", "Assets"], ["findings", "Findings"], ["coverage", "Coverage"], ["migration", "Roadmap"], ["connections", "Connections"], ["activity", "Activity"], ["export", "Reports"], ["settings", "Settings"]];
 // Sidebar icons: inline stroke SVGs (feather-style, 24x24 viewBox). Built with createElementNS only — no HTML-string APIs, CSP-safe.
@@ -172,10 +189,10 @@ function trackedDetails(key, id, open, summary, body, cls) {
 
 // ------------------------------------------------------------------------------------------------------------ shared widgets
 const SCANNABLE = new Set(["domain", "subdomain", "ip_address", "ip_range", "endpoint", "server", "vm", "web_server", "load_balancer", "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "service"]);
-function meters(obj, order, color) {
+function meters(obj, order, color, multi) {
   const keys = (order || Object.keys(obj)).filter((k) => obj[k]), mx = Math.max(1, ...keys.map((k) => obj[k]));
   if (!keys.length) return h("p", { class: "muted" }, "Nothing yet.");
-  return h("div", { class: "meters" }, keys.map((k) => h("div", { class: "meter" }, h("div", { class: "l" }, badge(k)), h("div", { class: "t" }, h("i", { style: `width:${(obj[k] / mx) * 100}%` })), h("div", { class: "v" }, obj[k]))));
+  return h("div", { class: multi ? "meters multi" : "meters" }, keys.map((k) => h("div", { class: "meter" }, h("div", { class: "l" }, badge(k)), h("div", { class: "t" }, h("i", { style: `width:${(obj[k] / mx) * 100}%` })), h("div", { class: "v" }, obj[k]))));
 }
 function table(head, rows, onclick, isSel) {
   return h("table", {}, h("thead", {}, h("tr", {}, head.map((x) => h("th", {}, x)))), h("tbody", {}, rows.length ? rows.map((r) => h("tr", { class: (onclick ? "click" : "") + (isSel && isSel(r) ? " on" : ""), onclick: onclick ? () => onclick(r) : null }, r.cells.map((c) => h("td", {}, c)))) : h("tr", {}, h("td", { colspan: head.length, class: "n" }, "Nothing here yet."))));
@@ -285,10 +302,11 @@ async function jobView(id) {
       h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("h2", { style: "margin:0" }, "Status: ", badge(j.status)), active ? h("div", { class: "fix" }, h("button", { onclick: () => guard(async () => { await api(`/api/jobs/${id}/cancel`, { method: "POST", json: {} }); }) }, "Cancel")) : null),
         j.progress ? [h("div", { class: "meter" }, h("div", { class: "l" }, badge("running", cap(j.progress.unit || "targets"))), h("div", { class: "t" }, h("i", { style: `width:${Math.min(100, Math.round(j.progress.done * 100 / Math.max(1, j.progress.total)))}%` })), h("div", { class: "v" }, `${j.progress.done}/${j.progress.total}`)),
           h("p", { class: "help", style: "margin:4px 0 10px" }, `${j.progress.done} of ${j.progress.total} ${j.progress.unit || "targets"}${j.progress.findings != null ? ` · ${j.progress.findings} finding(s) so far` : ""}. Results are ingested batch by batch, so Assets, Findings and Coverage update while it runs.`)] : null,
-        j.steps.map((s) => h("div", { class: "step" }, badge(s.status), h("div", {}, h("b", {}, s.label), s.detail ? h("div", { class: "muted small" }, s.detail) : null)))),
+        j.steps.map((s) => h("div", { class: "step" }, badge(s.status), h("div", {}, h("b", {}, s.label), s.detail ? h("div", { class: "muted small" }, s.detail) : null),
+          s.status === "failed" && /report/i.test(s.label) ? h("div", { class: "fix noprint", style: "margin-top:4px" }, h("button", { onclick: async () => { if (await retryLLM("Retrying the report")) fetchOnce(); } }, "Retry now")) : null))),
       ].filter(Boolean));
     rest.replaceChildren(...[
-      j.report ? h("div", { class: "card" }, h("h2", {}, "Plain-language report"), h("p", { class: "help" }, `Written by ${j.report.model} (${j.report.provider}). Sent: ${j.report.sent}. It rewrites the findings; it is not an assessment.`), md(j.report.text), h("p", {}, h("button", { onclick: () => navigator.clipboard.writeText(j.report.text).then(() => toast("Copied")) }, "Copy"))) : null,
+      j.report ? h("div", { class: "card" }, h("h2", {}, "Plain-language report"), h("p", { class: "help" }, `Written by ${j.report.model} (${j.report.provider}). Sent: ${j.report.sent}. It rewrites the findings; it is not an assessment.`), md(j.report.text), h("p", {}, h("button", { onclick: () => navigator.clipboard.writeText(j.report.text).then(() => toast("Copied")) }, "Copy"), " ", h("button", { onclick: async () => { if (await retryLLM("Rewriting the report")) fetchOnce(); } }, "Write a better one"))) : null,
       !active ? h("div", { class: "card" }, h("p", {}, j.status === "done" ? "Finished. Anything skipped or failed stays visible as a gap." : "Stopped."), h("a", { href: "#/inventory" }, "Assets"), " · ", h("a", { href: "#/findings" }, "Findings"), " · ", h("a", { href: "#/coverage" }, "Coverage")) : null].filter(Boolean));
     logCard.style.display = j.log.length ? "" : "none";   // in place: open state and selection are untouched
     logPre.textContent = j.log.join("\n");
@@ -502,9 +520,11 @@ async function inventoryView() {
     h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${picked.size} asset${picked.size > 1 ? "s" : ""}, their ports and findings? This cannot be undone.`)) return; const r = await api("/api/assets/bulk-delete", { method: "POST", json: { ids: [...picked.keys()] } }); toast(r.deleted + " deleted"); picked.clear(); load(); }) }, "Delete…"), h("button", { onclick: () => { picked.clear(); load(); } }, "Clear")) : "");
   const load = () => guard(async () => {
     const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, cdn: f.cdn.value, children: kids.checked ? "1" : "", limit: 10, offset })); last = d.items;
-    holder.replaceChildren(table([selAll, "Name", "Type", "Coverage", "Open findings", "Owner"], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }),
+    holder.replaceChildren(table([selAll, "Name", "Type", "Coverage", "Open findings", "Owner", ""], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }),
       h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null,
-        (a.cdn || []).map((p) => badge("cdn", "behind " + p))), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—"] })), (r) => go("#/asset/" + enc(r.id))),
+        (a.cdn || []).map((p) => badge("cdn", "behind " + p))), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—",
+      h("span", { class: "noprint" }, SCANNABLE.has(a.type) ? h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); assessDialog([a]); } },
+        a.coverage === "assessed" ? "Re-assess" : "Assess…") : null)] })), (r) => go("#/asset/" + enc(r.id))),
       pager(d.total, offset, 10, (o) => { offset = o; load(); }));
     selAll.checked = last.length > 0 && last.every((a) => picked.has(a.id));
     selAll.indeterminate = !selAll.checked && last.some((a) => picked.has(a.id));
@@ -815,7 +835,13 @@ async function reportsView() {
   const refresh = async () => {
     const reps = (await api("/api/llm")).reports || [];
     const byDay = new Map(); reps.forEach((r) => { const d = (r.generated || "").slice(0, 10); byDay.set(d, [...(byDay.get(d) || []), r]); });
-    fill(listHolder, reps.length ? [...byDay.entries()].map(([day, list]) => h("div", {}, h("h3", {}, day), list.map((r) => trackedDetails("report", r.generated, false, h("summary", {}, h("b", {}, `${(r.generated || "").slice(11, 16)} · ${r.scope || "All assets"}`), h("span", { class: "muted", style: "font-weight:400" }, `  ·  written by ${r.model}`)), h("div", {}, md(r.text), h("p", { class: "help" }, `Sent: ${r.sent}. It rewrites the findings; it is not an assessment.`), h("button", { onclick: () => navigator.clipboard.writeText(r.text).then(() => toast("Copied")) }, "Copy")))))) : h("p", { class: "muted" }, "None yet. Tick \"Write a plain-language report\" when you assess. Set up the provider in Settings."));
+    fill(listHolder,
+      reps.length ? [...byDay.entries()].map(([day, list]) => h("div", {}, h("h3", {}, day), list.map((r) => trackedDetails("report", r.generated, false,
+        h("summary", {}, h("b", {}, `${(r.generated || "").slice(11, 16)} · ${r.scope || "All assets"}`), h("span", { class: "muted", style: "font-weight:400" }, `  ·  written by ${r.model}`)),
+        h("div", {}, md(r.text), h("p", { class: "help" }, `Sent: ${r.sent}. It rewrites the findings; it is not an assessment.`),
+          h("div", { class: "fix" }, h("button", { onclick: () => navigator.clipboard.writeText(r.text).then(() => toast("Copied")) }, "Copy"), " ",
+            h("button", { onclick: async () => { if (await retryLLM("Rewriting the report")) await refresh(); } }, "Write a better one"))))))) : h("p", { class: "muted" }, "None yet. Tick \"Write a plain-language report\" when you assess, or write one now for all assets. Set up the provider in Settings."),
+      h("div", { class: "fix", style: "margin-top:8px" }, h("button", { onclick: async () => { if (await retryLLM("Writing a report for all assets")) await refresh(); } }, "Write a report now")));
   };
   page("Reports", "Built from the current state. Secrets are never included. A report written by a running assessment appears here on its own.", null,
     G.map(([t, l]) => h("div", { class: "card" }, h("h2", {}, t), l.map(([f, n]) => h("div", { class: "step" }, h("div", {}, n), h("a", { href: "/api/export/" + f, download: f }, "Download"))))),
