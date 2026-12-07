@@ -104,8 +104,7 @@ def html_report(ws, title: str = "Cryptography readiness report") -> str:
             # its braces on Python 3.11 (PEP 701 lifted that in 3.12 only).
             def count_span(x):
                 return f' <span class=n>({x["count"]} values)</span>' if x["count"] > 1 else ""
-            cdn_badges = lambda x: "".join(f' <span class="badge b-cdn">behind {E(p)}</span>' for p in (x.get("cdn") or []))
-            rows = "".join(f'<tr><td class="p p-{E(str(x.get("priority")))}">{E(str(x.get("priority")))}</td><td>{E(x["title"])}{count_span(x)}{cdn_badges(x)}</td><td>{E(str(x.get("status", "")).replace("_", " "))}</td></tr>' for x in merge(its))
+            rows = "".join(f'<tr><td class="p p-{E(str(x.get("priority")))}">{E(str(x.get("priority")))}</td><td>{E(x["title"])}{count_span(x)}</td><td>{E(str(x.get("status", "")).replace("_", " "))}</td></tr>' for x in merge(its))
             caveats = sorted({l for x in its for l in (x.get("limitations") or [])})
             note = f'<div class="note">Caveats: {E("; ".join(caveats))}</div>' if caveats else ""
             body.append(f'<div class="card"><h4>{E(cname)}</h4><table><thead><tr><th>Priority</th><th>Finding</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table>{note}</div>')
@@ -115,17 +114,11 @@ def html_report(ws, title: str = "Cryptography readiness report") -> str:
     cdn = S.cdn_fronted_findings(ws)
     cdn_html = ""
     if cdn:
-        # Built outside the row template on purpose: the row is a single-quoted f-string, so a nested
-        # f-string cannot contain a single quote inside its braces on Python 3.11 (PEP 701 lifted that in 3.12 only).
         cdn_rows = "".join(
-            f'<tr><td>{E(r["provider"])}</td><td>{len(r["endpoints"])}<br><span class="note">{E(", ".join(r["endpoints"][:8]) + (" ..." if len(r["endpoints"]) > 8 else ""))}</span></td>'
+            f'<tr><td>{E(r["provider"])}</td><td>{len(r["endpoints"])}<br><span class="note">{E(", ".join(e["name"] for e in r["endpoints"][:8]) + (" ..." if len(r["endpoints"]) > 8 else ""))}</span></td>'
             f'<td>{E(", ".join(r["matched_cidrs"][:6]) + (" ..." if len(r["matched_cidrs"]) > 6 else ""))}</td></tr>' for r in cdn)
-        cdn_html = (f'<h2>CDN-fronted endpoints</h2><p class="note">Attribution is inferred from the providers&rsquo; published IP ranges, not proof of proxying: '
-                    'the results for these endpoints describe the CDN edge, not the origin; each origin is a separate, unassessed target.</p>'
+        cdn_html = ('<h2>CDN-fronted endpoints</h2><p class="note">The TLS results for these endpoints describe the CDN edge, not the origin server behind it.</p>'
                     f'<table><thead><tr><th>Provider</th><th>Endpoints</th><th>Matched ranges</th></tr></thead><tbody>{cdn_rows}</tbody></table>')
-        cdn_html = (f'<h2>CDN-fronted endpoints</h2><p class="note">Attribution is inferred from the providers&rsquo; published IP ranges, not proof of proxying: '
-                    'the results for these endpoints describe the CDN edge, not the origin; each origin is a separate, unassessed target.</p>'
-                    f'<table><thead><tr><th>Provider</th><th>Endpoints</th><th>Matched ranges</th><th>Snapshot</th></tr></thead><tbody>{cdn_rows}</tbody></table>')
     llm = (f'<h2>Plain-language summary</h2><p class="note">Written by {E(reps[0]["model"])} on {E(reps[0]["generated"][:10])}. It rewrites the findings below; it is not an assessment.</p>{md_html(reps[0]["text"])}') if reps else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{E(title)}</title><style>
 body{{font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif;color:#1c2330;max-width:900px;margin:32px auto;padding:0 20px}}

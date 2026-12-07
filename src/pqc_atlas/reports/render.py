@@ -19,11 +19,6 @@ def _table(head: list[str], rows: list[list]) -> str:
     return "| " + " | ".join(head) + " |\n|" + "|".join("---" for _ in head) + "|\n" + "\n".join("| " + " | ".join(_c(x) for x in r) + " |" for r in rows) + "\n"
 
 
-def _assetcell(r: dict) -> str:
-    """Asset cell for report tables: the CDN-edge attribution travels with the finding into every report."""
-    return r["asset_name"] + (f" [behind {r['cdn_provider']} edge]" if r.get("cdn_provider") else "")
-
-
 def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 150) -> str:
     b = bundle or core.build_all(run)
     S, R, K, C, M = b["summary"], b["readiness"], b["risk"], b["coverage"], b["roadmap"]
@@ -46,8 +41,8 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
     w(f"{K['timeline_statement']} HNDL planning horizon assumption: **{K['hndl_horizon_years_assumption']} years** (configurable). Dimensions are rated separately - there is no combined score ({K['methodology']}).\n")
     w("### Priority tiers by track\n" + _table(["Tier/track", "Findings"], [[k, v] for k, v in K["tier_counts"].items()]))
     w("\n### Top findings\n" + _table(["Prio", "Track", "Asset", "Algorithm", "Purpose", "Usage", "Classical", "Quantum", "HNDL", "Exposure", "Readiness", "Evidence", "Conf.", "Caveats"],
-                                     [[r["priority"], r["track"], _assetcell(r), r["algorithm"], r["purpose"], r["usage_state"], r["classical_risk"], r["quantum_risk"], r["hndl"], r["operational_exposure"], r["migration_readiness"], r["evidence_quality"], r["confidence"], "; ".join(r.get("limitations") or [])] for r in K["top_findings"][:40]]))
-    w("\n### Harvest-now-decrypt-later exposure (confidentiality mechanisms only)\n" + _table(["Asset", "Algorithm", "HNDL", "Exposure", "Usage", "Evidence"], [[_assetcell(r), r["algorithm"], r["hndl"], r["operational_exposure"], r["usage_state"], r["evidence_quality"]] for r in K["hndl_exposed"][:30]]))
+                                     [[r["priority"], r["track"], r["asset_name"], r["algorithm"], r["purpose"], r["usage_state"], r["classical_risk"], r["quantum_risk"], r["hndl"], r["operational_exposure"], r["migration_readiness"], r["evidence_quality"], r["confidence"], "; ".join(r.get("limitations") or [])] for r in K["top_findings"][:40]]))
+    w("\n### Harvest-now-decrypt-later exposure (confidentiality mechanisms only)\n" + _table(["Asset", "Algorithm", "HNDL", "Exposure", "Usage", "Evidence"], [[r["asset_name"], r["algorithm"], r["hndl"], r["operational_exposure"], r["usage_state"], r["evidence_quality"]] for r in K["hndl_exposed"][:30]]))
     w("\n### By algorithm\n" + _table(["Algorithm", "Findings", "Assets", "Quantum class", "Highest priority"], [[r["algorithm"], r["findings"], r["assets"], r["quantum_class"], r["highest_priority"]] for r in K["by_algorithm"][:40]]))
     w("\n## 4. Coverage report (Report D)\n")
     w(C["methodology"] + "\n")
@@ -60,7 +55,7 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
         w(_table(["Provider", "Endpoints", "Matched ranges"],
                  [[r["provider"], f"{len(r['endpoints'])} scanned endpoint(s): " + ", ".join(r["endpoints"][:12]) + (" ..." if len(r["endpoints"]) > 12 else ""),
                    ", ".join(r["matched_cidrs"][:8]) + (" ..." if len(r["matched_cidrs"]) > 8 else "")] for r in C["cdn_fronted"]]))
-        w("\nAttribution is inferred from the provider's published IP ranges (not proof of proxying): the results for these endpoints describe the CDN edge; each origin is a separate, unassessed target.\n")
+        w("\nThe TLS results for these endpoints describe the CDN edge, not the origin server behind it.\n")
     w("\n### Kubernetes / OpenShift clusters\n")
     for k in C["kubernetes_clusters"]:
         w(k8s_markdown(k))
@@ -77,7 +72,7 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
     w("\n**Never:** " + "; ".join(M["never"]) + "\n")
     w(f"\n## 6. Inventory (Report A) - first {inventory_limit} rows (full, searchable inventory: `report.html`, `inventory.csv`, `run.json`)\n")
     w(_table(["Prio", "Asset", "Algorithm", "Purpose", "Params", "Usage", "Quantum class", "Readiness", "Evidence", "Location"],
-             [[r["priority"], _assetcell(r), r["algorithm"], r["purpose"], r["params"], r["usage_state"], r["quantum_class"], r["migration_readiness"], r["evidence_quality"], r["location"]] for r in b["inventory"][:inventory_limit]]))
+             [[r["priority"], r["asset_name"], r["algorithm"], r["purpose"], r["params"], r["usage_state"], r["quantum_class"], r["migration_readiness"], r["evidence_quality"], r["location"]] for r in b["inventory"][:inventory_limit]]))
     return "\n".join(o) + "\n"
 
 

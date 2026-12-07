@@ -271,7 +271,9 @@ def test_cdn_table_in_report_and_new_csv_and_sarif_columns(tmp_path, env):
         rows = RC.cdn_fronted(run)
         assert len(rows) == 1 and rows[0]["provider"] == "testcdn" and len(rows[0]["endpoints"]) == 2
         md = render.markdown(run)
-        assert "CDN-fronted endpoints" in md and "testcdn" in md and "not proof of proxying" in md
+        assert "CDN-fronted endpoints" in md and "testcdn" in md and "not the origin" in md
+        assert "not proof of proxying" not in md                                          # the note text is gone
+        assert "[behind" not in md                                                        # report rows stay clean; the badge lives in the drawer
         assert "CDN-fronted endpoints" in render.html_report(run)                     # the html report embeds the markdown
         csv_lines = exports.inventory_csv(run).splitlines()
         assert csv_lines[0].endswith("cdn_provider,cdn_ranges")                        # new columns appended, existing unchanged
@@ -423,17 +425,25 @@ def test_active_scan_injects_stored_ranges_assets_filter_and_printable_table(tmp
         assert S.list_assets(ws, cdn="loopcdn", children=True)["total"] == 1  # provider filter finds it
         assert S.list_assets(ws, cdn="other-cdn", children=True)["total"] == 0
         assert S.list_assets(ws, cdn="loopcdn", children=True)["items"][0]["cdn"] == ["loopcdn"]  # badge data travels
-        # findings on the endpoint carry the attribution (red badge data + drawer payload)
+        # findings on the endpoint carry the attribution for the DRAWER payload (no badge in the list itself)
         rows = S.list_findings(ws, limit=2000)["items"]
         assert rows and all(r["cdn"] == ["loopcdn"] for r in rows if r["asset_id"] == ep["id"])
         fd = S.finding_detail(ws, next(r["id"] for r in rows if r["asset_id"] == ep["id"]))
         assert fd["cdn"] == ["loopcdn"]
-        # the endpoints page / findings view CDN rows come from the attribution data
+        # the Findings page CDN entries: one per provider, every endpoint with its asset id (clickable -> its findings)
         assert [a["provider"] for a in S.cdn_fronted_findings(ws)] == ["loopcdn"]
-        assert S.cdn_fronted_findings(ws)[0]["endpoints"] == [f"127.0.0.1:{port}"]
+        ep_rows = S.cdn_fronted_findings(ws)[0]["endpoints"]
+        assert ep_rows[0]["name"] == f"127.0.0.1:{port}" and ep_rows[0]["asset_id"] == ep["id"]
+        assert ep_rows[0]["cidrs"] == ["127.0.0.0/8"]
+        # the findings page hides the fronted asset's own group (its findings live under the CDN entry),
+        # while an unfiltered list (reports) still shows it
+        assert S.list_findings(ws, page_by_group=True, hide_cdn_fronted=True)["total"] == 0
+        assert S.list_findings(ws, page_by_group=True, limit=50)["total"] >= 1
+        assert S.list_findings(ws, page_by_group=True, asset_id=ep["id"], hide_cdn_fronted=True)["total"] >= 1   # a direct asset filter always works
+        # the printable report has the CDN table; findings rows stay clean (no badges, the badge lives in the drawer)
         html = P.html_report(ws)
-        assert "CDN-fronted endpoints" in html and "loopcdn" in html           # the printable report has the table
-        assert "behind loopcdn" in html and 'class="badge b-cdn"' in html      # and red badges on the findings
+        assert "CDN-fronted endpoints" in html and "loopcdn" in html
+        assert "not proof of proxying" not in html and "class=\"badge b-cdn\"" not in html
         # the endpoint keeps its normal coverage: SUCCESS with the edge note, status stays assessed
         rec = next(json.loads(r["rec_json"]) for r in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (ep["id"],))
                    if json.loads(r["rec_json"])["method"] == "net.tls_handshake")

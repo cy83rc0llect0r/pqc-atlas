@@ -279,7 +279,7 @@ def _descendants(ws: Workspace, ids: list[str]) -> set:
 
 def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = "", track: str = "", asset_id: str = "", owner: str = "", team: str = "",
                   confidence: str = "", usage_state: str = "", limit: int = 500, offset: int = 0, include_closed: bool = False, page_by_group: bool = False,
-                  include_observations: bool = True) -> dict:
+                  include_observations: bool = True, hide_cdn_fronted: bool = False) -> dict:
     where, args = [], []
     if not status and not include_closed:
         where.append("f.status NOT IN ('resolved')")
@@ -300,12 +300,20 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
     w = ("WHERE " + " AND ".join(where)) if where else ""
     base = f"FROM findings f JOIN assets a ON a.id=f.asset_id {w}"
     par = {r["id"]: (r["parent_id"], r["name"]) for r in ws.q("SELECT id, parent_id, name FROM assets")}
-    # CDN edge attribution per asset id (for the red 'behind X' badges on findings; derived once for the page)
+    # CDN edge attribution per asset id (for the red 'behind X' badge in the finding details drawer)
     cdn_of = {}
     for r in ws.q("SELECT id, core_json FROM assets WHERE archived=0 AND core_json LIKE '%\"cdn_providers\"%' LIMIT 20000"):
         ident = json.loads(r["core_json"] or "{}").get("identifiers", {})
         if ident.get("cdn_providers"):
             cdn_of[r["id"]] = ident["cdn_providers"]
+    # the findings page groups fronted assets under the CDN entry instead, so their groups are skipped when paging
+    fronted_groups = set()
+    if hide_cdn_fronted and cdn_of and not asset_id:
+        for aid in cdn_of:
+            root, hops = aid, 0
+            while par.get(root, (None,))[0] and hops < 8:
+                root, hops = par[root][0], hops + 1
+            fronted_groups.add(root)
     total_findings = ws.one(f"SELECT COUNT(*) n {base}", args)["n"]
     if page_by_group:
         # the findings page shows findings GROUPED BY ASSET, so a page must hold N ASSETS with ALL their findings -
@@ -317,6 +325,8 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
             while par.get(root, (None,))[0] and hops < 8:           # a finding on a port or certificate belongs to the host that was declared
                 root, hops = par[root][0], hops + 1
             root_of[r["id"]] = root
+            if root in fronted_groups:                             # fronted assets group under the CDN entry instead
+                continue
             if root not in gset:
                 gset.add(root)
                 groups.append(root)
@@ -677,20 +687,25 @@ def cdn_ranges_for_scan(ws: Workspace) -> list[dict]:
 
 
 def cdn_fronted_findings(ws: Workspace) -> list[dict]:
-    """The 'CDN-fronted endpoints' rows for the printable report, derived from the endpoint attributions
-    (there is no attribution FINDING: one row per provider, every endpoint listed)."""
+    """The CDN attribution rows: one per provider, every endpoint behind it (with its asset id, so the UI can open
+    that endpoint's findings). There is no attribution FINDING: the endpoints' own findings are reached through
+    these rows."""
     rows: dict[str, dict] = {}
-    for r in ws.q("SELECT name, core_json FROM assets WHERE archived=0"):
+    for r in ws.q("SELECT id, name, parent_id, core_json FROM assets WHERE archived=0 AND core_json LIKE '%\"cdn_providers\"%' LIMIT 20000"):
         ident = json.loads(r["core_json"] or "{}").get("identifiers", {})
         provs = ident.get("cdn_providers") or []
         if not provs:
             continue
         matches = ident.get("cdn_matches") or []
         for p in provs:
-            e = rows.setdefault(p, {"provider": p, "endpoints": [], "matched_cidrs": set()})
-            e["endpoints"].append(r["name"])
+            e = rows.setdefault(p, {"provider": p, "endpoints": [], "matched_cidrs": set(), "asset_ids": set(), "group_ids": set()})
+            e["endpoints"].append({"name": r["name"], "asset_id": r["id"],
+                                   "cidrs": sorted(c.split(":", 1)[1] for c in matches if c.startswith(p + ":"))})
+            e["asset_ids"].add(r["id"])
+            e["group_ids"].add(r["parent_id"] or r["id"])
             e["matched_cidrs"] |= {c.split(":", 1)[1] for c in matches if c.startswith(p + ":")}
-    return sorted(({"provider": v["provider"], "endpoints": sorted(set(v["endpoints"])), "matched_cidrs": sorted(v["matched_cidrs"])}
+    return sorted(({"provider": v["provider"], "endpoints": sorted(v["endpoints"], key=lambda x: x["name"]),
+                    "matched_cidrs": sorted(v["matched_cidrs"]), "asset_ids": sorted(v["asset_ids"]), "group_ids": sorted(v["group_ids"])}
                    for v in rows.values()), key=lambda x: x["provider"])
 
 

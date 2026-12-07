@@ -175,7 +175,7 @@ const SCANNABLE = new Set(["domain", "subdomain", "ip_address", "ip_range", "end
 function meters(obj, order, color) {
   const keys = (order || Object.keys(obj)).filter((k) => obj[k]), mx = Math.max(1, ...keys.map((k) => obj[k]));
   if (!keys.length) return h("p", { class: "muted" }, "Nothing yet.");
-  return h("div", {}, keys.map((k) => h("div", { class: "meter" }, h("div", { class: "l" }, badge(k)), h("div", { class: "t" }, h("i", { style: `width:${(obj[k] / mx) * 100}%` })), h("div", { class: "v" }, obj[k]))));
+  return h("div", { class: "meters" }, keys.map((k) => h("div", { class: "meter" }, h("div", { class: "l" }, badge(k)), h("div", { class: "t" }, h("i", { style: `width:${(obj[k] / mx) * 100}%` })), h("div", { class: "v" }, obj[k]))));
 }
 function table(head, rows, onclick, isSel) {
   return h("table", {}, h("thead", {}, h("tr", {}, head.map((x) => h("th", {}, x)))), h("tbody", {}, rows.length ? rows.map((r) => h("tr", { class: (onclick ? "click" : "") + (isSel && isSel(r) ? " on" : ""), onclick: onclick ? () => onclick(r) : null }, r.cells.map((c) => h("td", {}, c)))) : h("tr", {}, h("td", { colspan: head.length, class: "n" }, "Nothing here yet."))));
@@ -575,8 +575,10 @@ async function findingsView() {
   const drawSel = () => selbar.replaceChildren(sel.size ? h("div", { class: "sel noprint" }, h("b", {}, `${sel.size} selected`), bulk.st, bulk.ow, bulk.tm, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/findings/bulk", { method: "POST", json: { ids: [...sel], status: bulk.st.value || null, owner: bulk.ow.value || null, team: bulk.tm.value || null } }); toast(r.updated + " updated"); sel.clear(); load(); }) }, "Apply")) : "");
   const posObs = h("input", { type: "checkbox", checked: true });
   const cdnAttr = (await api("/api/cdn-ranges")).attribution || [];   // provider -> the endpoints behind it
+  const cdnLabel = (p) => ({ arvancloud: "ArvanCloud", cloudflare: "Cloudflare", sotoon: "Sotoon" }[p] || cap(p));
+  const epCache = new Map();                                          // endpoint asset id -> its findings, fetched once per visit
   const load = () => guard(async () => {
-    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, owner: f.ow.value, team: f.tm.value, limit: 10, offset, observations: posObs.checked ? "1" : "0" }));
+    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, owner: f.ow.value, team: f.tm.value, limit: 10, offset, observations: posObs.checked ? "1" : "0", ...(assetId ? {} : { nocdn: "1" }) }));
     const groups = new Map(); d.items.forEach((x) => { const g = groups.get(x.group_id) || { name: x.group_name, items: [] }; g.items.push(x); groups.set(x.group_id, g); });
     const rank = (g) => Math.min(...g.items.map((x) => String(x.priority).charCodeAt(1) || 9));
     const sorted = [...groups.entries()].sort((a, b) => rank(a[1]) - rank(b[1]) || a[1].name.localeCompare(b[1].name));
@@ -584,22 +586,33 @@ async function findingsView() {
     const mergeRows = (items) => { const m = new Map(); items.forEach((x) => { const k = x.title.lastIndexOf(": "), val = k > 0 ? x.title.slice(k + 2) : ""; const key = k > 0 && val.length < 60 ? [x.title.slice(0, k), x.priority, x.status].join("|") : x.id; const g = m.get(key) || { pre: k > 0 && val.length < 60 ? x.title.slice(0, k) : x.title, vals: [], items: [] }; g.items.push(x); if (val && k > 0 && val.length < 60) g.vals.push(val); m.set(key, g); }); return [...m.values()]; };
     const isObs = (x) => x.quantum_risk === "none" && x.hndl === "none";
   const row = (g) => { const x = g.items[0], ids = g.items.map((i) => i.id); return { id: x.id, ids, group: g, cells: [h("input", { type: "checkbox", checked: ids.every((i) => sel.has(i)), onclick: (e) => { e.stopPropagation(); ids.forEach((i) => (e.target.checked ? sel.add(i) : sel.delete(i))); drawSel(); } }), isObs(x) ? badge("observed") : badge(x.priority),
-      h("span", {}, g.items.length > 1 && g.vals.length ? g.pre + ": " : x.title, g.items.length > 1 && g.vals.length ? h("b", {}, [...new Set(g.vals)].join(", ")) : null,
-        (x.cdn || []).map((p) => badge("cdn", "behind " + p))),   // findings of a CDN-fronted asset say so, in red
+      h("span", {}, g.items.length > 1 && g.vals.length ? g.pre + ": " : x.title, g.items.length > 1 && g.vals.length ? h("b", {}, [...new Set(g.vals)].join(", ")) : null),
       badge(x.status), [x.owner, x.team].filter(Boolean).join(" / ") || "—"] }; };
+    // one expandable entry per provider ("CDN:ArvanCloud (7)"); inside it every endpoint is expandable and
+    // loads that endpoint's own findings - a fronted domain's findings live HERE, not as a separate group
     const kids = [];
-    if (cdnAttr.length) {
-      // the CDN grouping row: every endpoint behind a provider, expandable, no separate findings
-      const epRows = [];
-      cdnAttr.forEach((r) => r.endpoints.forEach((e) => epRows.push({ id: e + "@" + r.provider, cells: [e, badge("cdn", "behind " + r.provider), (r.matched_cidrs || []).join(", ")] })));
-      const epTable = table(["Endpoint", "Behind", "Matched published ranges"], epRows);
-      const note = h("p", { class: "help" }, "Attribution is inferred from the providers' published IP ranges, not proof of proxying. These endpoints stay 'assessed': the edge was measured; the origin was not.");
-      const total = cdnAttr.reduce((n, r) => n + r.endpoints.length, 0);
-      kids.push(trackedDetails("cdnat", "cdn", false,
-        h("summary", {}, h("b", {}, "CDN"), "  ", badge("cdn", `${total} endpoint(s) fronted`),
-          h("span", { class: "muted", style: "font-weight:400" }, " · results for these describe the CDN edge, not the origin")),
-        h("div", {}, epTable, note)));
-    }
+    cdnAttr.forEach((r) => {
+      const epDetails = r.endpoints.map((ep) => {
+        const body = h("div", {});
+        const det = h("details", { class: "sub", ontoggle: () => guard(async () => {
+          if (!det.open || body.childNodes.length) return;         // lazy: fetched once, on first open
+          let items = epCache.get(ep.asset_id);
+          if (!items) {
+            const d2 = await api("/api/findings?" + qs({ asset: ep.asset_id, limit: 200, observations: posObs.checked ? "1" : "0" }));
+            items = d2.items;
+            epCache.set(ep.asset_id, items);
+          }
+          body.replaceChildren(table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row),
+            (r2) => (openId === r2.id ? closeF() : openF(r2.id, r2.group.items)), (r2) => r2.group.items.some((i) => i.id === openId)));
+        }) },
+          h("summary", {}, ep.name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural((ep.cidrs || []).length, "range")}: ${(ep.cidrs || []).join(", ")}`)),
+          body);
+        return det;
+      });
+      kids.push(trackedDetails("cdnat", r.provider, false,
+        h("summary", {}, h("b", {}, `CDN:${cdnLabel(r.provider)} (${r.endpoints.length})`)),
+        h("div", {}, epDetails)));
+    });
     kids.push(...(sorted.length ? sorted.map(([gid, g], gi) => {
       const cards = new Map(); g.items.forEach((x) => cards.set(x.card, [...(cards.get(x.card) || []), x]));
       const counts = {}; g.items.forEach((x) => (counts[x.priority] = (counts[x.priority] || 0) + 1));
@@ -609,7 +622,7 @@ async function findingsView() {
         h("div", {}, [...cards.entries()].map(([name, items]) => trackedDetails("fsub", gid + "#" + name, !!openId && items.some((x) => x.id === openId),
           h("summary", {}, name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural(items.length, "finding")}`)),
           table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row), (r) => (openId === r.id ? closeF() : openF(r.id, r.group.items)), (r) => r.group.items.some((i) => i.id === openId))), "sub")), "grp");
-    }) : [h("div", { class: "card muted" }, "No findings match.")]));
+    }) : [...(cdnAttr.length ? [] : [h("div", { class: "card muted" }, "No findings match.")])]));
     holder.replaceChildren(...kids,
       pager(d.total, offset, 10, (o) => { offset = o; load(); }),
       h("p", { class: "help" }, "10 assets per page, with all their findings. The count above is assets, not individual findings."));
