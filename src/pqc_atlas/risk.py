@@ -341,7 +341,11 @@ def _priority(f: Finding) -> dict:
     # choose ------------------------------------------------------------------------------------
     cand = [(t, tr) for t, tr in ((classical_tier, "classical_hygiene"), (qtier, "quantum_migration")) if t]
     if not cand:
-        return {"tier": "P4", "track": "informational", "reasons": ["no actionable risk dimension identified (this is not a statement of PQC safety)"]}
+        reasons = ["no actionable risk dimension identified (this is not a statement of PQC safety)"]
+        why = str(f.attrs.get("why") or "").strip()
+        if why:
+            reasons = [why] + reasons
+        return {"tier": "P4", "track": "informational", "reasons": reasons}
     tier, track = min(cand, key=lambda x: TIERS.index(x[0]))
     if track == "classical_hygiene":
         reasons = [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"] + (["externally exposed"] if ext else [])
@@ -361,6 +365,15 @@ def _priority(f: Finding) -> dict:
 
 def recommend(f: Finding) -> list[dict]:
     recs: list[dict] = []
+    if f.algorithm == "CDN-EDGE":
+        # informational attribution, never empty: what to do about a result that describes a CDN edge
+        prov = str(f.attrs.get("provider") or "the CDN")
+        return [dict(action="Assess the origin server separately if it is reachable (for example over a VPN)",
+                     target=f"{prov}'s edge TLS settings can be reviewed with the {prov} connector if configured",
+                     dependencies=["a route to the origin (for example VPN, office network, allowlisted source IP)"],
+                     compatibility=["the origin's TLS may differ completely from the edge's; both views are needed"],
+                     verification=["probe the origin address directly (authorised) and compare it with the edge result"],
+                     track="informational")]
     st = f.pqc_state
     algo = f.algorithm
     cat = f.category

@@ -817,16 +817,45 @@ def scan_endpoint(ctx: Ctx, host: str, port: int, proto: str, snis: list[str] | 
         ctx.audit.log("probe_denied", target=loc, reason=reason)
         return
     ctx.audit.log("probe_start", target=loc, protocol=proto, authorized_by=auth.authorized_by, basis=why)
+    # CDN range attribution (only when published ranges are configured): resolve the endpoint to ALL its addresses,
+    # match every provider whose ranges contain them (several providers may match; nothing is picked silently).
+    attrib, edge_note = None, ""
+    if ctx.cdn_matcher is not None:
+        from .. import cdnranges
+        ips, rerr = cdnranges.resolve_host(host, port)
+        attrib = {"asset_id": ep.id, "endpoint": loc, "ips": ips, "matches": [], "resolution_error": rerr, "probed": False}
+        if ips:
+            per_ip = {ip: ctx.cdn_matcher.match(ip) for ip in ips}
+            attrib["matches"] = sorted(set(m for ms in per_ip.values() for m in ms))
+            ep.identifiers.setdefault("resolved_ips", ips)
+            if attrib["matches"]:
+                # mixed attribution is stated, never resolved to one provider: every match is kept, and so is the count outside
+                ep.identifiers.setdefault("cdn_providers", sorted({p for p, _c in attrib["matches"]}))
+                ep.identifiers.setdefault("cdn_matches", sorted(f"{p}:{c}" for p, c in attrib["matches"]))
+                edge_note = "; ".join(f"{p} edge ({c})" for p, c in attrib["matches"])
+                outside = [ip for ip, ms in per_ip.items() if not ms]
+                if outside:
+                    edge_note += f"; {len(outside)} of {len(ips)} resolved addresses are outside every published range"
+        if ips or rerr:
+            ctx.cdn_note(attrib)
     try:
         if proto == "ssh":
             R = probe_ssh(ctx, host, port)
             ssh_observations(ctx, ep, R, loc)
-            ctx.cov.record(ep.id, "net.ssh_kexinit", "success", "KEXINIT parsed", plane="network", banner=R["banner"])
+            if edge_note:
+                attrib["probed"] = True
+                ctx.cov.record(ep.id, "net.ssh_kexinit", "partial", "KEXINIT parsed; endpoint resolves into a published CDN range "
+                               f"({edge_note}): this describes the CDN edge, not the origin - the origin is not assessed by this probe",
+                               plane="network", banner=R["banner"])
+            else:
+                ctx.cov.record(ep.id, "net.ssh_kexinit", "success", "KEXINIT parsed", plane="network", banner=R["banner"])
         else:
             R = probe_tls(ctx, ep, host, port, proto, snis)
             cap = R.get("sni_capped")
             if not R["versions"] or (all(v is None for v in R["versions"].values()) and not R.get("negotiated")):
                 if any("no TLS response" in e for e in R["errors"]):
+                    if attrib is not None:
+                        attrib["probed"] = True          # the CDN edge answered the connection (just not with TLS)
                     # the port answers the connection but speaks no TLS: a coverage result, not a scan failure
                     msg = "port answers the connection but not with TLS: recorded as 'not TLS', not as a failure (a filter that drops after connect would look the same)"
                     ctx.cov.record(ep.id, "net.tls_handshake", "unsupported", msg, plane="network")
@@ -841,6 +870,11 @@ def scan_endpoint(ctx: Ctx, host: str, port: int, proto: str, snis: list[str] | 
                 reason = "; ".join(R["errors"]) or "handshake probes completed"
                 if cap:
                     reason += f"; SNI hostnames capped: certificates checked for {cap[1]} of {cap[0]} names on this address"
+                if edge_note:
+                    attrib["probed"] = True
+                    reason += (f"; endpoint resolves into a published CDN range ({edge_note}): this describes the CDN edge, "
+                               "not the origin - the origin is not assessed by this probe")
+                    partial = True                 # a CDN-fronted endpoint is never 'fully assessed' for the service behind it
                 ctx.cov.record(ep.id, "net.tls_handshake", "partial" if partial else "success",
                                reason, plane="network", probes=R["probes"], cert_source=R.get("cert_source"))
                 tls13 = R["versions"].get("TLSv1.3")
@@ -899,3 +933,45 @@ def collect(ctx: Ctx):
                     pass
     with ThreadPoolExecutor(max_workers=max(1, ctx.scope.workers)) as ex:
         list(ex.map(run, jobs))
+    _emit_cdn_attribution(ctx, len(jobs))
+
+
+def _emit_cdn_attribution(ctx: Ctx, total: int):
+    """ONE grouped observation per provider per run (deterministic id: provider + scope + endpoint list), never one
+    finding per endpoint. The evidence list carries one entry per endpoint; the limitation states what an attribution
+    from published ranges means and what it does not. Nothing is emitted when no ranges are configured."""
+    from .. import cdnranges
+    if ctx.cdn_matcher is None or not ctx.cdn_attrib:
+        return
+    by_prov: dict[str, list[dict]] = {}
+    for e in ctx.cdn_attrib:
+        if not e.get("probed"):                      # only endpoints the CDN edge actually answered; a refused port says nothing
+            continue
+        for prov, cidr in e.get("matches") or []:
+            by_prov.setdefault(prov, []).append(e)
+    for prov in sorted(by_prov):
+        eps = by_prov[prov]
+        snap = ctx.cdn_matcher.sources.get(prov) or {}
+        names = sorted({e["endpoint"] for e in eps})
+        cidrs = sorted({c for e in eps for _p, c in (e.get("matches") or [])})
+        age = cdnranges.snapshot_age_days(snap)
+        a = ctx.add_asset(make_asset("saas_dependency", f"cdn-edge:{prov}", None, provider=prov, kind="cdn_edge_attribution"), "cdn.range_attribution")
+        a.context["wtype"] = "saas_platform"
+        ctx.cov.record(a.id, "cdn.range_attribution", "success", f"{len(names)} endpoint(s) attributed to {prov} edge ranges from {snap.get('source') or 'manual'} list"
+                       + (f" (snapshot {age} day(s) old)" if age is not None else ""), plane="network")
+        ctx.emit(Observation(
+            asset_id=a.id, category="protocol", algorithm="CDN-EDGE", method="cdn.range_attribution",
+            evidence_kind="inferred", location=f"cdn-edge:{prov}@{ctx.scope.name}", usage_state="observed_in_use",
+            title=f"{len(names)} of {total} scanned endpoints resolve into {prov}'s published IP ranges",
+            api=f"cdn.range_attribution:{prov}",
+            params={"provider": prov, "endpoints": len(names), "scanned": total},
+            attrs={"provider": prov, "endpoints": names, "matched_cidrs": cidrs,
+                   "snapshot_source": snap.get("source") or "manual", "snapshot_age_days": age,
+                   "endpoints_detail": [{"endpoint": e["endpoint"], "ips": e.get("ips") or [],
+                                         "cidrs": sorted(c for p, c in (e.get("matches") or []) if p == prov)} for e in eps],
+                   "why": f"{len(names)} of the {total} scanned endpoints resolve to addresses in {prov}'s published IP ranges, "
+                          "so the TLS results for them describe the CDN edge, not the origin."},
+            limitations=[f"This result describes the {prov} edge serving these addresses, not necessarily the origin server behind it; "
+                         "origin cryptography is not assessed by this probe.",
+                         "Attribution is inferred from a published IP-range list, not proof of proxying."]))
+

@@ -153,3 +153,110 @@ def test_fetch_local_list_size_cap_and_retries():
     srv2.shutdown()
 
 
+# ---------------------------------------------------------------- attribution during a scan (grouped, deterministic, honest)
+def _tls_server_all_interfaces(env):
+    c = env["certs"]
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(c["rsa2048"]), str(c["rsa2048_key"]))
+    s = socket.socket()
+    s.bind(("0.0.0.0", 0))                                       # accepts connections to any local address (127.x)
+    s.listen(64)
+    s.settimeout(0.2)
+    port = s.getsockname()[1]
+    stop = threading.Event()
+
+    def run():
+        while not stop.is_set():
+            try:
+                conn, _ = s.accept()
+            except (socket.timeout, OSError):
+                continue
+            try:
+                conn.settimeout(3)
+                with ctx.wrap_socket(conn, server_side=True):
+                    pass
+            except Exception:  # noqa: BLE001  raw ClientHello probes may not complete a full handshake
+                pass
+    threading.Thread(target=run, daemon=True).start()
+    return {"stop": stop, "close": s, "port": port}
+
+
+def test_scan_groups_one_finding_per_provider_and_is_deterministic(tmp_path, env):
+    """100 targets, 50 of them inside the provider's published range and answered: exactly ONE attribution finding,
+    all 50 endpoints listed, deterministic across runs, unaffected by an unrelated extra target."""
+    srv = _tls_server_all_interfaces(env)
+    port = srv["port"]
+    try:
+        inside = [f"127.1.0.{i}" for i in range(1, 51)]           # inside the published range, on the open port
+        outside = [f"127.2.0.{i}" for i in range(1, 51)]           # scanned on a closed port: nothing answered
+        targets = {"network": [{"hosts": inside, "ports": [port], "protocol": "tls"},
+                              {"hosts": outside, "ports": [port + 1], "protocol": "tls"}]}
+        ranges = [{"provider": "testcdn", "cidrs": ["127.1.0.0/24"], "source": "manual", "fetched_at": "2026-12-01T00:00:00Z"}]
+        auth = {"active_scan": True, "authorized_by": "T", "allowed_hosts": inside + outside, "allowed_ports": [port, port + 1]}
+        run = _scan(tmp_path, targets, auth, ranges)
+        cdn = [f for f in run.findings.values() if f.algorithm == "CDN-EDGE"]
+        assert len(cdn) == 1                                       # ONE finding per provider per run, not 50
+        f = cdn[0]
+        assert f.title.startswith("50 of 100 scanned endpoints")
+        assert sorted(f.attrs["endpoints"]) == sorted(f"{h}:{port}" for h in inside)     # every endpoint listed
+        assert f.attrs["matched_cidrs"] == ["127.1.0.0/24"]
+        assert f.priority["track"] == "informational" and f.priority["tier"] == "P4"    # informational, not a vulnerability
+        assert any("published IP ranges" in r for r in f.priority["reasons"])            # 'Why it was flagged' is never empty
+        assert f.recommendations, "the Recommended section must never be empty"
+        assert any("origin" in l for e in f.evidence for l in e.limitations)
+        # endpoints behind the CDN are never reported as fully assessed: the coverage record states the edge/origin split
+        recs = [c for c in run.coverage if c["method"] == "net.tls_handshake" and c["result"] == "partial" and "testcdn edge" in c.get("reason", "")]
+        assert len(recs) == 50
+        ep = next(a for a in run.assets.values() if a.name == f"127.1.0.1:{port}")
+        assert ep.identifiers["cdn_providers"] == ["testcdn"]
+        assert ep.identifiers["cdn_matches"] == ["testcdn:127.1.0.0/24"]
+        assert status_of(run, f"127.1.0.1:{port}", "network_endpoint") == "partially_assessed"
+        assert status_of(run, f"127.2.0.1:{port + 1}", "network_endpoint") != "assessed"
+        # determinism: the same scan again gives the same finding id, and an unrelated extra target does not change it
+        extra_targets = {"network": targets["network"] + [{"hosts": ["127.3.0.9"], "ports": [port + 2], "protocol": "tls"}]}
+        run2 = _scan(tmp_path, extra_targets,
+                     {**auth, "allowed_hosts": inside + outside + ["127.3.0.9"], "allowed_ports": [port, port + 1, port + 2]}, ranges)
+        assert [x.id for x in run2.findings.values() if x.algorithm == "CDN-EDGE"] == [f.id]
+    finally:
+        srv["stop"].set()
+        srv["close"].close()
+
+
+def test_scan_mixed_attribution_never_picks_one_provider_silently(tmp_path, monkeypatch):
+    """A hostname resolving to addresses in two providers' ranges keeps BOTH; a probe that never got an answer
+    produces no grouped finding (nothing was measured); a probe that answered produces one finding per provider."""
+    monkeypatch.setattr(R, "resolve_host", lambda host, port=0: (["203.0.113.10", "192.0.2.10"], ""))
+    ranges = [{"provider": "prov-a", "cidrs": ["203.0.113.0/24"], "fetched_at": "2026-12-01T00:00:00Z"},
+              {"provider": "prov-b", "cidrs": ["192.0.2.0/24"], "fetched_at": "2026-12-01T00:00:00Z"}]
+    targets = {"network": [{"hosts": ["multi.example.org"], "ports": [9], "protocol": "tls"}]}
+    auth = {"active_scan": True, "authorized_by": "T", "allowed_hosts": ["multi.example.org"], "allowed_ports": [9]}
+    run = _scan(tmp_path, targets, auth, ranges)
+    ep = next(a for a in run.assets.values() if a.type == "network_endpoint")
+    assert ep.identifiers["cdn_providers"] == ["prov-a", "prov-b"]          # both, never one
+    assert not [f for f in run.findings.values() if f.algorithm == "CDN-EDGE"]   # port 9 never answered: no finding
+    # now let the endpoint answer: one grouped finding per provider
+    from pqc_atlas.collectors import netprobe
+    monkeypatch.setattr(netprobe, "probe_tls", lambda ctx, ep, host, port, proto, snis=None: {"versions": {"TLSv1.3": True}, "groups_supported": [], "negotiated": None,
+                                                                                             "tls12": None, "suites12": [], "suites13": [], "certs": [], "cert_source": None,
+                                                                                             "errors": [], "probes": 1, "sni_names": [], "sni_certs": [], "sni_capped": None})
+    monkeypatch.setattr(netprobe, "tls_observations", lambda ctx, ep, R_, loc: None)
+    run2 = _scan(tmp_path, targets, auth, ranges)
+    got = [f for f in run2.findings.values() if f.algorithm == "CDN-EDGE"]
+    assert {f.attrs["provider"] for f in got} == {"prov-a", "prov-b"} and len(got) == 2
+    ep2 = next(a for a in run2.assets.values() if a.type == "network_endpoint")
+    assert ep2.identifiers["resolved_ips"] == ["203.0.113.10", "192.0.2.10"]
+
+
+def test_no_ranges_configured_means_no_resolution_and_no_attribution(tmp_path, tls_servers):
+    """Default behaviour is untouched: without configured ranges nothing is resolved, no CDN asset or finding appears,
+    and a fully probed endpoint stays 'assessed'."""
+    port = tls_servers["classical"]
+    run = _scan(tmp_path, {"network": [{"hosts": ["127.0.0.1"], "ports": [port], "protocol": "tls"}]},
+                {"active_scan": True, "authorized_by": "T", "allowed_hosts": ["127.0.0.1"], "allowed_ports": [port]})
+    assert not [f for f in run.findings.values() if f.algorithm == "CDN-EDGE"]
+    assert not [a for a in run.assets.values() if a.type == "saas_dependency"]
+    ep = next(a for a in run.assets.values() if a.type == "network_endpoint")
+    assert "resolved_ips" not in ep.identifiers
+    assert status_of(run, f"127.0.0.1:{port}", "network_endpoint") == "assessed"
+
+

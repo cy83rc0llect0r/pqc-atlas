@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterator
 
 from ..audit import AuditLog
+from ..cdnranges import Matcher
 from ..coverage import CoverageTracker
 from ..model import Asset, Observation
 from ..scope import RateLimiter, Scope
@@ -26,6 +27,13 @@ class Ctx:
         self.limiter = RateLimiter(scope.rate_limit)
         self._lock = threading.Lock()
         self.notes: list[str] = []
+        # CDN range attribution (reference data; None = no ranges configured, endpoints are not resolved for it)
+        self.cdn_matcher: Matcher | None = Matcher(scope.cdn_ranges) if scope.cdn_ranges else None
+        self.cdn_attrib: list[dict] = []        # {asset_id, endpoint, ips, matches: [(provider, cidr), ...], resolution_error}
+
+    def cdn_note(self, entry: dict) -> None:
+        with self._lock:
+            self.cdn_attrib.append(entry)
 
     def add_asset(self, a: Asset, method: str = "") -> Asset:
         with self._lock:
