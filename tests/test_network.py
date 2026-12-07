@@ -167,6 +167,7 @@ def test_each_hostname_sent_as_sni_and_the_cap_is_reported(tmp_path, env):
         srv.close()
 
 
+@pytest.mark.skipif(not HYBRID_OK, reason="needs hybrid-capable server")
 def test_hybrid_finding_is_explained_and_never_empty(tmp_path, tls_servers):
     """A positive observation must explain itself: non-empty priority reasons, an explicit no-action
     recommendation, and hub detail sections that are never empty. It must never claim quantum-safety."""
@@ -192,6 +193,7 @@ def test_hybrid_finding_is_explained_and_never_empty(tmp_path, tls_servers):
     ws.close()
 
 
+@pytest.mark.skipif(not HYBRID_OK, reason="needs hybrid-capable server")
 def test_hybrid_caveats_reach_every_export(tmp_path, tls_servers):
     """The hybrid finding's caveats ('handshake not completed', 'selection reflects this ClientHello')
     must appear in SARIF, findings.csv, report.html and the printable report - additive columns only."""
@@ -221,6 +223,7 @@ def test_hybrid_caveats_reach_every_export(tmp_path, tls_servers):
     ws.close()
 
 
+@pytest.mark.skipif(not HYBRID_OK, reason="needs hybrid-capable server")
 def test_positive_observations_never_count_as_risks(tmp_path, tls_servers):
     """The Open-findings split: observations (quantum risk AND hndl both "none") are never Risks and never
     enter hndl_high. The filter hides them on demand; unknown levels always stay visible (counted as risks)."""
@@ -276,6 +279,7 @@ def test_suite_families_are_stable_grouped_and_discoverable(tmp_path, tls_server
     assert ep["coverage_status"] == "assessed" and ep["readiness_class"] in ("classical", "hybrid")
 
 
+@pytest.mark.skipif(not HYBRID_OK, reason="needs hybrid-capable server")
 def test_hybrid_negotiated_and_supported_merge_into_one_finding(tmp_path, tls_servers):
     """d: negotiated (net.tls_handshake) and supported (net.pq_group_probe) for the SAME group merge into one
     finding carrying both methods; groups that were only supported stay separate."""

@@ -55,7 +55,9 @@ def test_vault_encrypts_replaces_deletes_detects_tamper(ws, tmp_path):
     with pytest.raises(VaultError):
         v.get_secret(cid)
     assert v.delete(cid) and v.list() == []
-    assert oct(os.stat(tmp_path / "ws" / "vault.key").st_mode & 0o777) == "0o600"
+    # 0600 is only meaningful where POSIX modes exist; vault.py itself skips the chmod on Windows
+    if os.name == "posix":
+        assert oct(os.stat(tmp_path / "ws" / "vault.key").st_mode & 0o777) == "0o600"
     ws2.close()
 
 
@@ -281,7 +283,8 @@ def test_xss_payload_stored_verbatim_and_frontend_never_uses_innerhtml(app_serve
     s, b = call(base, "/api/assets", "POST", {"name": evil, "type": "domain"})
     assert s == 200
     assert evil in call(base, "/api/assets")[1].decode().replace("\\u003c", "<") or "onerror" in call(base, "/api/assets")[1].decode()
-    js = (Path(SRV.__file__).parent / "static" / "app.js").read_text()
+    # static assets are UTF-8; read_text() without an encoding would use the locale codec (cp1252 on Windows) and fail
+    js = (Path(SRV.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", js)
 
 
