@@ -38,7 +38,8 @@ def test_comment_and_string_mentions_are_not_findings(tmp_path):
 
 def test_test_paths_marked_test_or_dev(tmp_path):
     r = scan_repo(tmp_path, {"tests/test_x.py": "import hashlib\nhashlib.md5(b'x')\n", "src/y.py": "import hashlib\nhashlib.md5(b'x')\n"})
-    st = {f.first_location.split(":")[0]: f.usage_state for f in findings(r, algorithm="MD5")}
+    # normalise separators: locations use the OS separator (tests\test_x.py on Windows)
+    st = {f.first_location.split(":")[0].replace("\\", "/"): f.usage_state for f in findings(r, algorithm="MD5")}
     assert st["tests/test_x.py"] == "test_or_dev" and st["src/y.py"] != "test_or_dev"
 
 
