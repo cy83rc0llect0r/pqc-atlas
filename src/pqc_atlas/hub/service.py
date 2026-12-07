@@ -7,6 +7,7 @@ import json
 import re
 from collections import Counter, defaultdict
 
+from ..cdnranges import PRESET_URLS, is_stale as _range_stale, norm_provider, preset_urls, snapshot_age_days
 from ..coverage import PLATFORM_BLIND_SPOTS
 from ..model import Asset, now_iso
 from ..reports import core
@@ -471,13 +472,15 @@ def migration_view(ws: Workspace) -> dict:
 
 # ------------------------------------------------------------------------------------------------------ asset queries
 def _asset_row(r: dict, nf: dict | None = None) -> dict:
+    ident = json.loads(r["core_json"] or "{}").get("identifiers", {})
     return {"id": r["id"], "name": r["name"], "type": r["type"], "core_type": r["core_type"], "class_state": r["class_state"], "class_reason": r["class_reason"],
             "coverage": r["cov_status"], "exposure": r["exposure"], "owner": r["owner"], "team": r["team"], "criticality": r["criticality"], "declared": bool(r["declared"]),
             "first_seen": r["first_seen"], "last_seen": r["last_seen"], "last_assessed": r["last_assessed"], "parent_id": r["parent_id"], "tags": json.loads(r["tags_json"] or "[]"),
-            "open_findings": (nf or {}).get(r["id"], 0), "ports": (json.loads(r["attrs_json"] or "{}").get("ports") or {}).get("v", "")}
+            "open_findings": (nf or {}).get(r["id"], 0), "ports": (json.loads(r["attrs_json"] or "{}").get("ports") or {}).get("v", ""),
+            "cdn": ident.get("cdn_providers") or []}          # which CDN providers' published ranges the endpoint resolved into (edge attribution)
 
 
-def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "", exposure: str = "", owner: str = "", team: str = "", limit: int = 500, offset: int = 0, children: bool = False) -> dict:
+def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "", exposure: str = "", owner: str = "", team: str = "", cdn: str = "", limit: int = 500, offset: int = 0, children: bool = False) -> dict:
     where, args = ["a.archived=0"], []
     if not children:
         where.append("a.parent_id IS NULL")
@@ -489,6 +492,12 @@ def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "",
             vs = [v for v in val.split(",") if v]
             where.append(f"{col} IN ({','.join('?' * len(vs))})")
             args += vs
+    if cdn:                                                      # assets whose own or their child endpoints resolved into a provider's published ranges
+        vs = [v.strip() for v in cdn.split(",") if v.strip()]
+        marks = ",".join("?" * len(vs))
+        ident_hit = f"EXISTS (SELECT 1 FROM json_each(json_extract(x.core_json, '$.identifiers.cdn_providers')) WHERE value IN ({marks}))"
+        where.append(f"({ident_hit.replace('x.core_json', 'a.core_json')} OR EXISTS (SELECT 1 FROM assets ch WHERE ch.archived=0 AND ch.parent_id=a.id AND {ident_hit.replace('x.core_json', 'ch.core_json')}))")
+        args += vs + vs
     if q:
         where.append("(LOWER(a.name) LIKE ? OR LOWER(a.attrs_json) LIKE ?)")
         args += [f"%{q.lower()}%"] * 2
@@ -506,7 +515,89 @@ def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "",
     items = [_asset_row(r, nf) for r in rows]
     for it in items:
         it["children"] = kids.get(it["id"], 0)
+    # a host row also shows the CDN attribution of the endpoints probed under it (the badge describes the scan result)
+    by_id = {it["id"]: it for it in items}
+    ph = ",".join("?" * len(by_id)) or "''"
+    for ch in ws.q(f"SELECT parent_id, core_json FROM assets WHERE archived=0 AND parent_id IN ({ph})", list(by_id)):
+        provs = json.loads(ch["core_json"] or "{}").get("identifiers", {}).get("cdn_providers") or []
+        if provs and ch["parent_id"] in by_id:
+            cur = by_id[ch["parent_id"]].get("cdn") or []
+            by_id[ch["parent_id"]]["cdn"] = sorted(set(cur) | set(provs))
     return {"total": total, "items": items}
+
+
+# --------------------------------------------------------------------------- CDN range attribution (reference data, never scan targets)
+def get_cdn_ranges(ws: Workspace) -> dict:
+    """Stored published-range snapshots: {provider: {"url": snapshot | None, "manual": snapshot | None}}."""
+    return ws.get_setting("cdn_ranges") or {}
+
+
+def cdn_range_view(ws: Workspace) -> dict:
+    """What the Connections page shows: default presets plus every stored snapshot with its age (a fetch never happens implicitly)."""
+    ranges = []
+    for prov, parts in sorted(get_cdn_ranges(ws).items()):
+        for kind in ("url", "manual"):
+            snap = parts.get(kind)
+            if snap:
+                snap = dict(snap)
+                snap["age_days"] = snapshot_age_days(snap)
+                snap["stale"] = _range_stale(snap)
+                snap["list_kind"] = kind
+                ranges.append(snap)
+    return {"presets": {p: preset_urls(p) for p in sorted(PRESET_URLS)},
+            "ranges": ranges,
+            "stale_after_days": 30,
+            "note": "A list is fetched only when you press the button; the last stored snapshot keeps the tool usable offline. "
+                    "A snapshot older than 30 days is marked stale. These ranges are reference data for attribution: they are never scanned."}
+
+
+def save_cdn_range(ws: Workspace, snap: dict, kind: str) -> dict:
+    """Store one snapshot (kind 'url' or 'manual'); it coexists with the provider's other list (union at match time)."""
+    ranges = get_cdn_ranges(ws)
+    prov = str(snap.get("provider"))
+    parts = dict(ranges.get(prov) or {})
+    parts[kind] = snap
+    ranges[prov] = parts
+    ws.set_setting("cdn_ranges", ranges)
+    return snap
+
+
+def delete_cdn_range(ws: Workspace, provider: str, kind: str = "") -> dict:
+    """Remove one list of a provider (kind 'url'/'manual'), or the whole provider when kind is empty."""
+    ranges = get_cdn_ranges(ws)
+    prov = norm_provider(provider)
+    if prov in ranges:
+        if kind in ("url", "manual") and kind in ranges[prov]:
+            del ranges[prov][kind]
+            if not ranges[prov]:
+                del ranges[prov]
+        else:
+            del ranges[prov]
+    ws.set_setting("cdn_ranges", ranges)
+    return {"provider": prov, "left": sorted(ranges)}
+
+
+def cdn_ranges_for_scan(ws: Workspace) -> list[dict]:
+    """Every stored snapshot flattened, for the scan scope (union of the url and manual lists per provider)."""
+    out = []
+    for _prov, parts in get_cdn_ranges(ws).items():
+        for kind in ("url", "manual"):
+            snap = parts.get(kind)
+            if snap and snap.get("cidrs"):
+                out.append(snap)
+    return out
+
+
+def cdn_fronted_findings(ws: Workspace) -> list[dict]:
+    """The grouped CDN attribution findings (one per provider), for the printable report's CDN table."""
+    out = []
+    for r in ws.q("SELECT core_json FROM findings WHERE algorithm='CDN-EDGE'"):
+        f = json.loads(r["core_json"] or "{}")
+        attrs = f.get("attrs") or {}
+        out.append({"provider": attrs.get("provider") or "cdn", "endpoints": attrs.get("endpoints") or [],
+                    "matched_cidrs": attrs.get("matched_cidrs") or [], "snapshot_source": attrs.get("snapshot_source") or "",
+                    "snapshot_age_days": attrs.get("snapshot_age_days")})
+    return sorted(out, key=lambda x: x["provider"])
 
 
 # --------------------------------------------------------------------------- CDN-discovered hosts (DNS-only, origins)

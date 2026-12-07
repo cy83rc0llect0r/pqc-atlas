@@ -290,3 +290,104 @@ def test_cdn_table_in_report_and_new_csv_and_sarif_columns(tmp_path, env):
         srv["close"].close()
 
 
+# ---------------------------------------------------------------- hub: ranges API, snapshot store, offline use
+def test_hub_range_store_paste_url_union_and_delete(tmp_path):
+    from pqc_atlas.hub import service as S
+    from pqc_atlas.hub.db import Workspace
+    ws = Workspace(tmp_path / "w")
+    try:
+        v = S.cdn_range_view(ws)
+        assert v["ranges"] == [] and set(v["presets"]) >= {"cloudflare", "arvancloud", "sotoon"}
+        # paste: stored as the manual list, provenance kept (offline snapshot, no fetch happened)
+        S.save_cdn_range(ws, R.snapshot_from_text("testcdn", "203.0.113.0/24\nbroken line\n", source="manual",
+                                                  fetched_at="2026-12-01T00:00:00Z")[0], "manual")
+        snap = S.get_cdn_ranges(ws)["testcdn"]["manual"]
+        assert snap["valid"] == 1 and snap["invalid"] == 1 and snap["sha256"]
+        # a url list coexists with the manual list: union at match time
+        S.save_cdn_range(ws, R.snapshot_from_text("testcdn", "192.0.2.0/24", source="url", url="https://example.com/ips.txt",
+                                                  fetched_at="2026-12-02T00:00:00Z")[0], "url")
+        m = R.Matcher(S.cdn_ranges_for_scan(ws))
+        assert {p for p, _c in m.match("203.0.113.9")} == {"testcdn"} and {p for p, _c in m.match("192.0.2.9")} == {"testcdn"}
+        assert S.delete_cdn_range(ws, "testcdn", "url")["left"] == ["testcdn"]
+        assert S.get_cdn_ranges(ws)["testcdn"]["manual"]["valid"] == 1
+        S.delete_cdn_range(ws, "testcdn")
+        assert S.get_cdn_ranges(ws) == {}
+    finally:
+        ws.close()
+
+
+def test_hub_fetch_route_uses_explicit_url_and_failed_fetch_keeps_old_snapshot(tmp_path):
+    from pqc_atlas.hub import server as SRV
+    from pqc_atlas.hub.db import Workspace
+    from pqc_atlas.hub.vault import Vault
+    calls = []
+
+    class FakeRanges(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def do_GET(self):
+            calls.append(self.path)
+            b = b"203.0.113.0/24\n198.51.100.0/24\n"
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    class Garbage(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def do_GET(self):
+            b = b"one\ntwo\nthree\n"                                 # no valid range at all
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    srv, url = serve(FakeRanges)
+    srv2, url2 = serve(Garbage)
+    ws = Workspace(tmp_path / "w")
+    app = SRV.App(ws, Vault(ws), "TOK")
+    try:
+        r = app.post("/api/cdn-ranges/fetch", {"provider": "testcdn", "url": url}, None, {})
+        assert r["ok"] and r["snapshot"]["valid"] == 2 and r["snapshot"]["source"] == "url"
+        assert calls == ["/"]
+        v = app.get("/api/cdn-ranges", {})
+        assert [s["provider"] for s in v["ranges"]] == ["testcdn"]
+        assert v["ranges"][0]["list_kind"] == "url" and v["ranges"][0]["age_days"] is not None   # snapshot age is shown
+        with pytest.raises(SRV.ApiError, match="previous snapshot was kept"):                    # all-invalid: 400, old kept
+            app.post("/api/cdn-ranges/fetch", {"provider": "testcdn", "url": url2}, None, {})
+        assert app.get("/api/cdn-ranges", {})["ranges"][0]["valid"] == 2
+        r = app.post("/api/cdn-ranges/paste", {"provider": "testcdn", "text": "192.0.2.0/24\nnope\n"}, None, {})
+        assert r["ok"] and r["snapshot"]["valid"] == 1 and r["invalid_count"] == 1
+        assert r["snapshot"]["fetched_at"]                            # a manual snapshot also carries a timestamp
+        app.delete("/api/cdn-ranges/testcdn/manual")
+        assert app.get("/api/cdn-ranges", {})["ranges"][0]["list_kind"] == "url"
+        app.delete("/api/cdn-ranges/testcdn")
+        assert app.get("/api/cdn-ranges", {})["ranges"] == []
+    finally:
+        ws.close()
+        srv.shutdown()
+        srv2.shutdown()
+
+
+def test_active_scan_injects_stored_ranges_assets_filter_and_printable_table(tmp_path, tls_servers):
+    """The stored snapshots flow into a hub active scan (nothing is fetched at scan time), the endpoint keeps the
+    attribution, the Assets list can filter by provider, and the printable report has the CDN table."""
+    from pqc_atlas.hub import jobs as J, printable as P, service as S
+    from pqc_atlas.hub.db import Workspace
+    port = tls_servers["classical"]
+    ws = Workspace(tmp_path / "w")
+    try:
+        S.save_cdn_range(ws, R.snapshot_from_text("loopcdn", "127.0.0.0/8", source="manual",
+                                                  fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))[0], "manual")
+        J.active_scan(ws, "TICKET-CDN", ["127.0.0.1"], [], [port], rate=10, label="cdn attribution test")
+        ep = ws.one("SELECT * FROM assets WHERE name=?", (f"127.0.0.1:{port}",))
+        ident = json.loads(ep["core_json"])["identifiers"]
+        assert ident.get("cdn_providers") == ["loopcdn"]                        # attribution recorded on the endpoint
+        assert S.list_assets(ws, cdn="loopcdn", children=True)["total"] == 1  # provider filter finds it
+        assert S.list_assets(ws, cdn="other-cdn", children=True)["total"] == 0
+        assert S.list_assets(ws, cdn="loopcdn", children=True)["items"][0]["cdn"] == ["loopcdn"]  # badge data travels
+        f = ws.one("SELECT core_json FROM findings WHERE algorithm='CDN-EDGE'")
+        assert f and f"127.0.0.1:{port}" in f["core_json"]                     # the grouped finding is in the workspace
+        html = P.html_report(ws)
+        assert "CDN-fronted endpoints" in html and "loopcdn" in html           # the printable report has the table
+        rec = next(json.loads(r["rec_json"]) for r in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (ep["id"],))
+                   if json.loads(r["rec_json"])["method"] == "net.tls_handshake")
+        assert rec["result"] == "partial" and "origin is not assessed" in rec["reason"]
+        assert "quantum-safe" not in html.lower()
+    finally:
+        ws.close()

@@ -82,7 +82,7 @@ class App:
         if path == "/api/summary":
             return S.dashboard(ws) | {"version": __version__, "vault_mode": self.vault.mode}
         if path == "/api/assets":
-            return S.list_assets(ws, q("q"), q("type"), q("coverage"), q("exposure"), q("owner"), q("team"), int(q("limit", "500")), int(q("offset", "0")), q("children") == "1")
+            return S.list_assets(ws, q("q"), q("type"), q("coverage"), q("exposure"), q("owner"), q("team"), q("cdn"), int(q("limit", "500")), int(q("offset", "0")), q("children") == "1")
         m = re.fullmatch(r"/api/assets/([\w.:-]+)", path)
         if m:
             try:
@@ -108,6 +108,8 @@ class App:
             return {"sources": ws.q("SELECT id,kind,name,created,last_run,last_status,last_detail FROM sources ORDER BY created DESC"), "runs": ws.q("SELECT id,source_id,kind,label,started,summary_json FROM runs ORDER BY started DESC LIMIT 100")}
         if path == "/api/connectors":
             return {"connectors": [c.describe() for c in CN.REGISTRY.values()], "credentials": self.vault.list(), "vault_mode": self.vault.mode}
+        if path == "/api/cdn-ranges":
+            return S.cdn_range_view(ws)
         if path == "/api/credentials":
             return {"credentials": self.vault.list(), "vault_mode": self.vault.mode}
         m = re.fullmatch(r"/api/proposals/([\w-]+)", path)
@@ -227,6 +229,41 @@ class App:
         m = re.fullmatch(r"/api/connectors/([\w-]+)/run", path)
         if m:
             return self.run_connector(m[1], body)
+        if path == "/api/cdn-ranges/fetch":
+            # the ONLY place a provider's published list is downloaded: an explicit user action, never automatic
+            from ..cdnranges import fetch_ranges, merge_snapshots, norm_provider, preset_urls, snapshots_from_text
+            from ..model import now_iso
+            prov = str(body.get("provider") or "").strip()
+            urls = [str(u).strip() for u in body.get("urls") or []] or ([str(body.get("url")).strip()] if body.get("url") else preset_urls(prov))
+            if not prov or not urls:
+                raise ApiError(400, "a provider is required, and a URL when the provider has no preset")
+            snaps = []
+            try:
+                for u in urls:
+                    text = fetch_ranges(u)
+                    for p, snap in snapshots_from_text(text, source="url", url=u, fetched_at=now_iso(), provider=prov).items():
+                        if p == norm_provider(prov):
+                            snaps.append(snap)
+            except ValueError as e:
+                raise ApiError(400, f"range fetch failed; the previous snapshot was kept: {e}") from None
+            if not snaps:
+                raise ApiError(400, f"no valid ranges found for '{prov}'; the previous snapshot was kept")
+            snap = snaps[0]
+            for s in snaps[1:]:
+                snap = merge_snapshots(snap, s)
+            snap["provider"], snap["source"] = norm_provider(prov), "url"
+            S.save_cdn_range(self.ws, snap, "url")
+            return {"ok": True, "snapshot": snap}
+        if path == "/api/cdn-ranges/paste":
+            from ..cdnranges import snapshot_from_text
+            from ..model import now_iso
+            prov = str(body.get("provider") or "").strip() or "custom"
+            try:
+                snap, invalid = snapshot_from_text(prov, str(body.get("text") or ""), source="manual", fetched_at=now_iso())
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
+            S.save_cdn_range(self.ws, snap, "manual")
+            return {"ok": True, "snapshot": snap, "invalid_lines": invalid[:20], "invalid_count": len(invalid)}
         if path == "/api/scan":
             return self.active_scan(body)
         if path == "/api/jobs":
@@ -336,6 +373,9 @@ class App:
         raise ApiError(404, "not found")
 
     def delete(self, path: str):
+        m = re.fullmatch(r"/api/cdn-ranges/([\w-]+)(?:/(url|manual))?", path)
+        if m:
+            return S.delete_cdn_range(self.ws, m[1], m[2] or "")
         m = re.fullmatch(r"/api/credentials/([\w-]+)", path)
         if m:
             if not self.vault.delete(m[1]):

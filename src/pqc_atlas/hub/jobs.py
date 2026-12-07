@@ -153,9 +153,10 @@ def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, r
     if priv:                                             # the user confirmed private targets: that confirmation belongs in the audit log
         AuditLog(Path(ws.dir) / "audit.jsonl").log("private_targets_confirmed", targets=priv[:50], authorized_by=authorized_by,
                                                   note="private addresses were offered and explicitly confirmed by the user; probing them needs a route from this machine (for example over a VPN)")
+    snaps = S.cdn_ranges_for_scan(ws)                     # stored CDN range snapshots: reference data for attribution, never scan targets
     sc = scope_from_dict({"run": {"name": "active-scan", "workers": 8, "timeout_seconds": 5, "retries": 1, "rate_limit_per_second": max(1, min(int(rate), 50))},
                           "authorization": {"active_scan": True, "authorized_by": authorized_by, "allowed_networks": cidrs, "allowed_hosts": hosts, "allowed_ports": ports, "excluded_hosts": excluded or []},
-                          "targets": {"network": tg}}, Path(ws.dir))
+                          "targets": {"network": tg}, **({"cdn_ranges": snaps} if snaps else {})}, Path(ws.dir))
     sc.progress = on_target                              # per-endpoint live progress (called from the probe, also on failure)
     run = run_scan(sc, str(Path(ws.dir) / "audit.jsonl"))
     src = "src-active-scan"

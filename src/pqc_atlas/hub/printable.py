@@ -111,6 +111,16 @@ def html_report(ws, title: str = "Cryptography readiness report") -> str:
         body.append("</section>")
     gaps = [a for a in cov["assets"] if a["status"] != "assessed"]
     gap_rows = "".join(f'<tr><td>{E(a["name"])}</td><td>{E(COV.get(a["status"], a["status"]))}</td><td>{E("; ".join(_missing(m) for m in (a.get("missing_methods") or [])[:3]) or "Nothing has been observed yet")}</td></tr>' for a in gaps)
+    cdn = S.cdn_fronted_findings(ws)
+    cdn_html = ""
+    if cdn:
+        cdn_rows = "".join(
+            f'<tr><td>{E(r["provider"])}</td><td>{len(r["endpoints"])}<br><span class="note">{E(", ".join(r["endpoints"][:8]) + (" ..." if len(r["endpoints"]) > 8 else ""))}</span></td>'
+            f'<td>{E(", ".join(r["matched_cidrs"][:6]) + (" ..." if len(r["matched_cidrs"]) > 6 else ""))}</td>'
+            f'<td>{E(r["snapshot_source"] + (f", {r['snapshot_age_days']} day(s) old" if r.get("snapshot_age_days") is not None else ""))}</td></tr>' for r in cdn)
+        cdn_html = (f'<h2>CDN-fronted endpoints</h2><p class="note">Attribution is inferred from the providers&rsquo; published IP ranges, not proof of proxying: '
+                    'the results for these endpoints describe the CDN edge, not the origin; each origin is a separate, unassessed target.</p>'
+                    f'<table><thead><tr><th>Provider</th><th>Endpoints</th><th>Matched ranges</th><th>Snapshot</th></tr></thead><tbody>{cdn_rows}</tbody></table>')
     llm = (f'<h2>Plain-language summary</h2><p class="note">Written by {E(reps[0]["model"])} on {E(reps[0]["generated"][:10])}. It rewrites the findings below; it is not an assessment.</p>{md_html(reps[0]["text"])}') if reps else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{E(title)}</title><style>
 body{{font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif;color:#1c2330;max-width:900px;margin:32px auto;padding:0 20px}}
@@ -127,6 +137,7 @@ table{{width:100%;border-collapse:collapse;margin:6px 0}}th,td{{text-align:left;
 {llm}
 <h2>What could not be checked</h2>
 {f'<table><thead><tr><th>Asset</th><th>Coverage</th><th>What is missing</th></tr></thead><tbody>{gap_rows}</tbody></table>' if gaps else '<p>Every asset was fully checked.</p>'}
+{cdn_html}
 <h2>Findings by asset</h2>
 {"".join(body) or "<p>No open findings.</p>"}
 <div class="foot">No finding does not mean secure or quantum-ready: check what was and was not assessed. This report never contains keys, tokens or configuration contents.</div>

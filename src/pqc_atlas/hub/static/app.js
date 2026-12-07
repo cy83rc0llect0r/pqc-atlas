@@ -481,7 +481,10 @@ const COV = ["assessed", "partially_assessed", "not_assessed", "inaccessible", "
 async function inventoryView() {
   const pre = Object.fromEntries(new URLSearchParams((location.hash.split("?")[1] || "")));
   const types = (await api("/api/types")).types.filter((t) => t.assets);
-  const f = { q: h("input", { type: "text", placeholder: "Search assets" }), type: h("select", {}, h("option", { value: "" }, "All types"), types.map((t) => h("option", { value: t.id }, `${t.label} (${t.assets})`))), cov: h("select", {}, h("option", { value: "" }, "Any coverage"), h("option", { value: "gaps", selected: pre.coverage === "gaps" }, "Not fully checked"), COV.map((c) => h("option", { value: c, selected: pre.coverage === c }, cap(c)))) };
+  const cdnProviders = (await api("/api/cdn-ranges")).providers;
+  const f = { q: h("input", { type: "text", placeholder: "Search assets" }), type: h("select", {}, h("option", { value: "" }, "All types"), types.map((t) => h("option", { value: t.id }, `${t.label} (${t.assets})`))),
+              cov: h("select", {}, h("option", { value: "" }, "Any coverage"), h("option", { value: "gaps", selected: pre.coverage === "gaps" }, "Not fully checked"), COV.map((c) => h("option", { value: c, selected: pre.coverage === c }, cap(c)))),
+              cdn: h("select", {}, h("option", { value: "" }, "Any CDN"), cdnProviders.map((p) => h("option", { value: p, selected: pre.cdn === p }, "behind " + p))) };
   const holder = h("div", {}), selbar = h("div", {}), picked = new Map(); let last = []; let offset = 0;
   const kids = h("input", { type: "checkbox" });
   const selAll = h("input", { type: "checkbox", title: "Select all shown", onclick: () => {
@@ -491,16 +494,18 @@ async function inventoryView() {
   const drawSel = () => selbar.replaceChildren(picked.size ? h("div", { class: "sel" }, h("b", {}, `${picked.size} selected`), h("button", { class: "pri", onclick: () => assessDialog([...picked.values()]) }, "Assess…"),
     h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${picked.size} asset${picked.size > 1 ? "s" : ""}, their ports and findings? This cannot be undone.`)) return; const r = await api("/api/assets/bulk-delete", { method: "POST", json: { ids: [...picked.keys()] } }); toast(r.deleted + " deleted"); picked.clear(); load(); }) }, "Delete…"), h("button", { onclick: () => { picked.clear(); load(); } }, "Clear")) : "");
   const load = () => guard(async () => {
-    const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, children: kids.checked ? "1" : "", limit: 10, offset })); last = d.items;
-    holder.replaceChildren(table([selAll, "Name", "Type", "Coverage", "Open findings", "Owner"], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }), h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—"] })), (r) => go("#/asset/" + enc(r.id))),
+    const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, cdn: f.cdn.value, children: kids.checked ? "1" : "", limit: 10, offset })); last = d.items;
+    holder.replaceChildren(table([selAll, "Name", "Type", "Coverage", "Open findings", "Owner"], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }),
+      h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null,
+        (a.cdn || []).map((p) => badge("cdn", "behind " + p))), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—"] })), (r) => go("#/asset/" + enc(r.id))),
       pager(d.total, offset, 10, (o) => { offset = o; load(); }));
     selAll.checked = last.length > 0 && last.every((a) => picked.has(a.id));
     selAll.indeterminate = !selAll.checked && last.some((a) => picked.has(a.id));
     drawSel();
   });
-  [f.q].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.type, f.cov, kids].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
+  [f.q].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.type, f.cov, f.cdn, kids].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
   page("Assets", "Everything discovered or declared, with how much of it was actually checked.", addBtn(),
-    h("div", { class: "bar" }, f.q, f.type, f.cov, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" })),
+    h("div", { class: "bar" }, f.q, f.type, f.cov, f.cdn, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" })),
     selbar, holder);
   keepLive(load);                 // the table refreshes as batches land; filters, page and selection are kept
   load();
@@ -674,6 +679,37 @@ async function roadmapView() {
 }
 
 // ------------------------------------------------------------------------------------------------------------ connections
+async function cdnRangesCard() {
+  const out = h("div", {});
+  const draw = () => guard(async () => {
+    const d = await api("/api/cdn-ranges");
+    const row = (s) => h("div", { class: "step" }, h("div", {}, h("b", {}, s.provider), " ", badge("connected", s.list_kind), " ",
+      s.stale ? badge("not_assessed", `stale (${s.age_days} days)`) : (s.age_days != null ? h("span", { class: "muted small" }, `${s.age_days} days old`) : null),
+      h("div", { class: "muted small" }, `${s.valid} range(s)` + ((s.invalid || 0) ? ` · ${s.invalid} invalid line(s) skipped` : "") +
+        ((s.private_flagged || []).length ? ` · ${(s.private_flagged || []).length} private/reserved (accepted, flagged)` : "") + (s.url ? ` · ${s.url}` : "")),
+      h("div", { class: "fix", style: "margin-top:4px" }, h("button", { class: "dng", onclick: () => guard(async () => { await api(`/api/cdn-ranges/${enc(s.provider)}/${s.list_kind}`, { method: "DELETE", json: {} }); toast("Removed"); draw(); }) }, "Remove")));
+    const prov = h("input", { type: "text", placeholder: "provider name, e.g. custom-cdn" });
+    const url = h("input", { type: "text", placeholder: "https://example.com/ips.txt", style: "width:100%" });
+    const ta = h("textarea", { rows: 4, style: "width:100%", placeholder: "203.0.113.0/24\n198.51.100.7\n# comments are fine" });
+    out.replaceChildren(h("p", { class: "muted" }, d.note),
+      d.ranges.length ? d.ranges.map(row) : h("p", { class: "muted" }, "No ranges stored yet. Scans then have nothing to attribute against."),
+      h("div", { class: "fix", style: "margin-top:10px" }, h("b", {}, "Fetch a published list: "), Object.entries(d.presets).map(([p]) =>
+        h("button", { onclick: () => guard(async () => { const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: p } }); toast(`Stored ${r.snapshot.valid} range(s) for ${p}`); draw(); }) }, p))),
+      h("div", { class: "fix", style: "margin-top:8px" }, prov, " ", url, " ", h("button", { onclick: () => guard(async () => {
+        if (!prov.value || !/^https:\/\//i.test(url.value)) return toast("A provider name and an https URL are required", true);
+        const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: prov.value, url: url.value } });
+        toast(`Stored ${r.snapshot.valid} range(s)`); draw();
+      }) }, "Fetch URL")),
+      h("details", { style: "margin-top:10px" }, h("summary", {}, "Paste ranges"), h("p", { class: "help" }, "One CIDR or IP per line. A 'provider: name' line switches the section; 'name: cidr' tags one line."), ta, " ",
+        h("button", { onclick: () => guard(async () => {
+          if (!ta.value.trim() || !prov.value) return toast("A provider name and at least one range are required", true);
+          const r = await api("/api/cdn-ranges/paste", { method: "POST", json: { provider: prov.value, text: ta.value } });
+          toast(`Stored ${r.snapshot.valid} range(s)` + (r.invalid_count ? `, ${r.invalid_count} invalid line(s)` : "")); draw();
+        }) }, "Save pasted ranges")));
+  });
+  await draw();
+  return h("div", { class: "card" }, h("h2", {}, "CDN ranges (edge attribution)"), out);
+}
 async function connectionsView() {
   const [c, s] = await Promise.all([api("/api/connectors"), api("/api/sources")]);
   const GROUPS = [["CDN", "cdn"]];
@@ -697,11 +733,12 @@ async function connectionsView() {
   };
   const histBody = h("div", {});
   const hist = h("details", {}, h("summary", {}, "History"), histBody);
+  const cdnCard = await cdnRangesCard();
   const refreshHist = async () => { const s2 = await api("/api/sources");
     histBody.replaceChildren(table(["Source", "Last run", "Result"], s2.sources.map((x) => ({ cells: [x.name, fmtT(x.last_run || x.created), x.last_status ? `${cap(x.last_status)} ${x.last_detail || ""}` : "Imported"] })))); };
   page("Connections", "Read-only connections that fetch configuration for you. Keys are stored encrypted, never shown again, and you can replace or delete them at any time.", null,
     h("div", { class: "note" }, vault), GROUPS.map(([t, key]) => c.connectors.some((k) => k.category === key) ? h("div", { class: "card" }, h("h2", {}, t), c.connectors.filter((k) => k.category === key).map(row)) : null),
-    hist);
+    cdnCard, hist);
   keepLive(() => guard(refreshHist));           // run results land without rebuilding the cards (an open upload box stays)
   await refreshHist();
 }
