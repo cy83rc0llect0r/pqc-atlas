@@ -20,6 +20,9 @@ Open the printed URL once; the token becomes a cookie. Single user, local, no lo
 | Migration | Phased roadmap with prerequisites, verification and progress; classical fixes separate from PQC migration |
 | Export | CSV (findings, inventory, coverage, CMDB), JSON, SARIF, CycloneDX CBOM, SIEM JSONL, Markdown, HTML report |
 
+## Modes: single-user (default) or multi-user
+`pqc-atlas serve` defaults to **single-user local mode**: one workspace, the printed URL token, zero dependencies, offline. `--multi-user` (or `PQC_ATLAS_MULTI_USER=1`) selects **multi-user mode**: user accounts with a login page, a one-time admin-setup link printed at startup, sessions revoked on logout, and **one sealed workspace per user** — a user's assets, findings, evidence, vault and runs live in their own directory, so no user can see any other user's data; this is isolation by construction (separate databases, separate vault keys), not row filters. Personal API tokens (Settings) authenticate scripts and the planned MCP server via `Authorization: Bearer <token>`; only their SHA-256 hash is stored.
+
 ## Assess, and being asked mid-run
 **Assets -> select -> Assess** (or **Connections -> Connect / Refresh**) starts a job. Steps run in order: authorised network probes, connection refreshes, and probes of origin addresses discovered behind a CDN. When a step needs something, the run **pauses and asks**: an API key (stored encrypted, then the step retries; a rejected key is replaced, not duplicated), authorisation to probe addresses it just found, or whether to add hosts a CDN zone revealed (DNS-only and origin addresses, private ones too — private addresses are normal scan targets when this machine can route to them, for example over a VPN; the answer is remembered so the next refresh does not ask again). Answer, and it continues; **Skip** marks the step skipped and the asset stays a reported gap.
 

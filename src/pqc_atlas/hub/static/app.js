@@ -26,6 +26,7 @@ async function api(path, opt = {}) {
   if (opt.raw) { o.body = opt.raw; o.headers["X-Filename"] = opt.filename; o.headers["Content-Type"] = "application/octet-stream"; }
   const r = await fetch(path, o);
   const t = await r.text(); let d; try { d = JSON.parse(t); } catch { d = { error: t }; }
+  if (r.status === 401 && !location.hash.startsWith("#/login")) location.hash = "#/login";   // session gone: back to the login page
   if (!r.ok) throw new Error(d.error || "Request failed (" + r.status + ")");
   return d;
 }
@@ -150,7 +151,7 @@ async function route() {
   const k = (a || "").split("?")[0];
   $("#links").replaceChildren(...NAV.map(([r, l]) => h("a", { href: "#/" + r, class: (PARENT[k] || k) === r ? "on" : "" }, svgIcon(r), l)));
   closeModal();
-  const V = { "": overview, add: addView, inventory: inventoryView, findings: findingsView, coverage: coverageView, migration: roadmapView, connections: connectionsView, export: reportsView, activity: activityView, settings: settingsView, asset: () => assetView(decodeURIComponent(b || "")), job: () => jobView(b) };
+  const V = { "": overview, add: addView, login: loginView, inventory: inventoryView, findings: findingsView, coverage: coverageView, migration: roadmapView, connections: connectionsView, export: reportsView, activity: activityView, settings: settingsView, asset: () => assetView(decodeURIComponent(b || "")), job: () => jobView(b) };
   await guard(() => (V[k] || overview)());
 }
 // One Server-Sent-Events stream for all job state: the server pushes the full snapshot the moment anything changes
@@ -359,6 +360,41 @@ function promptCard(j) {
     p.targets ? h("p", { class: "small" }, h("b", {}, "Targets: "), p.targets) : null, fields,
     p.type === "credentials" && p.no_store ? h("p", { class: "help" }, "These values are used once, in memory, and are not stored.") : p.type === "credentials" ? h("label", { class: "inl" }, save, "Store this encrypted so I don't ask again (you can replace or delete it in Connections)") : p.confirm_label ? h("label", { class: "inl" }, conf, p.confirm_label) : null,
     h("div", { class: "row", style: "margin-top:10px" }, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => answer({ values: collect(), save: save.checked, confirm: conf.checked }) }, "Continue"), " ", p.can_skip ? h("button", { onclick: () => answer({ skip: true }) }, "Skip this step") : null)));
+}
+
+// ------------------------------------------------------------------------------------------------------------ login (multi-user mode)
+async function loginView() {
+  const st = await api("/api/auth/state");
+  const body = h("div", { class: "card", style: "max-width:420px;margin:60px auto" });
+  if (st.mode === "local") {                                   // single-user hub: the printed URL token is the login
+    body.replaceChildren(h("h2", {}, "Single-user hub"), h("p", { class: "muted" }, "This hub has no user accounts. Open the URL printed by `pqc-atlas serve` - it contains the access token."));
+    page("Login", "", null, body);
+    return;
+  }
+  const err = h("div", { class: "note err", style: "display:none" });
+  const user = h("input", { type: "text", placeholder: "Username", autocomplete: "username" });
+  const pass = h("input", { type: "password", placeholder: "Password", autocomplete: "current-password" });
+  const show = (title, why, btn, act) => {
+    body.replaceChildren(h("h2", {}, title), why, err, h("label", {}, "Username"), user, h("label", {}, "Password"), pass,
+      h("p", { style: "margin-top:14px" }, h("button", { class: "pri", onclick: act }, btn)));
+  };
+  const submit = async (kind) => {
+    err.style.display = "none";
+    if (!user.value.trim() || !pass.value) return err.replaceChildren("Fill in both fields.") || (err.style.display = "");
+    try {
+      const json = { username: user.value.trim(), password: pass.value };
+      if (kind === "bootstrap") json.setup = new URLSearchParams(location.search).get("setup") || "";
+      await api("/api/auth/" + kind, { method: "POST", json });
+      location.hash = "#/";
+      location.reload();                                        // fresh state under the new session
+    } catch (e) { err.replaceChildren(e.message || String(e)); err.style.display = ""; }
+  };
+  if (st.needs_bootstrap) {
+    show("Create the administrator", h("p", { class: "muted" }, "First run of this hub. This link works once; afterwards everyone logs in here."), "Create account and open", () => submit("bootstrap"));
+  } else {
+    show("Log in", h("p", { class: "muted" }, "Each user sees only their own assets, findings and runs."), "Log in", () => submit("login"));
+  }
+  page("Log in", "", null, body);
 }
 
 // ------------------------------------------------------------------------------------------------------------ overview
@@ -878,6 +914,26 @@ async function reportsView() {
   keepLive(() => guard(refresh));   // a report written by a running job appears here; open reports stay open
   await refresh();
 }
+function tokenCard() {
+  // Personal API tokens: authenticate scripts and the future MCP with 'Authorization: Bearer <token>'.
+  const out = h("div", {});
+  const label = h("input", { type: "text", placeholder: "What is this token for? (for example: mcp server)" });
+  const draw = () => guard(async () => {
+    const t = (await api("/api/auth/tokens")).tokens;
+    out.replaceChildren(
+      h("p", { class: "muted" }, "Use a token in the Authorization header: Bearer <token>. It is shown once when you create it; only its hash is stored. Deleting it stops everything using it."),
+      t.length ? table(["Label", "Created", "Last used", ""], t.map((x) => ({ id: x.id, cells: [x.label, fmtT(x.created), x.last_used ? fmtT(x.last_used) : "never", h("button", { class: "dng", onclick: () => guard(async () => { await api("/api/auth/tokens/" + x.id, { method: "DELETE" }); toast("Token deleted"); draw(); }) }, "Delete")] }))) : h("p", { class: "muted" }, "No tokens yet."),
+      h("div", { class: "row", style: "margin-top:8px" }, label, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => guard(async () => {
+        const r = await api("/api/auth/tokens", { method: "POST", json: { label: label.value } });
+        out.replaceChildren(h("div", { class: "note ok" }, "Copy it now - it is shown once: ", h("code", {}, r.token.token),
+          h("p", {}, h("button", { onclick: () => navigator.clipboard.writeText(r.token.token).then(() => toast("Copied")) }, "Copy"), " ", h("button", { onclick: () => draw() }, "Back"))));
+      }) }, "Create token"))));
+  });
+  const card = h("div", { class: "card" }, h("h2", {}, "API tokens"), out);
+  draw();
+  return card;
+}
+
 async function settingsView() {
   const t = (await api("/api/types")).types;
   const cfg = await api("/api/settings");
@@ -888,8 +944,14 @@ async function settingsView() {
   const rtr = h("input", { type: "number", min: 1, max: 5, value: cfg.scan_retries ?? 3 });
   const lf = { on: h("input", { type: "checkbox", checked: lc.enabled }), prov: h("select", {}, Object.entries(L.providers).map(([k, v]) => h("option", { value: k, selected: k === lc.provider }, v.label))), model: h("input", { type: "text", value: lc.model, placeholder: "Exactly as the endpoint expects, e.g. vendor/model-name" }), base: h("input", { type: "text", value: lc.base_url, placeholder: "" }), mt: h("input", { type: "text", value: String(lc.max_tokens || 8000) }), key: h("input", { type: "password", autocomplete: "off", placeholder: lc.has_key ? "A key is stored. Type to replace it." : "API key" }) };
   const defs = () => { const d = L.providers[lf.prov.value]; lf.model.placeholder = d.model; lf.base.placeholder = d.base_url; }; lf.prov.addEventListener("change", defs); defs();
+  const auth = await api("/api/auth/state");
+  const logoutCard = auth.mode === "multi" ? h("div", { class: "card" }, h("h2", {}, "Account"),
+    h("p", { class: "muted" }, `Logged in as ${auth.user ? auth.user.username : "?"}. Each user sees only their own assets, findings and runs.`),
+    h("p", {}, h("button", { class: "dng", onclick: () => guard(async () => { await api("/api/auth/logout", { method: "POST", json: {} }); location.hash = "#/login"; location.reload(); }) }, "Log out"))) : null;
   const saveLlm = (extra) => api("/api/llm", { method: "PUT", json: { enabled: lf.on.checked, provider: lf.prov.value, max_tokens: lf.mt.value, model: lf.model.value, base_url: lf.base.value, api_key: lf.key.value || undefined, ...extra } });
   page("Settings", "Asset types are data, not code: add one and it is available everywhere straight away.", null,
+    logoutCard,
+    auth.mode === "multi" ? tokenCard() : null,
     h("div", { class: "card" }, h("h2", {}, "Plain-language report (optional)"), h("p", { class: "muted" }, "Off by default. The assessment itself never uses an AI model. When on, a model only rewrites your findings as a readable briefing. Sent: counts, asset names and types, finding titles, priorities and coverage. Never keys, certificates' private material, configuration contents or raw evidence."),
       h("label", { class: "inl" }, lf.on, "Make the report writer available"),
       h("div", { class: "row" }, h("div", {}, h("label", {}, "Provider"), lf.prov), h("div", {}, h("label", {}, "Model ", h("small", {}, "(required for a custom endpoint)")), lf.model)), h("label", {}, "Endpoint ", h("small", {}, "(optional)")), lf.base, h("label", {}, "Max output tokens ", h("small", {}, "(reasoning models need a lot; raise it if reports come back empty)")), lf.mt, h("label", {}, "API key"), lf.key,

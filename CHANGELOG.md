@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added (multi-user mode)
+- **`--multi-user` flag on `pqc-atlas serve`** (env: `PQC_ATLAS_MULTI_USER=1`): a feature flag selecting the mode. Default **off** = today's single-user local mode, unchanged (one workspace, the printed URL token, works offline on a laptop). On = user accounts: a login page, one-time admin bootstrap link printed at startup, server-side sessions (7-day expiry, revoked on logout), PBKDF2-HMAC-SHA256 passwords (600k iterations, stdlib only), and **one sealed workspace per user** — each user's assets, findings, uploaded evidence, credential vault and runs live in their own directory with their own database, so no user can ever see another user's files or analysis; that is isolation by construction, not by query filters.
+- **Personal API tokens** (multi-user mode): created in Settings with a label, shown once, stored only as a SHA-256 hash; authenticate scripts and the planned MCP server via `Authorization: Bearer <token>` (the `X-Token` header keeps working). Deleting a token immediately stops everything using it.
+
 ### Changed (progress for everything slow)
 - **Bulk delete** now runs as a background job with per-asset live progress ("12 of 20 deleted"); the Assets table empties as it goes. **Bulk finding updates** (status/owner/team) also run as jobs. Both endpoints return a `job_id`; no schema change.
 

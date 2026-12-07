@@ -538,7 +538,7 @@ def test_llm_retry_route_and_per_asset_assess_data(tmp_path, tls_servers):
         _th.Thread(target=srv.serve_forever, daemon=True).start()
         ws.set_setting("llm", {"enabled": True, "provider": "openai", "model": "m1", "base_url": f"http://127.0.0.1:{srv.server_address[1]}", "auto": False})
         v = Vault(ws); v.put("llm", "k", {"api_key": "SK"})
-        app.vault = v
+        app.ctx.vault = v            # App exposes the per-request ctx; swap the vault inside it
         r = app.post("/api/llm/retry", {}, None, {})
         j = wait_job(app, r["job_id"])
         assert j.status == "done" and j.result["report"]["text"] == "Retry report text" and j.result["report"]["scope"] == "all assets"

@@ -169,7 +169,8 @@ def cmd_serve(a):
     if a.passphrase_env and not pw:
         print(f"environment variable {a.passphrase_env} is empty or unset", file=sys.stderr)
         return 2
-    return serve(a.data, a.host, a.port, pw, open_browser=a.open)
+    multi = a.multi_user or os.environ.get("PQC_ATLAS_MULTI_USER", "") in ("1", "true", "yes")
+    return serve(a.data, a.host, a.port, pw, open_browser=a.open, multi_user=multi)
 
 
 def main(argv=None):
@@ -225,6 +226,7 @@ def main(argv=None):
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--passphrase-env", metavar="VAR", help="derive the credential-vault key from the passphrase in this environment variable (key never stored on disk)")
+    sv.add_argument("--multi-user", action="store_true", help="user accounts with login (one sealed workspace per user); default off = single-user local mode with the printed URL token. Env: PQC_ATLAS_MULTI_USER=1")
     sv.add_argument("--open", action="store_true", help="open the browser")
     sv.set_defaults(fn=cmd_serve)
     sp.add_parser("kb", help="print the knowledge base").set_defaults(fn=cmd_kb)
