@@ -408,17 +408,26 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
     neg = R.get("negotiated")
     if neg:
         gname = D.TLS_GROUPS.get(neg["group"], f"0x{neg['group']:04x}") if neg["group"] is not None else None
-        algo = _group_algo(gname) if gname else kb.UNKNOWN
-        pq = bool((kb.get(algo) or {}).get("pqc"))
-        ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=algo if algo != kb.UNKNOWN else (gname or "unknown-group"),
-                             method=M, evidence_kind="confirmed_observed", location=loc, usage_state="observed_in_use", api="tls.negotiated_group",
-                             params={"group": gname}, title=f"TLS 1.3 key exchange group selected by server: {gname}",
-                             detail={"client_offer": "X25519MLKEM768 + x25519 key shares; groups x25519, secp256r1, secp384r1",
-                                     "server_hello_key_share_len": neg.get("key_share_len"), "hello_retry_request": neg.get("hrr")},
-                             attrs={"protocol": "tls", "passive_collection_possible": True,
-                                    "stack_pqc_capable": None},
-                             limitations=["selection reflects this ClientHello; clients with different offers may negotiate differently",
-                                          "handshake not completed (no decapsulation key); selection observed at ServerHello"]))
+        if gname:
+            algo = _group_algo(gname)
+            pq = bool((kb.get(algo) or {}).get("pqc"))
+            ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=algo if algo != kb.UNKNOWN else (gname or "unknown-group"),
+                                 method=M, evidence_kind="confirmed_observed", location=loc, usage_state="observed_in_use", api="tls.negotiated_group",
+                                 params={"group": gname}, title=f"TLS 1.3 key exchange group selected by server: {gname}",
+                                 detail={"client_offer": "X25519MLKEM768 + x25519 key shares; groups x25519, secp256r1, secp384r1",
+                                         "server_hello_key_share_len": neg.get("key_share_len"), "hello_retry_request": neg.get("hrr")},
+                                 attrs={"protocol": "tls", "passive_collection_possible": True,
+                                        "stack_pqc_capable": None},
+                                 limitations=["selection reflects this ClientHello; clients with different offers may negotiate differently",
+                                              "handshake not completed (no decapsulation key); selection observed at ServerHello"]))
+        else:
+            # TLS 1.3 was accepted but no key_share could be parsed from the ServerHello, so no group is
+            # known to have been selected. Report that as a gap rather than as a selected group named None.
+            ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm="unknown-group", method=M, evidence_kind="confirmed_observed",
+                                 location=loc, usage_state="observed_in_use", api="tls.negotiated_group",
+                                 title="TLS 1.3 negotiated, but the selected key-exchange group could not be read from the ServerHello",
+                                 attrs={"protocol": "tls", "ambiguous": True},
+                                 limitations=["the ServerHello carried no parsable key_share; the negotiated group is unknown"]))
         if neg.get("suite") is None or not D.TLS_CIPHER_SUITES.get(neg["suite"]):
             ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=f"unknown-suite-0x{neg['suite']:04x}", method=M, evidence_kind="confirmed_observed",
                                  location=loc, usage_state="observed_in_use", api="tls.negotiated_cipher", title="Unrecognised negotiated cipher suite",
@@ -442,13 +451,30 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
                                               "authentication (certificate signature) remains classical unless a PQ certificate is observed"]))
     # cipher suites: grouped per algorithm family (one finding per family, suites listed in detail)
     fams: dict = {}
+    unknown_suites: set[int] = set()
     if neg and D.TLS_CIPHER_SUITES.get(neg["suite"]):
         _collect_suite_fam(fams, D.TLS_CIPHER_SUITES[neg["suite"]], negotiated=True)
     for su in R.get("suites13", []):
-        _collect_suite_fam(fams, D.TLS_CIPHER_SUITES.get(su))
+        name = D.TLS_CIPHER_SUITES.get(su)
+        if name:
+            _collect_suite_fam(fams, name)
+        else:
+            unknown_suites.add(su)
     for su in R.get("suites12", []):
-        _collect_suite_fam(fams, D.TLS_CIPHER_SUITES.get(su))
+        name = D.TLS_CIPHER_SUITES.get(su)
+        if name:
+            _collect_suite_fam(fams, name)
+        else:
+            unknown_suites.add(su)
     _emit_suite_families(ctx, ep, fams, loc, M)
+    # A suite the knowledge base cannot name is still something the server OFFERS. Dropping it would
+    # hide configured crypto (a weak suite merely offered, not negotiated) while the handshake is
+    # recorded as "success", so surface each one for triage instead of guessing its properties.
+    for su in sorted(unknown_suites):
+        ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=f"unknown-suite-0x{su:04x}", method=M, evidence_kind="confirmed_observed",
+                             location=loc, usage_state="configured", api="tls.supported_suite", title=f"Server offers cipher suite 0x{su:04x}, which is not in the knowledge base",
+                             detail={"suite_code": su}, attrs={"protocol": "tls", "ambiguous": True},
+                             limitations=["suite codepoint observed in the server's offer; its key exchange, cipher and MAC could not be determined"]))
     # TLS 1.2 flight
     fl12 = R.get("tls12")
     if fl12 and fl12.hello:
