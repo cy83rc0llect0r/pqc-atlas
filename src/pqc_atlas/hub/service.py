@@ -895,8 +895,9 @@ def reapply_inaccessible_policy(ws: Workspace):
     rollup(ws)
 
 
-def delete_assets(ws: Workspace, ids: list[str]) -> int:
-    """Hard delete (asset, its children, their findings, coverage and relationships). History events stay, so deletion is itself recorded."""
+def delete_assets(ws: Workspace, ids: list[str], progress=None) -> int:
+    """Hard delete (asset, its children, their findings, coverage and relationships). History events stay, so deletion is itself recorded.
+    `progress(done, total)` is called after each asset so a background job can show live progress on large deletes."""
     todo, seen = list(ids), set()
     while todo:
         i = todo.pop()
@@ -905,6 +906,7 @@ def delete_assets(ws: Workspace, ids: list[str]) -> int:
         seen.add(i)
         todo += [r["id"] for r in ws.q("SELECT id FROM assets WHERE parent_id=?", (i,))]
     n = 0
+    total = len(seen)
     for i in seen:
         row = ws.one("SELECT name FROM assets WHERE id=?", (i,))
         if not row:
@@ -915,6 +917,8 @@ def delete_assets(ws: Workspace, ids: list[str]) -> int:
         ws.x("DELETE FROM assets WHERE id=?", (i,))
         ws.event("asset", i, "deleted", "user", note=row["name"])
         n += 1
+        if progress:
+            progress(n, total)
     return n
 
 

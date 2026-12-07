@@ -223,7 +223,19 @@ class App:
             ids = [i for i in (body.get("ids") or []) if isinstance(i, str)]
             if not ids:
                 raise ApiError(400, "no assets selected")
-            return {"ok": True, "deleted": S.delete_assets(self.ws, ids)}
+            # a delete of many assets (each with children, findings, coverage) takes time: it runs as a job
+            # with per-asset progress, and the Assets table (live) empties as it goes
+            def do_delete(job, st):
+                st["detail"] = f"Deleting {len(ids)} asset(s) with their children, findings and coverage"
+                # per-asset progress: the run page (and the top bar) shows how far the delete is
+                def prog(done, total):
+                    job.progress = {"done": done, "total": total, "unit": "assets"}
+                    st["detail"] = f"{done} of {total} deleted"
+                deleted = S.delete_assets(self.ws, ids, progress=prog)
+                st["detail"] = f"Deleted {deleted} asset(s)"
+                return {"ok": True, "deleted": deleted}
+            j = self.jobs.start_bg(f"Delete {len(ids)} asset(s)", do_delete, "Delete the assets")
+            return {"job_id": j.id}
         if path == "/api/assets/bulk-text":
             items = I.items_from_hostlist(body.get("text", ""))
             if not items:
@@ -256,7 +268,16 @@ class App:
         if path == "/api/findings/bulk":
             if body.get("status") and body["status"] not in FINDING_STATUSES:
                 raise ApiError(400, "invalid status")
-            return {"updated": S.bulk_update(ws, body.get("ids") or [], status=body.get("status"), owner=body.get("owner"), team=body.get("team"), note=body.get("note"))}
+            fids = list(body.get("ids") or [])
+            kw = dict(status=body.get("status"), owner=body.get("owner"), team=body.get("team"), note=body.get("note"))
+            if not fids:
+                return {"updated": 0}
+            # updating a large selection walks every finding: a job, so the request returns immediately
+            def do_update(job, st):
+                st["detail"] = f"Updating {len(fids)} finding(s)"
+                return {"updated": S.bulk_update(ws, fids, **kw)}
+            j = self.jobs.start_bg(f"Update {len(fids)} finding(s)", do_update, "Apply the bulk update")
+            return {"job_id": j.id}
         if path == "/api/credentials":
             kind = body.get("kind", "")
             if kind not in CN.REGISTRY:

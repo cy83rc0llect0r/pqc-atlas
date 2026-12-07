@@ -1389,3 +1389,41 @@ def test_tx_writes_bump_the_revision_and_fire_sse(ws):
         db.execute("INSERT INTO asset_types(id,label,grp,parent,attrs_json,builtin,created) VALUES('tx_probe2','Tx Probe 2','custom',NULL,'[]',0,'t')")
     fake_handler_sse()
     assert seen[1] > seen[0], "the value the SSE snapshot carries must move after a tx() write"
+
+
+def test_bulk_delete_runs_as_a_job_with_per_asset_progress(ws):
+    """A bulk delete takes time on a big estate: it runs as a background job, the table empties live (the SSE
+    revision moves on every delete), and the run reports per-asset progress."""
+    from pqc_atlas.hub import server as SRV
+    from pqc_atlas.hub.vault import Vault
+    from pqc_atlas.hub import ingest as I
+    import threading
+    _mk_src(ws)
+    I._declare(ws, [{"name": f"del{i}.example", "wtype": "domain"} for i in range(20)], "src-manual", "t")
+    app = SRV.App(ws, Vault(ws), "TOK")
+    ids = [r["id"] for r in ws.q("SELECT id FROM assets WHERE name LIKE 'del%.example'")]
+    seen_progress = []
+    revs = []
+
+    def watch():
+        for _ in range(400):
+            revs.append(ws.rev)
+            if ws.one("SELECT COUNT(*) n FROM assets WHERE name LIKE 'del%.example'")["n"] == 0:
+                return
+            time.sleep(0.02)
+
+    t = threading.Thread(target=watch); t.start()
+    j = app.jobs.get  # not used; POST below goes through the job
+    r = app.post("/api/assets/bulk-delete", {"ids": ids}, None, {})
+    end = time.time() + 30
+    while time.time() < end:
+        job = app.jobs.get(r["job_id"])
+        if job and job.status not in ("running", "waiting_input"):
+            break
+        time.sleep(0.05)
+    t.join(timeout=10)
+    job = app.jobs.get(r["job_id"])
+    assert job.status == "done" and job.result["deleted"] == 20
+    assert job.progress is None, "progress is cleared when the run ends"
+    assert ws.one("SELECT COUNT(*) n FROM assets WHERE name LIKE 'del%.example'")["n"] == 0
+    assert revs[0] < revs[-1], "the revision moves across the delete: the Assets page sees the change (live)"

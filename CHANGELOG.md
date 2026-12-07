@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed (progress for everything slow)
+- **Bulk delete** now runs as a background job with per-asset live progress ("12 of 20 deleted"); the Assets table empties as it goes. **Bulk finding updates** (status/owner/team) also run as jobs. Both endpoints return a `job_id`; no schema change.
+
 ### Changed (concurrency, part 2: slow work leaves the request thread)
 - Every slow POST handler now returns immediately with a `job_id` and runs in a background job with live status: the subdomain lookup (crt.sh, up to 30 s), CDN-range list downloads, the report writer (test / write / rewrite, up to its 120 s timeout), direct connector runs, direct authorised scans, and **upload -> confirm imports** (an archive import can run the whole engine). The top bar shows each run; cards that wait for a result (Add assets with subdomain lookup, proposal import, range fetch buttons) follow the run and update in place.
 - Known multi-user note: the hub still has a single shared URL token and no per-user identity; the audit log records "user" vs "system" only, plus the authorisation reference typed for active scans. Adding real user identity is a separate feature.
