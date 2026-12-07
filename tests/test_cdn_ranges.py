@@ -391,3 +391,35 @@ def test_active_scan_injects_stored_ranges_assets_filter_and_printable_table(tmp
         assert "quantum-safe" not in html.lower()
     finally:
         ws.close()
+
+
+def test_attribution_anchor_is_not_inventory_but_its_finding_stays(tmp_path, tls_servers):
+    """The cdn-edge:<provider> asset is a grouping anchor for the ONE-per-provider finding, not inventory:
+    Assets, Coverage and Overview never list it; Findings still groups under it. A CDN is a 'cdn' type
+    (CDN / edge provider), never a SaaS platform, and pre-cdn-type anchors are migrated away."""
+    from pqc_atlas.hub import jobs as J, service as S
+    from pqc_atlas.hub.db import Workspace
+    port = tls_servers["classical"]
+    ws = Workspace(tmp_path / "w")
+    try:
+        # a legacy anchor from before the type fix: saas-typed, with an open attribution finding on it
+        ws.x("INSERT INTO assets(id,type,name,core_type,core_json,attrs_json,first_seen,last_seen,cov_status,archived) VALUES('saas-legacy1','saas_platform','cdn-edge:loopcdn','saas_dependency','{\"identifiers\":{}}','{}','t','t','assessed',0)")
+        ws.x("INSERT INTO findings(id,asset_id,priority,track,algorithm,usage_state,evidence_quality,confidence,title,location,core_json,row_json,status,first_seen,last_seen) VALUES('f-legacy','saas-legacy1','P4','informational','CDN-EDGE','observed_in_use','inferred','low','legacy attribution','cdn-edge:loopcdn','{}','{}','open','t','t')")
+        S.save_cdn_range(ws, R.snapshot_from_text("loopcdn", "127.0.0.0/8", source="manual",
+                                                  fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))[0], "manual")
+        J.active_scan(ws, "TICKET-CDN", ["127.0.0.1"], [], [port], rate=10, label="anchor visibility")
+        names = [i["name"] for i in S.list_assets(ws, children=True)["items"]]
+        assert f"127.0.0.1:{port}" in names
+        assert not [n for n in names if n.startswith("cdn-edge:")], "grouping anchors must not appear in Assets"
+        assert not [a["name"] for a in S.coverage_view(ws)["assets"] if a["name"].startswith("cdn-edge:")]
+        d = S.dashboard(ws)
+        assert not [t for t in d["asset_types"] if t["type"] in ("saas_platform", "saas_dependency")]
+        # the grouped finding still exists, grouped under the (hidden) anchor, typed 'cdn' (not SaaS)
+        f = ws.one("SELECT asset_id, core_json FROM findings WHERE algorithm='CDN-EDGE' AND status IN ('open','triaged','in_progress')")
+        assert f and f["asset_id"].startswith("cdn-")
+        assert S.list_findings(ws)["total"] >= 1
+        # the legacy anchor was archived and its finding resolved: no duplicate attribution
+        assert ws.one("SELECT archived FROM assets WHERE id='saas-legacy1'")["archived"] == 1
+        assert ws.one("SELECT status FROM findings WHERE id='f-legacy'")["status"] == "resolved"
+    finally:
+        ws.close()

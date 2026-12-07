@@ -955,8 +955,8 @@ def _emit_cdn_attribution(ctx: Ctx, total: int):
         names = sorted({e["endpoint"] for e in eps})
         cidrs = sorted({c for e in eps for _p, c in (e.get("matches") or [])})
         age = cdnranges.snapshot_age_days(snap)
-        a = ctx.add_asset(make_asset("saas_dependency", f"cdn-edge:{prov}", None, provider=prov, kind="cdn_edge_attribution"), "cdn.range_attribution")
-        a.context["wtype"] = "saas_platform"
+        a = ctx.add_asset(make_asset("cdn", f"cdn-edge:{prov}", None, provider=prov, account=None, kind="cdn_edge_attribution"), "cdn.range_attribution")
+        a.context["wtype"] = "cdn"                     # the taxonomy's own 'CDN / edge provider' type (a CDN is not a SaaS platform)
         ctx.cov.record(a.id, "cdn.range_attribution", "success", f"{len(names)} endpoint(s) attributed to {prov} edge ranges from {snap.get('source') or 'manual'} list"
                        + (f" (snapshot {age} day(s) old)" if age is not None else ""), plane="network")
         ctx.emit(Observation(

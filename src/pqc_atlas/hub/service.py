@@ -18,6 +18,10 @@ CORE_TO_WTYPE = {"host": "server", "network_endpoint": "endpoint", "saas_depende
 OPEN_STATES = ("open", "triaged", "in_progress")
 ACTIVE_STATES = OPEN_STATES + ("mitigated",)
 FIELD_STATES = ("confirmed", "inferred", "missing", "not_applicable")
+# The grouped CDN-attribution finding needs an asset to live on (one per provider, listing every affected
+# endpoint). That anchor is a grouping artefact, NOT discovered infrastructure: it is hidden from the
+# inventory/coverage/overview lists and only appears as the finding's group in Findings.
+ANCHOR_HIDE = "NOT (name LIKE 'cdn-edge:%' AND core_type IN ('cdn', 'saas_dependency'))"   # saas_dependency: pre-1.1 anchors
 SCANNABLE_TYPES = frozenset({"domain", "subdomain", "ip_address", "ip_range", "endpoint", "server", "vm", "web_server", "load_balancer",
                              "reverse_proxy", "api_gateway", "waf", "firewall", "vpn_gateway", "router", "switch", "service"})
 
@@ -124,6 +128,13 @@ def ingest_run(ws: Workspace, run: RunResult, source_id: str | None, kind: str =
                type_overrides: dict | None = None, class_info: dict | None = None) -> dict:
     now = now_iso()
     type_overrides, class_info = type_overrides or {}, class_info or {}
+    # migration: CDN-attribution anchors were 'saas_dependency' before they became the 'cdn' type — archive the
+    # old ones and resolve their findings, so a workspace cannot end up with two attribution findings per provider
+    legacy = [r["id"] for r in ws.q("SELECT id FROM assets WHERE archived=0 AND core_type='saas_dependency' AND name LIKE 'cdn-edge:%'")]
+    if legacy:
+        marks = ",".join("?" * len(legacy))
+        ws.x(f"UPDATE assets SET archived=1 WHERE id IN ({marks})", legacy)
+        ws.x(f"UPDATE findings SET status='resolved', resolved_at=? WHERE asset_id IN ({marks}) AND status IN ('open','triaged','in_progress','mitigated')", (now, *legacy))
     rows = {r["finding_id"]: r for r in core.inventory_rows(run)}
     cov_by_asset: dict[str, list] = defaultdict(list)
     for c in run.coverage:
@@ -380,7 +391,7 @@ def snapshot_metrics(ws: Workspace, run_id: str = "", label: str = ""):
     by_status = {r["status"]: r["n"] for r in ws.q("SELECT status, COUNT(*) n FROM findings GROUP BY status")}
     by_prio = {r["priority"]: r["n"] for r in ws.q(f"SELECT priority, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY priority")}
     by_track = {r["track"]: r["n"] for r in ws.q(f"SELECT track, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY track")}
-    cov = {r["cov_status"]: r["n"] for r in ws.q("SELECT cov_status, COUNT(*) n FROM assets WHERE archived=0 AND parent_id IS NULL GROUP BY cov_status")}
+    cov = {r["cov_status"]: r["n"] for r in ws.q(f"SELECT cov_status, COUNT(*) n FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE} GROUP BY cov_status")}
     # additive split: positive/informational observations (quantum risk AND hndl both "none") vs everything else;
     # open_by_priority still carries the raw total
     is_obs = "(json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none')"
@@ -398,14 +409,14 @@ def trend(ws: Workspace) -> list[dict]:
 def dashboard(ws: Workspace) -> dict:
     run = current_run(ws)
     rd = core.readiness_by_asset(run)
-    top_assets = [r for r in ws.q("SELECT id FROM assets WHERE archived=0 AND parent_id IS NULL")]
-    cov = Counter(r["cov_status"] for r in ws.q("SELECT cov_status FROM assets WHERE archived=0 AND parent_id IS NULL"))
+    top_assets = [r for r in ws.q(f"SELECT id FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE}")]
+    cov = Counter(r["cov_status"] for r in ws.q(f"SELECT cov_status FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE}"))
     fst = {r["status"]: r["n"] for r in ws.q("SELECT status, COUNT(*) n FROM findings GROUP BY status")}
     active = "('open','triaged','in_progress','mitigated')"
     prio = {r["priority"]: r["n"] for r in ws.q(f"SELECT priority, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY priority")}
     tracks = {r["track"]: r["n"] for r in ws.q(f"SELECT track, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY track")}
-    types = ws.q("SELECT type, COUNT(*) n FROM assets WHERE archived=0 AND parent_id IS NULL GROUP BY type ORDER BY n DESC")
-    gaps = ws.q("SELECT id, name, type, cov_status FROM assets WHERE archived=0 AND parent_id IS NULL AND cov_status NOT IN ('assessed') ORDER BY cov_status LIMIT 8")
+    types = ws.q(f"SELECT type, COUNT(*) n FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE} GROUP BY type ORDER BY n DESC")
+    gaps = ws.q(f"SELECT id, name, type, cov_status FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE} AND cov_status NOT IN ('assessed') ORDER BY cov_status LIMIT 8")
     unassigned = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND owner='' AND team=''")["n"]
     hndl = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND json_extract(row_json,'$.hndl') IN ('high','critical')")["n"]
     # Risks vs Observations: a finding whose quantum risk AND hndl are both "none" is a positive/informational
@@ -426,7 +437,7 @@ def coverage_view(ws: Workspace, offset: int = 0, limit: int = 10) -> dict:
     run = current_run(ws)
     rep = core.coverage_report(run)
     rows = []
-    for a in ws.q("SELECT id, name, type, cov_status, cov_json, last_assessed, declared, parent_id FROM assets WHERE archived=0 AND parent_id IS NULL ORDER BY name LIMIT 500"):
+    for a in ws.q(f"SELECT id, name, type, cov_status, cov_json, last_assessed, declared, parent_id FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE} ORDER BY name LIMIT 500"):
         det = json.loads(a["cov_json"] or "{}").get("detail", {})
         recs = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (a["id"],))]
         rows.append({"id": a["id"], "name": a["name"], "type": a["type"], "status": a["cov_status"], "last_assessed": a["last_assessed"], "declared_only": bool(a["declared"]),
@@ -481,7 +492,7 @@ def _asset_row(r: dict, nf: dict | None = None) -> dict:
 
 
 def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "", exposure: str = "", owner: str = "", team: str = "", cdn: str = "", limit: int = 500, offset: int = 0, children: bool = False) -> dict:
-    where, args = ["a.archived=0"], []
+    where, args = ["a.archived=0", ANCHOR_HIDE.replace("core_type", "a.core_type").replace("name", "a.name")], []   # grouping anchors are not inventory, in either view
     if not children:
         where.append("a.parent_id IS NULL")
     if coverage == "gaps":                                      # everything that is not fully assessed
