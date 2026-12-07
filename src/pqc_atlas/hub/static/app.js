@@ -142,9 +142,9 @@ function renderRunBar(snap) {
   $("#topbar").replaceChildren(...jobs.map((j) => {
     const wait = j.status === "waiting_input", p = j.progress, u = p ? (p.unit || "targets") : "";
     const live = p ? `${p.done} of ${p.total} ${u}` : "";
-    return h("button", { class: "runbar " + (wait ? "warn" : "ok"), onclick: () => go("#/job/" + j.id) },
+    return h("button", { class: "runbar " + (wait ? "warn" : "ok"), onclick: () => go("#/job/" + j.id), title: "Open the run" },
       h("span", { class: "dot" }),
-      wait ? `Needs your answer${live ? ` (paused at ${live})` : ""} — open the run` : `Running${live ? `: ${live}` : " in the background"} — open the run`);
+      wait ? `Needs your answer${live ? ` (paused at ${live})` : ""}` : `Running${live ? `: ${live}` : " in the background"}`);
   }));
 }
 jobFeed.subscribe(renderRunBar);
@@ -451,7 +451,7 @@ function watchJobInline(id, out, after) {
     val.textContent = pct + "%";
     if (p) txt.textContent = `${p.done} of ${p.total} ${p.unit || "targets"} so far`;
     if (j.status === "done") { (after || (() => {}))((j.steps[0] && j.steps[0].detail) || "Finished."); if (off) off(); }
-    else if (j.status !== "running" && j.status !== "waiting_input") { txt.textContent = j.status === "cancelled" ? "Stopped." : "Failed: open the run for the reason."; if (off) off(); }
+    else if (j.status !== "running" && j.status !== "waiting_input") { txt.textContent = j.status === "cancelled" ? "Stopped." : "Failed: open the job for the reason."; if (off) off(); }
   };
   off = jobFeed.subscribe((snap) => { const j = (snap.jobs || []).find((x) => x.id === id); if (j) draw(j); });
   window.addEventListener("hashchange", off, { once: true });
@@ -487,10 +487,17 @@ async function inventoryView() {
               cdn: h("select", {}, h("option", { value: "" }, "Any CDN"), cdnProviders.map((p) => h("option", { value: p, selected: pre.cdn === p }, "behind " + p))) };
   const holder = h("div", {}), selbar = h("div", {}), picked = new Map(); let last = []; let offset = 0;
   const kids = h("input", { type: "checkbox" });
-  const selAll = h("input", { type: "checkbox", title: "Select all shown", onclick: () => {
-    last.forEach((a) => (selAll.checked ? picked.set(a.id, a) : picked.delete(a.id)));   // like other apps: the header box selects what is shown
+  const selAll = h("input", { type: "checkbox", title: "Select ALL matching assets, on every page", onclick: () => guard(async () => {
+    if (!selAll.checked) { picked.clear(); drawSel(); load(); return; }
+    // select-all means ALL of them: fetch every page that matches the current filters (the box stays checked)
+    let off = 0, batch;
+    do {
+      batch = (await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, cdn: f.cdn.value, children: kids.checked ? "1" : "", limit: 2000, offset: off }))).items;
+      batch.forEach((a) => picked.set(a.id, a));
+      off += 2000;
+    } while (batch.length === 2000);
     drawSel(); load();
-  } });
+  }) });
   const drawSel = () => selbar.replaceChildren(picked.size ? h("div", { class: "sel" }, h("b", {}, `${picked.size} selected`), h("button", { class: "pri", onclick: () => assessDialog([...picked.values()]) }, "Assess…"),
     h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${picked.size} asset${picked.size > 1 ? "s" : ""}, their ports and findings? This cannot be undone.`)) return; const r = await api("/api/assets/bulk-delete", { method: "POST", json: { ids: [...picked.keys()] } }); toast(r.deleted + " deleted"); picked.clear(); load(); }) }, "Delete…"), h("button", { onclick: () => { picked.clear(); load(); } }, "Clear")) : "");
   const load = () => guard(async () => {
@@ -567,6 +574,7 @@ async function findingsView() {
   const bulk = { st: h("select", {}, h("option", { value: "" }, "Set status…"), STATUSES.map((s) => h("option", { value: s }, cap(s)))), ow: h("input", { type: "text", placeholder: "Owner" }), tm: h("input", { type: "text", placeholder: "Team" }) };
   const drawSel = () => selbar.replaceChildren(sel.size ? h("div", { class: "sel noprint" }, h("b", {}, `${sel.size} selected`), bulk.st, bulk.ow, bulk.tm, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/findings/bulk", { method: "POST", json: { ids: [...sel], status: bulk.st.value || null, owner: bulk.ow.value || null, team: bulk.tm.value || null } }); toast(r.updated + " updated"); sel.clear(); load(); }) }, "Apply")) : "");
   const posObs = h("input", { type: "checkbox", checked: true });
+  const cdnAttr = (await api("/api/cdn-ranges")).attribution || [];   // provider -> the endpoints behind it
   const load = () => guard(async () => {
     const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, owner: f.ow.value, team: f.tm.value, limit: 10, offset, observations: posObs.checked ? "1" : "0" }));
     const groups = new Map(); d.items.forEach((x) => { const g = groups.get(x.group_id) || { name: x.group_name, items: [] }; g.items.push(x); groups.set(x.group_id, g); });
@@ -575,8 +583,24 @@ async function findingsView() {
     // findings that differ only in their last value ("SSH host-key algorithm advertised: a" / ": b") are one row
     const mergeRows = (items) => { const m = new Map(); items.forEach((x) => { const k = x.title.lastIndexOf(": "), val = k > 0 ? x.title.slice(k + 2) : ""; const key = k > 0 && val.length < 60 ? [x.title.slice(0, k), x.priority, x.status].join("|") : x.id; const g = m.get(key) || { pre: k > 0 && val.length < 60 ? x.title.slice(0, k) : x.title, vals: [], items: [] }; g.items.push(x); if (val && k > 0 && val.length < 60) g.vals.push(val); m.set(key, g); }); return [...m.values()]; };
     const isObs = (x) => x.quantum_risk === "none" && x.hndl === "none";
-  const row = (g) => { const x = g.items[0], ids = g.items.map((i) => i.id); return { id: x.id, ids, group: g, cells: [h("input", { type: "checkbox", checked: ids.every((i) => sel.has(i)), onclick: (e) => { e.stopPropagation(); ids.forEach((i) => (e.target.checked ? sel.add(i) : sel.delete(i))); drawSel(); } }), isObs(x) ? badge("observed") : badge(x.priority), g.items.length > 1 && g.vals.length ? h("span", {}, g.pre + ": ", h("b", {}, [...new Set(g.vals)].join(", "))) : x.title, badge(x.status), [x.owner, x.team].filter(Boolean).join(" / ") || "—"] }; };
-    holder.replaceChildren(...(sorted.length ? sorted.map(([gid, g], gi) => {
+  const row = (g) => { const x = g.items[0], ids = g.items.map((i) => i.id); return { id: x.id, ids, group: g, cells: [h("input", { type: "checkbox", checked: ids.every((i) => sel.has(i)), onclick: (e) => { e.stopPropagation(); ids.forEach((i) => (e.target.checked ? sel.add(i) : sel.delete(i))); drawSel(); } }), isObs(x) ? badge("observed") : badge(x.priority),
+      h("span", {}, g.items.length > 1 && g.vals.length ? g.pre + ": " : x.title, g.items.length > 1 && g.vals.length ? h("b", {}, [...new Set(g.vals)].join(", ")) : null,
+        (x.cdn || []).map((p) => badge("cdn", "behind " + p))),   // findings of a CDN-fronted asset say so, in red
+      badge(x.status), [x.owner, x.team].filter(Boolean).join(" / ") || "—"] }; };
+    const kids = [];
+    if (cdnAttr.length) {
+      // the CDN grouping row: every endpoint behind a provider, expandable, no separate findings
+      const epRows = [];
+      cdnAttr.forEach((r) => r.endpoints.forEach((e) => epRows.push({ id: e + "@" + r.provider, cells: [e, badge("cdn", "behind " + r.provider), (r.matched_cidrs || []).join(", ")] })));
+      const epTable = table(["Endpoint", "Behind", "Matched published ranges"], epRows);
+      const note = h("p", { class: "help" }, "Attribution is inferred from the providers' published IP ranges, not proof of proxying. These endpoints stay 'assessed': the edge was measured; the origin was not.");
+      const total = cdnAttr.reduce((n, r) => n + r.endpoints.length, 0);
+      kids.push(trackedDetails("cdnat", "cdn", false,
+        h("summary", {}, h("b", {}, "CDN"), "  ", badge("cdn", `${total} endpoint(s) fronted`),
+          h("span", { class: "muted", style: "font-weight:400" }, " · results for these describe the CDN edge, not the origin")),
+        h("div", {}, epTable, note)));
+    }
+    kids.push(...(sorted.length ? sorted.map(([gid, g], gi) => {
       const cards = new Map(); g.items.forEach((x) => cards.set(x.card, [...(cards.get(x.card) || []), x]));
       const counts = {}; g.items.forEach((x) => (counts[x.priority] = (counts[x.priority] || 0) + 1));
       // tracked: which asset groups / cards the user opened survives the live refresh (a plain <details> would collapse)
@@ -585,7 +609,8 @@ async function findingsView() {
         h("div", {}, [...cards.entries()].map(([name, items]) => trackedDetails("fsub", gid + "#" + name, !!openId && items.some((x) => x.id === openId),
           h("summary", {}, name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural(items.length, "finding")}`)),
           table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row), (r) => (openId === r.id ? closeF() : openF(r.id, r.group.items)), (r) => r.group.items.some((i) => i.id === openId))), "sub")), "grp");
-    }) : [h("div", { class: "card muted" }, "No findings match.")]),
+    }) : [h("div", { class: "card muted" }, "No findings match.")]));
+    holder.replaceChildren(...kids,
       pager(d.total, offset, 10, (o) => { offset = o; load(); }),
       h("p", { class: "help" }, "10 assets per page, with all their findings. The count above is assets, not individual findings."));
     drawSel();
@@ -609,7 +634,10 @@ function findingPanel(d, reload, host) {
   const w = d.workflow, fi = d.finding, why = d.why_flagged;
   const st = h("select", {}, STATUSES.map((s) => h("option", { value: s, selected: s === w.status }, cap(s))));
   const ow = h("input", { type: "text", value: w.owner || "", placeholder: "Owner" }), tm = h("input", { type: "text", value: w.team || "", placeholder: "Team" }), note = h("textarea", { rows: 2, placeholder: "Add a note (kept in the history)" });
-  return h("div", {}, h("h2", {}, fi.title), h("div", {}, badge(fi.priority?.tier || fi.priority), " ", badge(w.status), " ", h("a", { href: "#/asset/" + enc(fi.asset_id) }, d.asset?.name || "Asset")),
+  return h("div", {}, h("h2", {}, fi.title), h("div", {}, badge(fi.priority?.tier || fi.priority), " ", badge(w.status), " ",
+    ...(d.cdn || []).map((p) => badge("cdn", "behind " + p)), " ",
+    h("a", { href: "#/asset/" + enc(fi.asset_id) }, d.asset?.name || "Asset"),
+    (d.cdn || []).length ? h("div", { class: "help" }, "This finding describes the CDN edge, not the origin server.") : null),
     // empty sections are never rendered: a positive observation shows one muted line instead of a header over nothing
     ...(why.why && why.why.length ? [h("h3", {}, "Why it was flagged"), list(why.why)] : [h("p", { class: "muted" }, "Observed, no action required; see What is known")]),
     h("h3", {}, "What is known"), list(why.known), h("h3", {}, "What is uncertain"), list(why.uncertain),
@@ -683,35 +711,37 @@ async function cdnRangesCard() {
   const out = h("div", {});
   const draw = () => guard(async () => {
     const d = await api("/api/cdn-ranges");
-    const row = (s) => h("div", { class: "step" }, h("div", {}, h("b", {}, s.provider), " ", badge("connected", s.list_kind), " ",
+    const listRow = (s) => h("div", { class: "step" }, h("div", {}, h("b", {}, s.provider), " ", badge(s.bundled_default ? "bundled" : "connected", s.bundled_default ? "default (bundled)" : s.list_kind), " ",
+      s.off ? badge("not_assessed", "off") : null, " ",
       s.stale ? badge("not_assessed", `stale (${s.age_days} days)`) : (s.age_days != null ? h("span", { class: "muted small" }, `${s.age_days} days old`) : null)),
       h("div", { class: "muted small" }, `${s.valid} range(s)` + ((s.invalid || 0) ? ` · ${s.invalid} invalid line(s) skipped` : "") +
         ((s.private_flagged || []).length ? ` · ${(s.private_flagged || []).length} private/reserved (accepted, flagged)` : "") + (s.url ? ` · ${s.url}` : "")),
-      h("div", { class: "fix", style: "margin-top:4px" }, h("button", { class: "dng", onclick: () => guard(async () => { await api(`/api/cdn-ranges/${enc(s.provider)}/${s.list_kind}`, { method: "DELETE", json: {} }); toast("Removed"); draw(); }) }, "Remove")));
-    const prov = h("input", { type: "text", placeholder: "provider name, e.g. custom-cdn", style: "max-width:230px" });
-    const url = h("input", { type: "text", placeholder: "https://example.com/ips.txt", style: "flex:1;min-width:220px" });
-    const pprov = h("input", { type: "text", placeholder: "provider name for the pasted ranges", style: "max-width:280px" });
-    const ta = h("textarea", { rows: 4, style: "width:100%", placeholder: "203.0.113.0/24\n198.51.100.7\n# comments are fine" });
-    const btnRow = { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" };
+      h("div", { class: "fix" },
+        h("button", { onclick: () => guard(async () => { await api(`/api/cdn-ranges/${enc(s.provider)}/restore`, { method: "POST", json: {} }); toast(`${s.provider} attribution back on`); draw(); }) }, "Use default"),
+        " ",
+        h("button", { class: "dng", onclick: () => guard(async () => { await api(`/api/cdn-ranges/${enc(s.provider)}/${s.list_kind}`, { method: "DELETE", json: {} }); toast("Removed"); draw(); }) }, "Remove")));
+    const prov = h("input", { type: "text", placeholder: "provider name" });
+    const url = h("input", { type: "text", placeholder: "https://example.com/ips.txt" });
+    const pprov = h("input", { type: "text", placeholder: "provider name for the pasted ranges" });
+    const ta = h("textarea", { rows: 4, placeholder: "203.0.113.0/24\n198.51.100.7\n# comments are fine" });
     out.replaceChildren(h("p", { class: "muted" }, d.note),
-      ...(d.ranges.length ? d.ranges.map(row) : [h("p", { class: "muted" }, "No ranges stored yet. Scans then have nothing to attribute against.")]),
-      h("label", {}, "Fetch a published list"),
-      h("div", { style: btnRow }, Object.entries(d.presets).map(([p]) =>
-        h("button", { onclick: () => guard(async () => { const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: p } }); toast(`Stored ${r.snapshot.valid} range(s) for ${p}`); draw(); }) }, p))),
-      h("label", {}, "Or fetch your own list"),
-      h("div", { style: btnRow }, prov, url, h("button", { onclick: () => guard(async () => {
-        if (!prov.value || !/^https:\/\//i.test(url.value)) return toast("A provider name and an https URL are required", true);
-        const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: prov.value, url: url.value } });
-        toast(`Stored ${r.snapshot.valid} range(s)`); draw();
-      }) }, "Fetch URL")),
+      ...(d.ranges.length ? d.ranges.map(listRow) : [h("p", { class: "muted" }, "No provider lists are in effect.")]),
+      h("div", { class: "bar" }, h("label", { class: "inl", style: "margin:0" }, "Refresh a published list: "),
+        Object.entries(d.presets).map(([p]) => h("button", { onclick: () => guard(async () => { const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: p } }); toast(`Stored ${r.snapshot.valid} range(s) for ${p}`); draw(); }) }, p))),
+      h("div", { class: "bar" }, h("label", { class: "inl", style: "margin:0" }, "Or fetch your own "), prov, url,
+        h("button", { onclick: () => guard(async () => {
+          if (!prov.value || !/^https:\/\//i.test(url.value)) return toast("A provider name and an https URL are required", true);
+          const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: prov.value, url: url.value } });
+          toast(`Stored ${r.snapshot.valid} range(s)`); draw();
+        }) }, "Fetch URL")),
       h("details", { style: "margin-top:10px" }, h("summary", {}, "Paste ranges"),
         h("p", { class: "help" }, "One CIDR or IP per line. A 'provider: name' line switches the section; 'name: cidr' tags one line."),
-        pprov, " ", ta, " ",
-        h("button", { class: "pri", onclick: () => guard(async () => {
+        h("label", { class: "inl", style: "margin:0" }, pprov, ta),
+        h("p", { style: "margin:2px 0 8px" }, h("button", { class: "pri", onclick: () => guard(async () => {
           if (!ta.value.trim() || !pprov.value) return toast("A provider name and at least one range are required", true);
           const r = await api("/api/cdn-ranges/paste", { method: "POST", json: { provider: pprov.value, text: ta.value } });
           toast(`Stored ${r.snapshot.valid} range(s)` + (r.invalid_count ? `, ${r.invalid_count} invalid line(s)` : "")); draw();
-        }) }, "Save pasted ranges")));
+        }) }, "Save pasted ranges"))));
   });
   await draw();
   return h("div", { class: "card" }, h("h2", {}, "CDN ranges (edge attribution)"), out);

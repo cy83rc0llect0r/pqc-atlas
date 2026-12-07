@@ -7,6 +7,7 @@ import json
 import re
 from collections import Counter, defaultdict
 
+from .. import cdnranges
 from ..cdnranges import PRESET_URLS, is_stale as _range_stale, norm_provider, preset_urls, snapshot_age_days
 from ..coverage import PLATFORM_BLIND_SPOTS
 from ..model import Asset, now_iso
@@ -128,13 +129,14 @@ def ingest_run(ws: Workspace, run: RunResult, source_id: str | None, kind: str =
                type_overrides: dict | None = None, class_info: dict | None = None) -> dict:
     now = now_iso()
     type_overrides, class_info = type_overrides or {}, class_info or {}
-    # migration: CDN-attribution anchors were 'saas_dependency' before they became the 'cdn' type — archive the
-    # old ones and resolve their findings, so a workspace cannot end up with two attribution findings per provider
-    legacy = [r["id"] for r in ws.q("SELECT id FROM assets WHERE archived=0 AND core_type='saas_dependency' AND name LIKE 'cdn-edge:%'")]
+    # migration: CDN attribution was once a FINDING on a 'cdn-edge:<provider>' anchor; since the redesign it is a
+    # plain asset row with the grouping detail in its context. Archive old anchors and resolve their findings so a
+    # workspace never shows the removed per-provider finding.
+    legacy = [r["id"] for r in ws.q("SELECT id FROM assets WHERE archived=0 AND name LIKE 'cdn-edge:%'")]
     if legacy:
         marks = ",".join("?" * len(legacy))
         ws.x(f"UPDATE assets SET archived=1 WHERE id IN ({marks})", legacy)
-        ws.x(f"UPDATE findings SET status='resolved', resolved_at=? WHERE asset_id IN ({marks}) AND status IN ('open','triaged','in_progress','mitigated')", (now, *legacy))
+        ws.x(f"UPDATE findings SET status='resolved', resolved_at=? WHERE asset_id IN ({marks}) AND algorithm='CDN-EDGE' AND status IN ('open','triaged','in_progress','mitigated')", (now, *legacy))
     rows = {r["finding_id"]: r for r in core.inventory_rows(run)}
     cov_by_asset: dict[str, list] = defaultdict(list)
     for c in run.coverage:
@@ -298,6 +300,12 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
     w = ("WHERE " + " AND ".join(where)) if where else ""
     base = f"FROM findings f JOIN assets a ON a.id=f.asset_id {w}"
     par = {r["id"]: (r["parent_id"], r["name"]) for r in ws.q("SELECT id, parent_id, name FROM assets")}
+    # CDN edge attribution per asset id (for the red 'behind X' badges on findings; derived once for the page)
+    cdn_of = {}
+    for r in ws.q("SELECT id, core_json FROM assets WHERE archived=0 AND core_json LIKE '%\"cdn_providers\"%' LIMIT 20000"):
+        ident = json.loads(r["core_json"] or "{}").get("identifiers", {})
+        if ident.get("cdn_providers"):
+            cdn_of[r["id"]] = ident["cdn_providers"]
     total_findings = ws.one(f"SELECT COUNT(*) n {base}", args)["n"]
     if page_by_group:
         # the findings page shows findings GROUPED BY ASSET, so a page must hold N ASSETS with ALL their findings -
@@ -331,6 +339,7 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
         while par.get(root, (None,))[0] and hops < 8:           # a finding on a port or certificate belongs to the host that was declared
             root, hops = par[root][0], hops + 1
         row = {**_finding_row(r), "id": r["id"], "asset_name": r["asset_name"], "asset_type": r["asset_type"], "group_id": root, "group_name": par.get(root, (None, r["asset_name"]))[1]}
+        row["cdn"] = cdn_of.get(r["asset_id"]) or []             # providers whose published ranges the endpoint resolved into
         row["card"], row["port"] = finding_card(row)
         out.append(row)
     return {"total": out_total, "items": out, "total_findings": total_findings}
@@ -359,9 +368,11 @@ def finding_detail(ws: Workspace, fid: str) -> dict:
         raise KeyError(fid)
     d = json.loads(r["core_json"])
     row = _finding_row(r)
+    ident = json.loads(ws.one("SELECT core_json FROM assets WHERE id=?", (r["asset_id"],))["core_json"] or "{}").get("identifiers", {})
     return {"id": fid, "asset": {"id": r["asset_id"], "name": r["asset_name"], "type": r["asset_type"], "coverage_status": r["asset_cov"]}, "workflow": {
             "status": r["status"], "owner": r["owner"], "team": r["team"], "first_seen": r["first_seen"], "last_seen": r["last_seen"], "resolved_at": r["resolved_at"],
             "first_run": r["first_run"], "last_run": r["last_run"]}, "finding": d, "row": row, "history": ws.events("finding", fid),
+            "cdn": ident.get("cdn_providers") or [],             # the red 'behind X' badges in the drawer
             "why_flagged": explain(d, row)}
 
 
@@ -543,39 +554,92 @@ def get_cdn_ranges(ws: Workspace) -> dict:
     return ws.get_setting("cdn_ranges") or {}
 
 
+def get_cdn_ranges(ws: Workspace) -> dict:
+    """Stored published-range snapshots: {provider: {"url": snapshot | None, "manual": snapshot | None}}."""
+    return ws.get_setting("cdn_ranges") or {}
+
+
+def _cdn_ranges_off(ws: Workspace) -> set:
+    """Providers whose bundled default the user explicitly switched OFF (a removal must stick: the default
+    otherwise comes back on every scan). Fetching or pasting a list for the provider switches it back on."""
+    return set(ws.get_setting("cdn_ranges_off") or [])
+
+
+def _set_cdn_ranges_off(ws: Workspace, off: set) -> None:
+    ws.set_setting("cdn_ranges_off", sorted(off))
+
+
+def _bundled_snapshot(provider: str) -> dict:
+    """The provider's list as shipped with the tool (a frozen copy of its published list): used as the DEFAULT until
+    the user fetches a fresh one or pastes their own. Reference data, never scanned."""
+    d = cdnranges.BUNDLED_DEFAULTS.get(provider) or {}
+    return {"provider": provider, "source": "bundled", "url": d.get("url") or (preset_urls(provider) or [""])[0],
+            "fetched_at": cdnranges.BUNDLED_FETCHED_AT, "lines": len(d.get("cidrs") or []), "valid": len(d.get("cidrs") or []),
+            "invalid": 0, "sha256": "", "cidrs": list(d.get("cidrs") or []), "private_flagged": []}
+
+
 def cdn_range_view(ws: Workspace) -> dict:
-    """What the Connections page shows: default presets plus every stored snapshot with its age (a fetch never happens implicitly)."""
+    """What the Connections page shows: the bundled defaults plus every stored snapshot with its age (a fetch never
+    happens implicitly). The bundled lists apply to every scan until replaced or switched off."""
+    stored = get_cdn_ranges(ws)
+    off = _cdn_ranges_off(ws)
     ranges = []
-    for prov, parts in sorted(get_cdn_ranges(ws).items()):
-        for kind in ("url", "manual"):
-            snap = parts.get(kind)
-            if snap:
-                snap = dict(snap)
-                snap["age_days"] = snapshot_age_days(snap)
-                snap["stale"] = _range_stale(snap)
-                snap["list_kind"] = kind
-                ranges.append(snap)
+    for prov in sorted(set(cdnranges.BUNDLED_DEFAULTS) | set(stored)):
+        if prov in stored:                                # a stored list replaces the bundled default for that provider
+            for kind in ("url", "manual"):
+                snap = (stored[prov] or {}).get(kind)
+                if snap:
+                    snap = dict(snap)
+                    snap["age_days"] = snapshot_age_days(snap)
+                    snap["stale"] = _range_stale(snap)
+                    snap["list_kind"] = kind
+                    snap["bundled_default"] = False
+                    ranges.append(snap)
+        elif prov in cdnranges.BUNDLED_DEFAULTS and prov in off:   # explicitly switched off: shown, restorable
+            snap = _bundled_snapshot(prov)
+            snap["age_days"] = snapshot_age_days(snap)
+            snap["stale"] = _range_stale(snap)
+            snap["list_kind"] = "bundled"
+            snap["bundled_default"] = True
+            snap["off"] = True
+            ranges.append(snap)
+        elif prov in cdnranges.BUNDLED_DEFAULTS:          # never configured: the shipped default is in effect
+            snap = _bundled_snapshot(prov)
+            snap["age_days"] = snapshot_age_days(snap)
+            snap["stale"] = _range_stale(snap)
+            snap["list_kind"] = "bundled"
+            snap["bundled_default"] = True
+            ranges.append(snap)
     return {"presets": {p: preset_urls(p) for p in sorted(PRESET_URLS)},
             "ranges": ranges,
             "providers": sorted({str(s.get("provider")) for s in ranges}),
+            "attribution": cdn_fronted_findings(ws),
             "stale_after_days": 30,
-            "note": "A list is fetched only when you press the button; the last stored snapshot keeps the tool usable offline. "
-                    "A snapshot older than 30 days is marked stale. These ranges are reference data for attribution: they are never scanned."}
+            "note": "The bundled lists of the three providers are in effect from the first scan; the buttons replace "
+                    "them with a fresh fetch or your own pasted ranges (kept as the last snapshot, so the tool stays "
+                    "usable offline). A list older than 30 days is marked stale. These ranges are reference data for "
+                    "attribution: they are never scanned."}
 
 
 def save_cdn_range(ws: Workspace, snap: dict, kind: str) -> dict:
-    """Store one snapshot (kind 'url' or 'manual'); it coexists with the provider's other list (union at match time)."""
+    """Store one snapshot (kind 'url' or 'manual'); it coexists with the provider's other list (union at match time)
+    and switches the provider's bundled default back ON if it was off."""
     ranges = get_cdn_ranges(ws)
     prov = str(snap.get("provider"))
     parts = dict(ranges.get(prov) or {})
     parts[kind] = snap
     ranges[prov] = parts
     ws.set_setting("cdn_ranges", ranges)
+    off = _cdn_ranges_off(ws)
+    if prov in off:
+        _set_cdn_ranges_off(ws, off - {prov})
     return snap
 
 
 def delete_cdn_range(ws: Workspace, provider: str, kind: str = "") -> dict:
-    """Remove one list of a provider (kind 'url'/'manual'), or the whole provider when kind is empty."""
+    """Remove one list of a provider (kind 'url'/'manual'), or the whole provider when kind is empty. Removing a
+    BUNDLED default (or its last stored list) switches that provider's attribution OFF; it can be restored by
+    fetching or pasting a list for it again."""
     ranges = get_cdn_ranges(ws)
     prov = norm_provider(provider)
     if prov in ranges:
@@ -585,31 +649,49 @@ def delete_cdn_range(ws: Workspace, provider: str, kind: str = "") -> dict:
                 del ranges[prov]
         else:
             del ranges[prov]
-    ws.set_setting("cdn_ranges", ranges)
-    return {"provider": prov, "left": sorted(ranges)}
+        ws.set_setting("cdn_ranges", ranges)
+    if kind in ("", "bundled") or prov not in ranges:      # the request was the provider's effective default: switch it off
+        off = _cdn_ranges_off(ws)
+        if prov in cdnranges.BUNDLED_DEFAULTS or prov in off:
+            _set_cdn_ranges_off(ws, off | {prov})
+    return {"provider": prov, "left": sorted(set(cdnranges.BUNDLED_DEFAULTS) & (set(get_cdn_ranges(ws)) | (set(cdnranges.BUNDLED_DEFAULTS) - _cdn_ranges_off(ws))))}
 
 
 def cdn_ranges_for_scan(ws: Workspace) -> list[dict]:
-    """Every stored snapshot flattened, for the scan scope (union of the url and manual lists per provider)."""
+    """Every snapshot that applies to a scan: the user's stored lists, falling back to each provider's bundled
+    default when nothing was fetched or pasted for it and it was not switched off. Reference data only, never scan targets."""
+    stored = get_cdn_ranges(ws)
+    off = _cdn_ranges_off(ws)
     out = []
-    for _prov, parts in get_cdn_ranges(ws).items():
+    for prov in sorted(set(cdnranges.BUNDLED_DEFAULTS) | set(stored)):
+        parts = stored.get(prov) or {}
+        got = False
         for kind in ("url", "manual"):
             snap = parts.get(kind)
             if snap and snap.get("cidrs"):
                 out.append(snap)
+                got = True
+        if not got and prov in cdnranges.BUNDLED_DEFAULTS and prov not in off:
+            out.append(_bundled_snapshot(prov))
     return out
 
 
 def cdn_fronted_findings(ws: Workspace) -> list[dict]:
-    """The grouped CDN attribution findings (one per provider), for the printable report's CDN table."""
-    out = []
-    for r in ws.q("SELECT core_json FROM findings WHERE algorithm='CDN-EDGE'"):
-        f = json.loads(r["core_json"] or "{}")
-        attrs = f.get("attrs") or {}
-        out.append({"provider": attrs.get("provider") or "cdn", "endpoints": attrs.get("endpoints") or [],
-                    "matched_cidrs": attrs.get("matched_cidrs") or [], "snapshot_source": attrs.get("snapshot_source") or "",
-                    "snapshot_age_days": attrs.get("snapshot_age_days")})
-    return sorted(out, key=lambda x: x["provider"])
+    """The 'CDN-fronted endpoints' rows for the printable report, derived from the endpoint attributions
+    (there is no attribution FINDING: one row per provider, every endpoint listed)."""
+    rows: dict[str, dict] = {}
+    for r in ws.q("SELECT name, core_json FROM assets WHERE archived=0"):
+        ident = json.loads(r["core_json"] or "{}").get("identifiers", {})
+        provs = ident.get("cdn_providers") or []
+        if not provs:
+            continue
+        matches = ident.get("cdn_matches") or []
+        for p in provs:
+            e = rows.setdefault(p, {"provider": p, "endpoints": [], "matched_cidrs": set()})
+            e["endpoints"].append(r["name"])
+            e["matched_cidrs"] |= {c.split(":", 1)[1] for c in matches if c.startswith(p + ":")}
+    return sorted(({"provider": v["provider"], "endpoints": sorted(set(v["endpoints"])), "matched_cidrs": sorted(v["matched_cidrs"])}
+                   for v in rows.values()), key=lambda x: x["provider"])
 
 
 # --------------------------------------------------------------------------- CDN-discovered hosts (DNS-only, origins)

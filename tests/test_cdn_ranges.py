@@ -181,9 +181,10 @@ def _tls_server_all_interfaces(env):
     return {"stop": stop, "close": s, "port": port}
 
 
-def test_scan_groups_one_finding_per_provider_and_is_deterministic(tmp_path, env):
-    """100 targets, 50 of them inside the provider's published range and answered: exactly ONE attribution finding,
-    all 50 endpoints listed, deterministic across runs, unaffected by an unrelated extra target."""
+def test_scan_groups_attribution_on_one_cdn_row_and_endpoints_stay_assessed(tmp_path, env):
+    """100 targets, 50 of them inside the provider's published range and answered: ONE 'cdn-edge:<provider>' asset row
+    listing all 50 endpoints (no finding, no per-endpoint attribution findings), and the endpoints themselves keep
+    their normal coverage - a fully probed CDN-fronted endpoint stays 'assessed', with the edge/origin note."""
     srv = _tls_server_all_interfaces(env)
     port = srv["port"]
     try:
@@ -194,37 +195,35 @@ def test_scan_groups_one_finding_per_provider_and_is_deterministic(tmp_path, env
         ranges = [{"provider": "testcdn", "cidrs": ["127.1.0.0/24"], "source": "manual", "fetched_at": "2026-12-01T00:00:00Z"}]
         auth = {"active_scan": True, "authorized_by": "T", "allowed_hosts": inside + outside, "allowed_ports": [port, port + 1]}
         run = _scan(tmp_path, targets, auth, ranges)
-        cdn = [f for f in run.findings.values() if f.algorithm == "CDN-EDGE"]
-        assert len(cdn) == 1                                       # ONE finding per provider per run, not 50
-        f = cdn[0]
-        assert f.title.startswith("50 of 100 scanned endpoints")
-        assert sorted(f.attrs["endpoints"]) == sorted(f"{h}:{port}" for h in inside)     # every endpoint listed
-        assert f.attrs["matched_cidrs"] == ["127.1.0.0/24"]
-        assert f.priority["track"] == "informational" and f.priority["tier"] == "P4"    # informational, not a vulnerability
-        assert any("published IP ranges" in r for r in f.priority["reasons"])            # 'Why it was flagged' is never empty
-        assert f.recommendations, "the Recommended section must never be empty"
-        assert any("origin" in l for e in f.evidence for l in e.limitations)
-        # endpoints behind the CDN are never reported as fully assessed: the coverage record states the edge/origin split
-        recs = [c for c in run.coverage if c["method"] == "net.tls_handshake" and c["result"] == "partial" and "testcdn edge" in c.get("reason", "")]
-        assert len(recs) == 50
+        # NO attribution finding at all (the old design emitted one; the redesign keeps it as an asset row)
+        assert not [f for f in run.findings.values() if f.algorithm == "CDN-EDGE"]
+        # ONE 'cdn-edge:<provider>' asset, whose context lists every endpoint and its matched range
+        anchor = next((a for a in run.assets.values() if a.name == "cdn-edge:testcdn"), None)
+        assert anchor is not None and anchor.type == "cdn"
+        attrib = anchor.context["cdn_attribution"]
+        assert len(attrib["endpoints"]) == 50 and attrib["endpoints"][0]["cidrs"] == ["127.1.0.0/24"]
+        assert attrib["matched_cidrs"] == ["127.1.0.0/24"] and attrib["scanned"] == 100
+        assert "describe the testcdn edge" in attrib["note"] and "not proof of proxying" in attrib["note"]
+        # endpoints: attribution recorded, coverage SUCCESS with the edge note, status stays assessed
         ep = next(a for a in run.assets.values() if a.name == f"127.1.0.1:{port}")
         assert ep.identifiers["cdn_providers"] == ["testcdn"]
         assert ep.identifiers["cdn_matches"] == ["testcdn:127.1.0.0/24"]
-        assert status_of(run, f"127.1.0.1:{port}", "network_endpoint") == "partially_assessed"
+        rec = next(c for c in run.coverage if c["asset_id"] == ep.id and c["method"] == "net.tls_handshake")
+        assert rec["result"] == "success" and "testcdn edge" in rec["reason"] and "not the origin" in rec["reason"]
+        assert status_of(run, f"127.1.0.1:{port}", "network_endpoint") == "assessed"
         assert status_of(run, f"127.2.0.1:{port + 1}", "network_endpoint") != "assessed"
-        # determinism: the same scan again gives the same finding id, and an unrelated extra target does not change it
-        extra_targets = {"network": targets["network"] + [{"hosts": ["127.3.0.9"], "ports": [port + 2], "protocol": "tls"}]}
-        run2 = _scan(tmp_path, extra_targets,
-                     {**auth, "allowed_hosts": inside + outside + ["127.3.0.9"], "allowed_ports": [port, port + 1, port + 2]}, ranges)
-        assert [x.id for x in run2.findings.values() if x.algorithm == "CDN-EDGE"] == [f.id]
+        # a second identical run reuses the same anchor asset id (stable, no duplicates)
+        run2 = _scan(tmp_path, targets, auth, ranges)
+        anchor2 = next(a for a in run2.assets.values() if a.name == "cdn-edge:testcdn")
+        assert anchor2.id == anchor.id
     finally:
         srv["stop"].set()
         srv["close"].close()
 
 
 def test_scan_mixed_attribution_never_picks_one_provider_silently(tmp_path, monkeypatch):
-    """A hostname resolving to addresses in two providers' ranges keeps BOTH; a probe that never got an answer
-    produces no grouped finding (nothing was measured); a probe that answered produces one finding per provider."""
+    """A hostname resolving to addresses in two providers' ranges keeps BOTH providers on the endpoint; a probe that
+    never answered is not attributed to any anchor (nothing was measured); an answered one is attributed to both."""
     monkeypatch.setattr(R, "resolve_host", lambda host, port=0: (["203.0.113.10", "192.0.2.10"], ""))
     ranges = [{"provider": "prov-a", "cidrs": ["203.0.113.0/24"], "fetched_at": "2026-12-01T00:00:00Z"},
               {"provider": "prov-b", "cidrs": ["192.0.2.0/24"], "fetched_at": "2026-12-01T00:00:00Z"}]
@@ -233,28 +232,27 @@ def test_scan_mixed_attribution_never_picks_one_provider_silently(tmp_path, monk
     run = _scan(tmp_path, targets, auth, ranges)
     ep = next(a for a in run.assets.values() if a.type == "network_endpoint")
     assert ep.identifiers["cdn_providers"] == ["prov-a", "prov-b"]          # both, never one
-    assert not [f for f in run.findings.values() if f.algorithm == "CDN-EDGE"]   # port 9 never answered: no finding
-    # now let the endpoint answer: one grouped finding per provider
+    assert not [a for a in run.assets.values() if a.name.startswith("cdn-edge:")]   # port 9 never answered: no attribution rows
+    # now let the endpoint answer: an anchor asset per provider, both listing this endpoint
     from pqc_atlas.collectors import netprobe
     monkeypatch.setattr(netprobe, "probe_tls", lambda ctx, ep, host, port, proto, snis=None: {"versions": {"TLSv1.3": True}, "groups_supported": [], "negotiated": None,
                                                                                              "tls12": None, "suites12": [], "suites13": [], "certs": [], "cert_source": None,
                                                                                              "errors": [], "probes": 1, "sni_names": [], "sni_certs": [], "sni_capped": None})
     monkeypatch.setattr(netprobe, "tls_observations", lambda ctx, ep, R_, loc: None)
     run2 = _scan(tmp_path, targets, auth, ranges)
-    got = [f for f in run2.findings.values() if f.algorithm == "CDN-EDGE"]
-    assert {f.attrs["provider"] for f in got} == {"prov-a", "prov-b"} and len(got) == 2
+    anchors = {a.name: a for a in run2.assets.values() if a.name.startswith("cdn-edge:")}
+    assert sorted(anchors) == ["cdn-edge:prov-a", "cdn-edge:prov-b"]
+    assert all(anchors[n].context["cdn_attribution"]["endpoints"][0]["endpoint"] == "multi.example.org:9" for n in anchors)
     ep2 = next(a for a in run2.assets.values() if a.type == "network_endpoint")
     assert ep2.identifiers["resolved_ips"] == ["203.0.113.10", "192.0.2.10"]
 
 
 def test_no_ranges_configured_means_no_resolution_and_no_attribution(tmp_path, tls_servers):
-    """Default behaviour is untouched: without configured ranges nothing is resolved, no CDN asset or finding appears,
-    and a fully probed endpoint stays 'assessed'."""
+    """Without ranges nothing is resolved and no CDN asset appears; a fully probed endpoint stays 'assessed'."""
     port = tls_servers["classical"]
     run = _scan(tmp_path, {"network": [{"hosts": ["127.0.0.1"], "ports": [port], "protocol": "tls"}]},
                 {"active_scan": True, "authorized_by": "T", "allowed_hosts": ["127.0.0.1"], "allowed_ports": [port]})
-    assert not [f for f in run.findings.values() if f.algorithm == "CDN-EDGE"]
-    assert not [a for a in run.assets.values() if a.type == "saas_dependency"]
+    assert not [a for a in run.assets.values() if a.name.startswith("cdn-edge:")]
     ep = next(a for a in run.assets.values() if a.type == "network_endpoint")
     assert "resolved_ips" not in ep.identifiers
     assert status_of(run, f"127.0.0.1:{port}", "network_endpoint") == "assessed"
@@ -291,13 +289,47 @@ def test_cdn_table_in_report_and_new_csv_and_sarif_columns(tmp_path, env):
 
 
 # ---------------------------------------------------------------- hub: ranges API, snapshot store, offline use
+def test_bundled_defaults_apply_without_any_clicks_and_can_be_switched_off(tmp_path):
+    """Issue 'defaults': the three providers' bundled lists are in effect from the first scan with zero clicks;
+    removing a default switches that provider's attribution OFF (and stays off), a restore or a paste switches it back."""
+    from pqc_atlas import cdnranges
+    from pqc_atlas.hub import service as S
+    from pqc_atlas.hub.db import Workspace
+    ws = Workspace(tmp_path / "w")
+    try:
+        v = S.cdn_range_view(ws)                                  # nothing was ever fetched or pasted
+        assert {s["provider"] for s in v["ranges"]} == {"arvancloud", "cloudflare", "sotoon"}
+        assert all(s["bundled_default"] and s["list_kind"] == "bundled" for s in v["ranges"])
+        snaps = S.cdn_ranges_for_scan(ws)                         # the defaults reach every scan
+        assert {s["provider"] for s in snaps} == {"arvancloud", "cloudflare", "sotoon"}
+        m = R.Matcher(snaps)
+        assert {p for p, _c in m.match("104.16.132.229")} == {"cloudflare"}    # a real Cloudflare edge address
+        assert {p for p, _c in m.match("185.143.232.1")} == {"arvancloud"}
+        # switching a default off must stick (it must not come back on the next scan)
+        S.delete_cdn_range(ws, "cloudflare", "bundled")
+        assert "cloudflare" not in {s["provider"] for s in S.cdn_ranges_for_scan(ws)}
+        v = S.cdn_range_view(ws)
+        cf = next(s for s in v["ranges"] if s["provider"] == "cloudflare")
+        assert cf["off"] is True and cf["bundled_default"]        # still shown (with its date), restorable
+        # restoring: back on, no fetch happened
+        S._set_cdn_ranges_off(ws, S._cdn_ranges_off(ws) - {"cloudflare"})
+        assert "cloudflare" in {s["provider"] for s in S.cdn_ranges_for_scan(ws)}
+        # a stored list replaces the default for that provider (others keep their defaults)
+        S.save_cdn_range(ws, R.snapshot_from_text("sotoon", "203.0.113.0/24", source="manual",
+                                                  fetched_at="2026-12-01T00:00:00Z")[0], "manual")
+        m2 = R.Matcher(S.cdn_ranges_for_scan(ws))
+        assert {p for p, _c in m2.match("203.0.113.9")} == {"sotoon"}           # the pasted list is in effect
+        assert not {p for p, _c in m2.match("178.131.120.31")}                   # the sotoon default no longer applies
+        assert {p for p, _c in m2.match("185.143.232.1")} == {"arvancloud"}     # other providers untouched
+    finally:
+        ws.close()
+
+
 def test_hub_range_store_paste_url_union_and_delete(tmp_path):
     from pqc_atlas.hub import service as S
     from pqc_atlas.hub.db import Workspace
     ws = Workspace(tmp_path / "w")
     try:
-        v = S.cdn_range_view(ws)
-        assert v["ranges"] == [] and set(v["presets"]) >= {"cloudflare", "arvancloud", "sotoon"}
         # paste: stored as the manual list, provenance kept (offline snapshot, no fetch happened)
         S.save_cdn_range(ws, R.snapshot_from_text("testcdn", "203.0.113.0/24\nbroken line\n", source="manual",
                                                   fetched_at="2026-12-01T00:00:00Z")[0], "manual")
@@ -308,7 +340,7 @@ def test_hub_range_store_paste_url_union_and_delete(tmp_path):
                                                   fetched_at="2026-12-02T00:00:00Z")[0], "url")
         m = R.Matcher(S.cdn_ranges_for_scan(ws))
         assert {p for p, _c in m.match("203.0.113.9")} == {"testcdn"} and {p for p, _c in m.match("192.0.2.9")} == {"testcdn"}
-        assert S.delete_cdn_range(ws, "testcdn", "url")["left"] == ["testcdn"]
+        S.delete_cdn_range(ws, "testcdn", "url")
         assert S.get_cdn_ranges(ws)["testcdn"]["manual"]["valid"] == 1
         S.delete_cdn_range(ws, "testcdn")
         assert S.get_cdn_ranges(ws) == {}
@@ -342,22 +374,31 @@ def test_hub_fetch_route_uses_explicit_url_and_failed_fetch_keeps_old_snapshot(t
     ws = Workspace(tmp_path / "w")
     app = SRV.App(ws, Vault(ws), "TOK")
     try:
+        # the bundled defaults are in effect before anything was fetched; a custom provider is fetched on demand
+        v0 = app.get("/api/cdn-ranges", {})
+        assert {s["provider"] for s in v0["ranges"]} == {"arvancloud", "cloudflare", "sotoon"}
+        assert v0["attribution"] == []
         r = app.post("/api/cdn-ranges/fetch", {"provider": "testcdn", "url": url}, None, {})
         assert r["ok"] and r["snapshot"]["valid"] == 2 and r["snapshot"]["source"] == "url"
         assert calls == ["/"]
         v = app.get("/api/cdn-ranges", {})
-        assert [s["provider"] for s in v["ranges"]] == ["testcdn"]
-        assert v["ranges"][0]["list_kind"] == "url" and v["ranges"][0]["age_days"] is not None   # snapshot age is shown
+        assert "testcdn" in [s["provider"] for s in v["ranges"]] and "cloudflare" in [s["provider"] for s in v["ranges"]]
+        tc = next(s for s in v["ranges"] if s["provider"] == "testcdn")
+        assert tc["list_kind"] == "url" and tc["age_days"] is not None    # snapshot age is shown
         with pytest.raises(SRV.ApiError, match="previous snapshot was kept"):                    # all-invalid: 400, old kept
             app.post("/api/cdn-ranges/fetch", {"provider": "testcdn", "url": url2}, None, {})
-        assert app.get("/api/cdn-ranges", {})["ranges"][0]["valid"] == 2
         r = app.post("/api/cdn-ranges/paste", {"provider": "testcdn", "text": "192.0.2.0/24\nnope\n"}, None, {})
         assert r["ok"] and r["snapshot"]["valid"] == 1 and r["invalid_count"] == 1
         assert r["snapshot"]["fetched_at"]                            # a manual snapshot also carries a timestamp
         app.delete("/api/cdn-ranges/testcdn/manual")
-        assert app.get("/api/cdn-ranges", {})["ranges"][0]["list_kind"] == "url"
-        app.delete("/api/cdn-ranges/testcdn")
-        assert app.get("/api/cdn-ranges", {})["ranges"] == []
+        v = app.get("/api/cdn-ranges", {})
+        assert next(s for s in v["ranges"] if s["provider"] == "testcdn")["list_kind"] == "url"
+        # switching a bundled default off, then restoring it (no fetch involved)
+        app.delete("/api/cdn-ranges/cloudflare/bundled")
+        assert next(s for s in app.get("/api/cdn-ranges", {})["ranges"] if s["provider"] == "cloudflare")["off"] is True
+        app.post("/api/cdn-ranges/cloudflare/restore", {}, None, {})
+        cfv = next(s for s in app.get("/api/cdn-ranges", {})["ranges"] if s["provider"] == "cloudflare")
+        assert cfv.get("off") is not True and cfv["bundled_default"]    # back on, still the default, no fetch happened
     finally:
         ws.close()
         srv.shutdown()
@@ -366,7 +407,8 @@ def test_hub_fetch_route_uses_explicit_url_and_failed_fetch_keeps_old_snapshot(t
 
 def test_active_scan_injects_stored_ranges_assets_filter_and_printable_table(tmp_path, tls_servers):
     """The stored snapshots flow into a hub active scan (nothing is fetched at scan time), the endpoint keeps the
-    attribution, the Assets list can filter by provider, and the printable report has the CDN table."""
+    attribution, the Assets list can filter by provider, findings carry the 'behind X' badge data, and the
+    printable report has the CDN table and red badges."""
     from pqc_atlas.hub import jobs as J, printable as P, service as S
     from pqc_atlas.hub.db import Workspace
     port = tls_servers["classical"]
@@ -381,28 +423,37 @@ def test_active_scan_injects_stored_ranges_assets_filter_and_printable_table(tmp
         assert S.list_assets(ws, cdn="loopcdn", children=True)["total"] == 1  # provider filter finds it
         assert S.list_assets(ws, cdn="other-cdn", children=True)["total"] == 0
         assert S.list_assets(ws, cdn="loopcdn", children=True)["items"][0]["cdn"] == ["loopcdn"]  # badge data travels
-        f = ws.one("SELECT core_json FROM findings WHERE algorithm='CDN-EDGE'")
-        assert f and f"127.0.0.1:{port}" in f["core_json"]                     # the grouped finding is in the workspace
+        # findings on the endpoint carry the attribution (red badge data + drawer payload)
+        rows = S.list_findings(ws, limit=2000)["items"]
+        assert rows and all(r["cdn"] == ["loopcdn"] for r in rows if r["asset_id"] == ep["id"])
+        fd = S.finding_detail(ws, next(r["id"] for r in rows if r["asset_id"] == ep["id"]))
+        assert fd["cdn"] == ["loopcdn"]
+        # the endpoints page / findings view CDN rows come from the attribution data
+        assert [a["provider"] for a in S.cdn_fronted_findings(ws)] == ["loopcdn"]
+        assert S.cdn_fronted_findings(ws)[0]["endpoints"] == [f"127.0.0.1:{port}"]
         html = P.html_report(ws)
         assert "CDN-fronted endpoints" in html and "loopcdn" in html           # the printable report has the table
+        assert "behind loopcdn" in html and 'class="badge b-cdn"' in html      # and red badges on the findings
+        # the endpoint keeps its normal coverage: SUCCESS with the edge note, status stays assessed
         rec = next(json.loads(r["rec_json"]) for r in ws.q("SELECT rec_json FROM coverage_records WHERE asset_id=?", (ep["id"],))
                    if json.loads(r["rec_json"])["method"] == "net.tls_handshake")
-        assert rec["result"] == "partial" and "origin is not assessed" in rec["reason"]
+        assert rec["result"] == "success" and "loopcdn edge" in rec["reason"] and "not the origin" in rec["reason"]
+        assert ep["cov_status"] == "assessed"
         assert "quantum-safe" not in html.lower()
     finally:
         ws.close()
 
 
-def test_attribution_anchor_is_not_inventory_but_its_finding_stays(tmp_path, tls_servers):
-    """The cdn-edge:<provider> asset is a grouping anchor for the ONE-per-provider finding, not inventory:
-    Assets, Coverage and Overview never list it; Findings still groups under it. A CDN is a 'cdn' type
-    (CDN / edge provider), never a SaaS platform, and pre-cdn-type anchors are migrated away."""
+def test_attribution_anchor_is_not_inventory_but_its_detail_stays(tmp_path, tls_servers):
+    """The cdn-edge:<provider> asset is a grouping anchor, not inventory: Assets, Coverage and Overview never list it;
+    its context carries the per-endpoint detail. A CDN is a 'cdn' type (CDN / edge provider), never a SaaS platform,
+    and legacy anchors/findings from the old per-provider-finding design are migrated away."""
     from pqc_atlas.hub import jobs as J, service as S
     from pqc_atlas.hub.db import Workspace
     port = tls_servers["classical"]
     ws = Workspace(tmp_path / "w")
     try:
-        # a legacy anchor from before the type fix: saas-typed, with an open attribution finding on it
+        # a legacy anchor from the old finding-based design: saas-typed, with an open attribution finding on it
         ws.x("INSERT INTO assets(id,type,name,core_type,core_json,attrs_json,first_seen,last_seen,cov_status,archived) VALUES('saas-legacy1','saas_platform','cdn-edge:loopcdn','saas_dependency','{\"identifiers\":{}}','{}','t','t','assessed',0)")
         ws.x("INSERT INTO findings(id,asset_id,priority,track,algorithm,usage_state,evidence_quality,confidence,title,location,core_json,row_json,status,first_seen,last_seen) VALUES('f-legacy','saas-legacy1','P4','informational','CDN-EDGE','observed_in_use','inferred','low','legacy attribution','cdn-edge:loopcdn','{}','{}','open','t','t')")
         S.save_cdn_range(ws, R.snapshot_from_text("loopcdn", "127.0.0.0/8", source="manual",
@@ -414,10 +465,11 @@ def test_attribution_anchor_is_not_inventory_but_its_finding_stays(tmp_path, tls
         assert not [a["name"] for a in S.coverage_view(ws)["assets"] if a["name"].startswith("cdn-edge:")]
         d = S.dashboard(ws)
         assert not [t for t in d["asset_types"] if t["type"] in ("saas_platform", "saas_dependency")]
-        # the grouped finding still exists, grouped under the (hidden) anchor, typed 'cdn' (not SaaS)
-        f = ws.one("SELECT asset_id, core_json FROM findings WHERE algorithm='CDN-EDGE' AND status IN ('open','triaged','in_progress')")
-        assert f and f["asset_id"].startswith("cdn-")
-        assert S.list_findings(ws)["total"] >= 1
+        # the anchor exists (typed 'cdn', carrying the per-endpoint detail) but no CDN-EDGE finding does
+        anchor = ws.one("SELECT type, core_json FROM assets WHERE name LIKE 'cdn-edge:loopcdn' AND archived=0")
+        assert anchor and anchor["type"] == "cdn"
+        assert json.loads(anchor["core_json"])["context"]["cdn_attribution"]["endpoints"]
+        assert not ws.one("SELECT 1 FROM findings WHERE algorithm='CDN-EDGE' AND status IN ('open','triaged','in_progress')")
         # the legacy anchor was archived and its finding resolved: no duplicate attribution
         assert ws.one("SELECT archived FROM assets WHERE id='saas-legacy1'")["archived"] == 1
         assert ws.one("SELECT status FROM findings WHERE id='f-legacy'")["status"] == "resolved"

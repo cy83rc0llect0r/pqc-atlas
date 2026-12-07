@@ -365,15 +365,6 @@ def _priority(f: Finding) -> dict:
 
 def recommend(f: Finding) -> list[dict]:
     recs: list[dict] = []
-    if f.algorithm == "CDN-EDGE":
-        # informational attribution, never empty: what to do about a result that describes a CDN edge
-        prov = str(f.attrs.get("provider") or "the CDN")
-        return [dict(action="Assess the origin server separately if it is reachable (for example over a VPN)",
-                     target=f"{prov}'s edge TLS settings can be reviewed with the {prov} connector if configured",
-                     dependencies=["a route to the origin (for example VPN, office network, allowlisted source IP)"],
-                     compatibility=["the origin's TLS may differ completely from the edge's; both views are needed"],
-                     verification=["probe the origin address directly (authorised) and compare it with the edge result"],
-                     track="informational")]
     st = f.pqc_state
     algo = f.algorithm
     cat = f.category

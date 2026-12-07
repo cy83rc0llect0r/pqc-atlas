@@ -188,9 +188,6 @@ _a("PLAINTEXT-TRANSPORT", "PLAINTEXT", "protocol", "protocol", "n/a", "deprecate
 _a("HSTS", "TLS", "protocol", "protocol", "n/a", "acceptable", "RFC 6797", "standardized",
    notes="HTTP Strict Transport Security: a response-header policy that pins clients to HTTPS. Not a cryptographic primitive; the risk of disabling it is downgrade and session stripping on first contact.",
    migration="Enable the Strict-Transport-Security header with an explicit long max-age; consider includeSubDomains and preload.")
-_a("CDN-EDGE", "CDN", "protocol", "protocol", "n/a", "acceptable", "provider-published IP ranges", "none",
-   notes="An attribution, not an algorithm: the endpoint's resolved addresses fall inside a CDN provider's published IP ranges, so probe results describe the CDN edge. Inferred from the published list, never proof of proxying; says nothing about the origin's cryptography.",
-   migration="Assess the origin server separately (if reachable) and review the provider's edge TLS settings via its connector.")
 _a("INTERNAL-PLAINTEXT-HOP", "PLAINTEXT", "protocol", "protocol", "n/a", "acceptable", "n/a", "none",
    notes="An intra-environment hop that is not encrypted by the component itself (e.g. TLS terminated at an ingress, no overlay encryption). May be protected by a mesh/CNI/network controls that were not observed.",
    migration="Re-encrypt to the backend or enable mesh/overlay encryption where the threat model requires it.")

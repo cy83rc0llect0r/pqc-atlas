@@ -226,6 +226,11 @@ class App:
             except VaultError as e:
                 raise ApiError(400, str(e)) from None
             return {"id": cid, "credentials": self.vault.list()}
+        m = re.fullmatch(r"/api/cdn-ranges/([\w-]+)/restore", path)
+        if m:
+            off = S._cdn_ranges_off(self.ws)
+            S._set_cdn_ranges_off(self.ws, off - {S.norm_provider(m[1])})     # back to the bundled default / stored list
+            return {"ok": True, "provider": S.norm_provider(m[1])}
         m = re.fullmatch(r"/api/connectors/([\w-]+)/run", path)
         if m:
             return self.run_connector(m[1], body)
@@ -373,7 +378,7 @@ class App:
         raise ApiError(404, "not found")
 
     def delete(self, path: str):
-        m = re.fullmatch(r"/api/cdn-ranges/([\w-]+)(?:/(url|manual))?", path)
+        m = re.fullmatch(r"/api/cdn-ranges/([\w-]+)(?:/(url|manual|bundled))?", path)
         if m:
             return S.delete_cdn_range(self.ws, m[1], m[2] or "")
         m = re.fullmatch(r"/api/credentials/([\w-]+)", path)
@@ -396,7 +401,7 @@ class App:
             if j:
                 r["job_id"] = j.id
                 r["note"] = (str(r.get("result", {}).get("note") or "") + " " if isinstance(r.get("result"), dict) and r["result"].get("note") else "") + \
-                            f"Found {len(tg)} host(s) behind the CDN that are not assets yet: open the run to decide."
+                            f"Found {len(tg)} host(s) behind the CDN that are not assets yet."
         return r
 
     def run_connector(self, kind: str, body: dict):

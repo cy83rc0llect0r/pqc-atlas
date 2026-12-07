@@ -74,16 +74,21 @@ def inventory_rows(run: RunResult) -> list[dict]:
 
 
 def cdn_fronted(run: RunResult) -> list[dict]:
-    """The 'CDN-fronted endpoints' table: one row per provider, from the grouped attribution findings (never one row per endpoint)."""
-    rows = []
-    for f in run.findings.values():
-        if f.algorithm != "CDN-EDGE":
+    """The 'CDN-fronted endpoints' table: one row per provider, from the endpoint attributions (there is no
+    attribution finding; every endpoint keeps its own results)."""
+    rows: dict[str, dict] = {}
+    for a in run.assets.values():
+        ident = (a.identifiers or {}) if hasattr(a, "identifiers") else {}
+        provs = ident.get("cdn_providers") or []
+        if not provs:
             continue
-        rows.append({"provider": str(f.attrs.get("provider") or "cdn"), "endpoints": f.attrs.get("endpoints") or [],
-                     "matched_cidrs": f.attrs.get("matched_cidrs") or [], "snapshot_source": f.attrs.get("snapshot_source") or "",
-                     "snapshot_age_days": f.attrs.get("snapshot_age_days"), "finding_id": f.id,
-                     "scanned": (f.params or {}).get("scanned")})
-    return sorted(rows, key=lambda r: r["provider"])
+        matches = ident.get("cdn_matches") or []
+        for p in provs:
+            e = rows.setdefault(p, {"provider": p, "endpoints": [], "matched_cidrs": set()})
+            e["endpoints"].append(a.name)
+            e["matched_cidrs"] |= {c.split(":", 1)[1] for c in matches if c.startswith(p + ":")}
+    return sorted(({"provider": v["provider"], "endpoints": sorted(set(v["endpoints"])), "matched_cidrs": sorted(v["matched_cidrs"])}
+                   for v in rows.values()), key=lambda r: r["provider"])
 
 
 def filter_rows(rows: list[dict], text: str | None = None, **flt) -> list[dict]:

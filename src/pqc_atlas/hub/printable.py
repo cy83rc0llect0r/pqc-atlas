@@ -104,7 +104,8 @@ def html_report(ws, title: str = "Cryptography readiness report") -> str:
             # its braces on Python 3.11 (PEP 701 lifted that in 3.12 only).
             def count_span(x):
                 return f' <span class=n>({x["count"]} values)</span>' if x["count"] > 1 else ""
-            rows = "".join(f'<tr><td class="p p-{E(str(x.get("priority")))}">{E(str(x.get("priority")))}</td><td>{E(x["title"])}{count_span(x)}</td><td>{E(str(x.get("status", "")).replace("_", " "))}</td></tr>' for x in merge(its))
+            cdn_badges = lambda x: "".join(f' <span class="badge b-cdn">behind {E(p)}</span>' for p in (x.get("cdn") or []))
+            rows = "".join(f'<tr><td class="p p-{E(str(x.get("priority")))}">{E(str(x.get("priority")))}</td><td>{E(x["title"])}{count_span(x)}{cdn_badges(x)}</td><td>{E(str(x.get("status", "")).replace("_", " "))}</td></tr>' for x in merge(its))
             caveats = sorted({l for x in its for l in (x.get("limitations") or [])})
             note = f'<div class="note">Caveats: {E("; ".join(caveats))}</div>' if caveats else ""
             body.append(f'<div class="card"><h4>{E(cname)}</h4><table><thead><tr><th>Priority</th><th>Finding</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table>{note}</div>')
@@ -116,13 +117,12 @@ def html_report(ws, title: str = "Cryptography readiness report") -> str:
     if cdn:
         # Built outside the row template on purpose: the row is a single-quoted f-string, so a nested
         # f-string cannot contain a single quote inside its braces on Python 3.11 (PEP 701 lifted that in 3.12 only).
-        def snap_txt(r):
-            age = r.get("snapshot_age_days")
-            return str(r.get("snapshot_source") or "") + (f", {age} day(s) old" if age is not None else "")
         cdn_rows = "".join(
             f'<tr><td>{E(r["provider"])}</td><td>{len(r["endpoints"])}<br><span class="note">{E(", ".join(r["endpoints"][:8]) + (" ..." if len(r["endpoints"]) > 8 else ""))}</span></td>'
-            f'<td>{E(", ".join(r["matched_cidrs"][:6]) + (" ..." if len(r["matched_cidrs"]) > 6 else ""))}</td>'
-            f'<td>{E(snap_txt(r))}</td></tr>' for r in cdn)
+            f'<td>{E(", ".join(r["matched_cidrs"][:6]) + (" ..." if len(r["matched_cidrs"]) > 6 else ""))}</td></tr>' for r in cdn)
+        cdn_html = (f'<h2>CDN-fronted endpoints</h2><p class="note">Attribution is inferred from the providers&rsquo; published IP ranges, not proof of proxying: '
+                    'the results for these endpoints describe the CDN edge, not the origin; each origin is a separate, unassessed target.</p>'
+                    f'<table><thead><tr><th>Provider</th><th>Endpoints</th><th>Matched ranges</th></tr></thead><tbody>{cdn_rows}</tbody></table>')
         cdn_html = (f'<h2>CDN-fronted endpoints</h2><p class="note">Attribution is inferred from the providers&rsquo; published IP ranges, not proof of proxying: '
                     'the results for these endpoints describe the CDN edge, not the origin; each origin is a separate, unassessed target.</p>'
                     f'<table><thead><tr><th>Provider</th><th>Endpoints</th><th>Matched ranges</th><th>Snapshot</th></tr></thead><tbody>{cdn_rows}</tbody></table>')
