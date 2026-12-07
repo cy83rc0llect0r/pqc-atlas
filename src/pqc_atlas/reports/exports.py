@@ -14,7 +14,8 @@ from . import core
 
 CSV_FIELDS = ["finding_id", "asset_id", "asset_name", "asset_type", "asset_status", "algorithm", "raw_algorithm", "category", "purpose", "params", "pqc_state", "usage_state", "classical_risk",
               "quantum_risk", "quantum_class", "hndl", "operational_exposure", "migration_readiness", "evidence_quality", "confidence", "business_criticality", "priority", "track", "location",
-              "methods", "title", "status", "evidence_count", "last_observed", "tool_version"]
+              "methods", "title", "status", "evidence_count", "last_observed", "tool_version",
+              "cdn_provider", "cdn_ranges"]   # appended (additive): CDN edge attribution, empty when none
 
 
 def to_json(run: RunResult) -> str:
@@ -91,8 +92,10 @@ def sarif(run: RunResult) -> str:
         res = {"ruleId": rid, "level": lvl.get(r["priority"], "note"),
                "message": {"text": f"{r['title']} [{r['algorithm']}/{r['purpose']}; usage={r['usage_state']}; evidence={r['evidence_quality']}; confidence={r['confidence']}]"},
                "partialFingerprints": {"pqc_atlasFinding/v1": r["finding_id"]},
-               "properties": {k: r[k] for k in ("classical_risk", "quantum_risk", "quantum_class", "hndl", "operational_exposure", "migration_readiness", "evidence_quality", "confidence", "business_criticality", "priority", "track", "usage_state", "asset_status")},
-               **({"properties": {"limitations": r["limitations"]}} if r.get("limitations") else {}),   # honest caveats travel with the finding into every export
+               # honest caveats and the CDN attribution travel with the finding into the export (additive properties)
+               "properties": {**{k: r[k] for k in ("classical_risk", "quantum_risk", "quantum_class", "hndl", "operational_exposure", "migration_readiness", "evidence_quality",
+                                                   "confidence", "business_criticality", "priority", "track", "usage_state", "asset_status", "cdn_provider", "cdn_ranges")},
+                               **({"limitations": r["limitations"]} if r.get("limitations") else {})},
                "logicalLocations": [{"name": r["asset_name"], "kind": r["asset_type"]}]}
         if m and ("/" in loc or "." in (m.group("path") or "")) and not loc.startswith(("k8s:", "tls:", "ssh:")) and " " not in (m.group("path") or ""):
             pl = {"artifactLocation": {"uri": m.group("path").replace("\\", "/")}}

@@ -50,6 +50,13 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
     w("\n### Gaps (every asset not fully assessed)\n" + _table(["Type", "Asset", "Status", "Missing methods", "Why"], [[g["type"], g["asset"], g["status"], ", ".join(g["missing_methods"]), "; ".join(f"{p['method']}={p['result']}: {p.get('reason', '')[:90]}" for p in g["problems"][:3])] for g in C["gaps"]]))
     if C["required_categories_missing"]:
         w(f"\n**Required categories with zero discovered assets:** {', '.join(C['required_categories_missing'])}\n")
+    if C.get("cdn_fronted"):
+        w("\n### CDN-fronted endpoints (attributed from published IP ranges)\n")
+        w(_table(["Provider", "Endpoints", "Matched ranges", "Snapshot"],
+                 [[r["provider"], f"{len(r['endpoints'])} scanned endpoint(s): " + ", ".join(r["endpoints"][:12]) + (" ..." if len(r["endpoints"]) > 12 else ""),
+                   ", ".join(r["matched_cidrs"][:8]) + (" ..." if len(r["matched_cidrs"]) > 8 else ""),
+                   r["snapshot_source"] + (f", {r['snapshot_age_days']} day(s) old" if r.get("snapshot_age_days") is not None else "")] for r in C["cdn_fronted"]]))
+        w("\nAttribution is inferred from the provider's published IP ranges (not proof of proxying): the results for these endpoints describe the CDN edge; each origin is a separate, unassessed target.\n")
     w("\n### Kubernetes / OpenShift clusters\n")
     for k in C["kubernetes_clusters"]:
         w(k8s_markdown(k))

@@ -41,12 +41,22 @@ def _status(run: RunResult, aid: str) -> str:
     return (run.statuses.get(aid) or {}).get("status", "unknown")
 
 
+def _cdn_cols(f, a) -> tuple[str, str]:
+    """(cdn_provider, cdn_ranges) columns for an inventory row: the endpoint's own attribution, or the provider
+    of the grouped CDN-EDGE finding. Additive only: empty strings when no attribution exists."""
+    ident = (a.identifiers if a else {}) or {}
+    if f.algorithm == "CDN-EDGE":
+        return str(f.attrs.get("provider") or ""), ",".join(f.attrs.get("matched_cidrs") or [])
+    return ",".join(ident.get("cdn_providers") or []), ",".join(ident.get("cdn_matches") or [])
+
+
 def inventory_rows(run: RunResult) -> list[dict]:
     rows = []
     for f in run.findings.values():
         a = run.assets.get(f.asset_id)
         p = f.params or {}
         pshort = ", ".join(f"{k}={v}" for k, v in sorted(p.items()) if v not in (None, ""))
+        cdn_provider, cdn_ranges = _cdn_cols(f, a)
         rows.append({
             "finding_id": f.id, "asset_id": f.asset_id, "asset_name": a.name if a else f.asset_id, "asset_type": a.type if a else "", "asset_status": _status(run, f.asset_id),
             "parent_id": a.parent_id if a else None, "algorithm": f.algorithm, "raw_algorithm": f.raw_algorithm, "category": f.category, "purpose": f.purpose, "params": pshort,
@@ -57,9 +67,23 @@ def inventory_rows(run: RunResult) -> list[dict]:
             "last_observed": max((e.timestamp for e in f.evidence), default=""), "tool_version": run.tool_version,
             "classical_reasons": f.classical_risk.reasons, "quantum_reasons": f.quantum_risk.reasons, "hndl_reasons": f.hndl.reasons, "readiness_reasons": f.migration_readiness.reasons,
             "limitations": sorted({l for e in f.evidence for l in e.limitations})[:6],
+            "cdn_provider": cdn_provider, "cdn_ranges": cdn_ranges,
         })
     rows.sort(key=lambda r: (TIER_ORDER.get(r["priority"], 9), LEVEL_ORDER.get(r["hndl"], 9), r["asset_name"], r["algorithm"]))
     return rows
+
+
+def cdn_fronted(run: RunResult) -> list[dict]:
+    """The 'CDN-fronted endpoints' table: one row per provider, from the grouped attribution findings (never one row per endpoint)."""
+    rows = []
+    for f in run.findings.values():
+        if f.algorithm != "CDN-EDGE":
+            continue
+        rows.append({"provider": str(f.attrs.get("provider") or "cdn"), "endpoints": f.attrs.get("endpoints") or [],
+                     "matched_cidrs": f.attrs.get("matched_cidrs") or [], "snapshot_source": f.attrs.get("snapshot_source") or "",
+                     "snapshot_age_days": f.attrs.get("snapshot_age_days"), "finding_id": f.id,
+                     "scanned": (f.params or {}).get("scanned")})
+    return sorted(rows, key=lambda r: r["provider"])
 
 
 def filter_rows(rows: list[dict], text: str | None = None, **flt) -> list[dict]:
@@ -253,6 +277,7 @@ def coverage_report(run: RunResult) -> dict:
         "assessed_assets_with_no_findings": no_findings,
         "no_findings_statement": "An assessed asset with no findings means the methods run observed no cryptography - it does not mean the asset uses none or is quantum-safe.",
         "notes": run.notes, "kubernetes_clusters": clusters, "authorization": run.scope.get("authorization", {}),
+        "cdn_fronted": cdn_fronted(run),
     }
 
 

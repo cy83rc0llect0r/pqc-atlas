@@ -260,3 +260,33 @@ def test_no_ranges_configured_means_no_resolution_and_no_attribution(tmp_path, t
     assert status_of(run, f"127.0.0.1:{port}", "network_endpoint") == "assessed"
 
 
+# ---------------------------------------------------------------- reports and exports (additive)
+def test_cdn_table_in_report_and_new_csv_and_sarif_columns(tmp_path, env):
+    srv = _tls_server_all_interfaces(env)
+    port = srv["port"]
+    try:
+        ranges = [{"provider": "testcdn", "cidrs": ["127.1.0.0/24"], "source": "manual", "fetched_at": "2026-12-01T00:00:00Z"}]
+        run = _scan(tmp_path, {"network": [{"hosts": ["127.1.0.1", "127.1.0.2"], "ports": [port], "protocol": "tls"}]},
+                    {"active_scan": True, "authorized_by": "T", "allowed_hosts": ["127.1.0.1", "127.1.0.2"], "allowed_ports": [port]}, ranges)
+        from pqc_atlas.reports import exports, render
+        from pqc_atlas.reports import core as RC
+        rows = RC.cdn_fronted(run)
+        assert len(rows) == 1 and rows[0]["provider"] == "testcdn" and len(rows[0]["endpoints"]) == 2
+        md = render.markdown(run)
+        assert "CDN-fronted endpoints" in md and "testcdn" in md and "not proof of proxying" in md
+        assert "CDN-fronted endpoints" in render.html_report(run)                     # the html report embeds the markdown
+        csv_lines = exports.inventory_csv(run).splitlines()
+        assert csv_lines[0].endswith("cdn_provider,cdn_ranges")                        # new columns appended, existing unchanged
+        assert any("testcdn" in ln and "127.1.0.0/24" in ln for ln in csv_lines)
+        sarif = json.loads(exports.sarif(run))
+        props = [r["properties"] for r in sarif["runs"][0]["results"]]
+        assert any(p.get("cdn_provider") == "testcdn" for p in props)
+        assert all("priority" in p for p in props)                                    # limitations no longer replace the main properties
+        state = json.loads(exports.to_json(run))
+        assert any(a.get("identifiers", {}).get("cdn_providers") == ["testcdn"] for a in state["assets"].values())
+        assert "quantum-safe" not in exports.inventory_csv(run).lower()               # the wording rule holds in every export
+    finally:
+        srv["stop"].set()
+        srv["close"].close()
+
+
