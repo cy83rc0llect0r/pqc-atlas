@@ -52,6 +52,23 @@ def cmd_scan(a):
     if a.shard:
         i, n = a.shard.split("/")
         scope.shard = (int(i), int(n))
+    if getattr(a, "cdn_ranges", None):
+        # reference data for attribution only: provider-tagged files of published CIDRs/IPs (never expanded into targets)
+        from .cdnranges import snapshots_from_text
+        snaps: dict[str, dict] = {}
+        for path in a.cdn_ranges:
+            try:
+                text = Path(path).read_text("utf-8", "replace")
+            except OSError as e:
+                print(f"could not read {path}: {e}", file=sys.stderr)
+                return 2
+            try:
+                for prov, snap in snapshots_from_text(text, source="file").items():
+                    snaps[prov] = snap
+            except ValueError as e:
+                print(f"cdn-ranges error in {path}: {e}", file=sys.stderr)
+                return 2
+        scope.cdn_ranges = list(snaps.values())
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     run = run_scan(scope, audit_path=str(out / "audit.jsonl"), collectors=a.only.split(",") if a.only else None)
@@ -167,6 +184,8 @@ def main(argv=None):
     s.add_argument("--only", help="comma list of collectors: host,network,kubernetes,images,repositories,storage,cloud,sbom")
     s.add_argument("--baseline", help="previous run.json: incremental update (re-assessed assets replace old ones)")
     s.add_argument("--store", help="SQLite history database to append this run to")
+    s.add_argument("--cdn-ranges", action="append", metavar="FILE",
+                   help="published CDN IP ranges for attribution (repeatable; provider-tagged lines like 'cloudflare: 203.0.113.0/24' or a 'provider: name' section header). Reference data only, never scanned")
     s.set_defaults(fn=cmd_scan)
     r = sp.add_parser("report", help="(re)generate reports from a run.json")
     r.add_argument("--run", required=True)

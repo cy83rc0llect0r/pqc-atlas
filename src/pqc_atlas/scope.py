@@ -81,6 +81,7 @@ class Scope:
     required_categories: list = field(default_factory=list)
     exclude_globs: list = field(default_factory=list)
     max_file_bytes: int = 5_000_000
+    cdn_ranges: list = field(default_factory=list)   # reference data only: [{"provider": ..., "cidrs": [...]}] - never expanded into scan targets
     raw: dict = field(default_factory=dict)
     progress: object = None    # optional callback(host, port) per completed endpoint; live progress, never part of the persisted scope
 
@@ -100,6 +101,21 @@ def load_scope(path: str | Path) -> Scope:
     with p.open("rb") as fh:
         d = tomllib.load(fh)
     return scope_from_dict(d, base=p.parent)
+
+
+def _cdn_ranges_of(d: dict) -> list:
+    """Normalise the scope's `cdn_ranges` into a list of {provider, cidrs, ...} snapshots (reference data; may be {})."""
+    raw = d.get("cdn_ranges") or []
+    out: list = []
+    if isinstance(raw, dict):
+        raw = [dict(v or {}, provider=k) for k, v in raw.items()]
+    for it in raw if isinstance(raw, list) else []:
+        if not isinstance(it, dict) or not it.get("cidrs"):
+            continue
+        out.append({"provider": str(it.get("provider") or "custom"), "cidrs": [str(c) for c in it.get("cidrs") or []],
+                    "source": str(it.get("source") or ""), "url": str(it.get("url") or ""),
+                    "fetched_at": str(it.get("fetched_at") or "")})
+    return out
 
 
 def scope_from_dict(d: dict, base: Path | None = None) -> Scope:
@@ -133,5 +149,6 @@ def scope_from_dict(d: dict, base: Path | None = None) -> Scope:
         retries=int(run.get("retries", 1)), rate_limit=float(run.get("rate_limit_per_second", 20)),
         hndl_horizon_years=int(run.get("hndl_horizon_years", 10)), shard=shard, auth=auth, targets=targets,
         context_rules=d.get("context", []), required_categories=d.get("required", {}).get("categories", []),
-        exclude_globs=d.get("exclusions", {}).get("path_globs", []), max_file_bytes=int(run.get("max_file_bytes", 5_000_000)), raw=d,
+        exclude_globs=d.get("exclusions", {}).get("path_globs", []), max_file_bytes=int(run.get("max_file_bytes", 5_000_000)),
+        cdn_ranges=_cdn_ranges_of(d), raw=d,
     )
