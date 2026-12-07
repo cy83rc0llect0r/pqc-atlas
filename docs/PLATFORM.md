@@ -30,6 +30,16 @@ Open the printed URL once; the token becomes a cookie. Single user, local, no lo
 ## Getting out of "not assessed"
 Coverage lists each asset that is not fully checked, what is missing, and how to close it (assess it, connect the account, import the missing file). What can be closed from here: network-reachable endpoints (probe), CDN and cloud accounts (connect), clusters (API address and read-only token, no kubectl), files you can upload. What cannot be closed by this tool is listed under "What this tool cannot see at all" in Coverage.
 
+## CDN ranges (edge attribution)
+Many scanned targets sit behind a CDN, so the scan measures the CDN edge, not your origin. **Connections > CDN ranges** stores the providers' published IP ranges and uses them at scan time:
+
+- **Presets (fetch on your click, never automatically):** Cloudflare [ips-v4/ips-v6](https://www.cloudflare.com/ips/), ArvanCloud [ips.txt](https://www.arvancloud.ir/en/ips.txt), Sotoon [edge ip-list](https://edge.sotoon.ir/ip-list.txt). Any provider name + https URL works too, or paste ranges by hand (one CIDR or IP per line; `provider: name` sections and `name: cidr` lines tag them).
+- Each provider keeps a URL list and a pasted list side by side (union). Every snapshot records its source, fetch time, line counts and content hash; the page shows its age and marks it **stale after 30 days**. A fetch that fails or returns nothing valid keeps the previous snapshot. Nothing is ever fetched in the background: the tool stays usable offline with the last stored snapshot.
+- The ranges are **reference data, never scan targets**: they are never expanded into anything, and no CDN /8 is ever turned into thousands of probes.
+- During a scan each endpoint is resolved (all addresses, IPv4 and IPv6). When they fall inside a provider's published ranges, the endpoint is marked *behind that provider*: its coverage record states that the result describes the **CDN edge, not the origin** (the origin is not assessed by the probe), and the endpoint is never reported as fully assessed for the service behind it. An address inside ranges of several providers (or only some of a hostname's addresses) is stated as such — a provider is never picked silently.
+- The attribution is **grouped**: one informational finding per provider per run, listing the affected endpoints and matched ranges, plus a "CDN-fronted endpoints" table in the reports. Attribution is inferred from a published list, not proof of proxying; it never changes the priority of the cryptographic findings. Assets can be filtered by provider, and endpoint rows carry a *behind {provider}* badge.
+- The CLI takes the same data with `pqc-atlas scan --cdn-ranges FILE` (repeatable; provider-tagged lines as above).
+
 ## Data model
 SQLite file `workspace.db` (stdlib, no server). Original uploads are kept content-addressed under `artifacts/`. Asset id equals the scanner's asset id, so every discovery path (upload, connector, authorised scan, CLI run) lands on the same asset. A value you entered or confirmed is never overwritten by a scanner.
 
