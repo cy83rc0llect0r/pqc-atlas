@@ -179,12 +179,32 @@ class App:
         body = body or {}
         m = re.fullmatch(r"/api/proposals/([\w-]+)/confirm", path)
         if m:
+            # the import can run the whole engine over the upload (an archive import can take a while):
+            # it runs as a background job; the proposal card in the UI updates when it lands
+            pid, choice, wtype = m[1], body.get("choice"), body.get("type") or None
             try:
-                return self._maybe_adopt(I.execute(ws, m[1], body.get("choice"), body.get("type") or None))
+                p = I.get_proposal(ws, pid)          # fail fast on unknown proposal / bad shape, before the job
+                if not p.get("chosen") and not choice:
+                    raise ValueError("a choice is required: the file could not be classified automatically")
             except KeyError:
                 raise ApiError(404, "unknown proposal") from None
             except ValueError as e:
                 raise ApiError(400, str(e)) from None
+
+            def do_import(job, st):
+                st["detail"] = "Importing and analysing the upload"
+                res = I.execute(ws, pid, choice, wtype)
+                tg = (res.get("result") or {}).get("cdn_targets")
+                if isinstance(tg, list) and tg:
+                    j2 = self.jobs.start_cdn_adopt()
+                    if j2:
+                        res["job_id"] = j2.id
+                        res["note"] = f"Found {len(tg)} host(s) behind the CDN that are not assets yet: open the run to decide."
+                st["detail"] = "Imported"
+                return res
+
+            j = self.jobs.start_bg("Import the upload", do_import, "Import and analyse")
+            return {"job_id": j.id, "proposal_id": pid}
         if path == "/api/assets":
             try:
                 return I.add_manual(ws, body.get("name", ""), body.get("type", ""), body.get("attrs") or {}, body.get("owner", ""), body.get("team", ""), body.get("criticality", ""), body.get("exposure", ""))
@@ -213,12 +233,21 @@ class App:
                 ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "manual", "Manual entry", S.now_iso()))
             return {"job_id": self.jobs.start_bulk_add(items).id, "recognised": len(items)}
         if path == "/api/subdomains":
+            # crt.sh lookup, up to its 30s timeout: runs in a background job, never in the request thread
             from . import subdomains as SD
-            try:
-                names = SD.find(body.get("domain", ""))
-            except CN.ConnectorError as e:
-                raise ApiError(502, f"Could not look up subdomains: {e}") from None
-            return {"names": names}
+            domain = str(body.get("domain", ""))
+
+            def lookup(job, st):
+                st["detail"] = f"Looking up {domain} in public certificate logs"
+                try:
+                    names = SD.find(domain)
+                except CN.ConnectorError as e:
+                    job.note(f"lookup failed: {e}")
+                    names = []
+                return {"names": names}
+
+            j = self.jobs.start_bg(f"Subdomain lookup: {domain}", lookup, "Look up subdomains")
+            return {"job_id": j.id}
         if path == "/api/types":
             try:
                 return ws.add_type(body.get("id", ""), body.get("label", ""), body.get("group", "custom"), body.get("parent") or None, body.get("attrs") or [])
@@ -244,39 +273,49 @@ class App:
             return {"ok": True, "provider": S.norm_provider(m[1])}
         m = re.fullmatch(r"/api/llm/retry", path)
         if m:
-            # explicit user action: re-run the report writer over the whole workspace (a failed or a mediocre report)
-            try:
+            # explicit user action: re-run the report writer (a slow LLM call - up to its 120s timeout - never
+            # in the request thread; the run page and Reports update live when it lands)
+            def retry_report(job, st):
+                st["detail"] = "Writing the plain-language report over the whole workspace"
                 return {"ok": True, "report": LLM.generate(self.ws, self.vault, None, "all assets")}
-            except LLM.ConnectorError as e:
-                raise ApiError(400, str(e)) from None
+            j = self.jobs.start_bg("Rewrite the plain-language report", retry_report, "Write the report")
+            return {"job_id": j.id}
         m = re.fullmatch(r"/api/connectors/([\w-]+)/run", path)
         if m:
             return self.run_connector(m[1], body)
         if path == "/api/cdn-ranges/fetch":
-            # the ONLY place a provider's published list is downloaded: an explicit user action, never automatic
+            # the ONLY place a provider's published list is downloaded: an explicit user action, never automatic.
+            # The download runs in a background job (a slow provider list must never block other requests).
             from ..cdnranges import fetch_ranges, merge_snapshots, norm_provider, preset_urls, snapshots_from_text
             from ..model import now_iso
             prov = str(body.get("provider") or "").strip()
             urls = [str(u).strip() for u in body.get("urls") or []] or ([str(body.get("url")).strip()] if body.get("url") else preset_urls(prov))
             if not prov or not urls:
                 raise ApiError(400, "a provider is required, and a URL when the provider has no preset")
-            snaps = []
-            try:
-                for u in urls:
-                    text = fetch_ranges(u)
-                    for p, snap in snapshots_from_text(text, source="url", url=u, fetched_at=now_iso(), provider=prov).items():
-                        if p == norm_provider(prov):
-                            snaps.append(snap)
-            except ValueError as e:
-                raise ApiError(400, f"range fetch failed; the previous snapshot was kept: {e}") from None
-            if not snaps:
-                raise ApiError(400, f"no valid ranges found for '{prov}'; the previous snapshot was kept")
-            snap = snaps[0]
-            for s in snaps[1:]:
-                snap = merge_snapshots(snap, s)
-            snap["provider"], snap["source"] = norm_provider(prov), "url"
-            S.save_cdn_range(self.ws, snap, "url")
-            return {"ok": True, "snapshot": snap}
+
+            def do_fetch(job, st):
+                st["detail"] = f"Downloading {len(urls)} range list(s) for {prov}"
+                snaps = []
+                try:
+                    for u in urls:
+                        text = fetch_ranges(u)
+                        for p, snap in snapshots_from_text(text, source="url", url=u, fetched_at=now_iso(), provider=prov).items():
+                            if p == norm_provider(prov):
+                                snaps.append(snap)
+                except ValueError as e:
+                    raise ValueError(f"range fetch failed; the previous snapshot was kept: {e}") from None
+                if not snaps:
+                    raise ValueError(f"no valid ranges found for '{prov}'; the previous snapshot was kept")
+                snap = snaps[0]
+                for s in snaps[1:]:
+                    snap = merge_snapshots(snap, s)
+                snap["provider"], snap["source"] = norm_provider(prov), "url"
+                S.save_cdn_range(self.ws, snap, "url")
+                st["detail"] = f"Stored {snap.get('valid')} range(s) for {prov}"
+                return {"ok": True, "snapshot": snap}
+
+            j = self.jobs.start_bg(f"Fetch CDN ranges: {prov}", do_fetch, "Download the range list")
+            return {"job_id": j.id}
         if path == "/api/cdn-ranges/paste":
             from ..cdnranges import snapshot_from_text
             from ..model import now_iso
@@ -306,15 +345,17 @@ class App:
                 raise ApiError(409, "that question is no longer open")
             return {"ok": True}
         if path == "/api/llm/test":
-            try:
+            def test_llm(job, st):
+                st["detail"] = "Sending one request to the configured provider"
                 return LLM.test(ws, self.vault)
-            except (CN.ConnectorError, VaultError) as e:
-                raise ApiError(502, f"Report writer: {e}") from None
+            j = self.jobs.start_bg("Test the report writer", test_llm, "Test connection")
+            return {"job_id": j.id}
         if path == "/api/llm/report":
-            try:
+            def gen_report(job, st):
+                st["detail"] = "Writing the plain-language report"
                 return LLM.generate(ws, self.vault)
-            except (CN.ConnectorError, VaultError) as e:
-                raise ApiError(502, f"Report writer: {e}") from None
+            j = self.jobs.start_bg("Write the plain-language report", gen_report, "Write the report")
+            return {"job_id": j.id}
         if path == "/api/settings":
             for k in ("hndl_horizon_years",):
                 if k in body:
@@ -410,18 +451,6 @@ class App:
         raise ApiError(404, "not found")
 
     # ------------------------------------------------------------------------------------------------ actions
-    def _maybe_adopt(self, r: dict) -> dict:
-        """A CDN import (upload -> confirm, or a direct connector run) discovered hosts that are not assets yet:
-        a small background run asks about them right away (the banner 'Needs your answer' opens it)."""
-        tg = ((r or {}).get("result") or {}).get("cdn_targets")
-        if isinstance(tg, list) and tg:
-            j = self.jobs.start_cdn_adopt()
-            if j:
-                r["job_id"] = j.id
-                r["note"] = (str(r.get("result", {}).get("note") or "") + " " if isinstance(r.get("result"), dict) and r["result"].get("note") else "") + \
-                            f"Found {len(tg)} host(s) behind the CDN that are not assets yet."
-        return r
-
     def run_connector(self, kind: str, body: dict):
         c = CN.REGISTRY.get(kind)
         if not c:
@@ -442,22 +471,36 @@ class App:
         src = f"src-conn-{kind}"
         if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
             self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "connector", c.label, S.now_iso()))
-        # one run per stored connection at a time (the only serialization kept: a provider API must not be
-        # hit twice concurrently with the same key); different connections run in parallel
-        with self.connector_lock(cid or f"adhoc:{kind}"):
-            try:
-                data = c.fetch(cfg)
-            except CN.ConnectorError as e:
-                self.ws.x("UPDATE sources SET last_run=?, last_status='failed', last_detail=? WHERE id=?", (S.now_iso(), str(e)[:300], src))
-                raise ApiError(502, f"{c.label}: {e}") from None
-            finally:
-                cfg.clear()
-            blob = json.dumps(data, indent=1).encode()
-            p = I.propose(self.ws, f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}.json", blob)
-            res = I.execute(self.ws, p["id"], "cdn_native")
-            n = len(data.get("zones", []))
-            self.ws.x("UPDATE sources SET last_run=?, last_status='ok', last_detail=? WHERE id=?", (S.now_iso(), f"{n} zone(s), {data.get('requests', '?')} read-only API request(s)", src))
-            return self._maybe_adopt({"zones": n, "api_requests": data.get("requests"), "result": res["result"], "credential_id": cid})
+
+        def do_fetch(job, st):
+            # one run per stored connection at a time (the only serialization kept: a provider API must not be
+            # hit twice concurrently with the same key); different connections run in parallel
+            with self.connector_lock(cid or f"adhoc:{kind}"):
+                st["status"] = "running"
+                st["detail"] = f"Fetching {c.label} over read-only API requests"
+                try:
+                    data = c.fetch(cfg)
+                except CN.ConnectorError as e:
+                    self.ws.x("UPDATE sources SET last_run=?, last_status='failed', last_detail=? WHERE id=?", (S.now_iso(), str(e)[:300], src))
+                    raise
+                finally:
+                    cfg.clear()
+                blob = json.dumps(data, indent=1).encode()
+                p = I.propose(self.ws, f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}.json", blob)
+                res = I.execute(self.ws, p["id"], "cdn_native")
+                n = len(data.get("zones", []))
+                self.ws.x("UPDATE sources SET last_run=?, last_status='ok', last_detail=? WHERE id=?", (S.now_iso(), f"{n} zone(s), {data.get('requests', '?')} read-only API request(s)", src))
+                out = {"zones": n, "api_requests": data.get("requests"), "result": res["result"], "credential_id": cid}
+                tg = (res.get("result") or {}).get("cdn_targets")
+                if isinstance(tg, list) and tg:
+                    j2 = self.jobs.start_cdn_adopt()
+                    if j2:
+                        out["job_id"] = j2.id
+                        out["note"] = f"Found {len(tg)} host(s) behind the CDN that are not assets yet: open the run to decide."
+                return out
+
+        j = self.jobs.start_bg(f"Refresh {c.label}", do_fetch, f"Fetch from {c.label}")
+        return {"job_id": j.id}
 
     def active_scan(self, b: dict):
         if not b.get("confirm_authorized"):
@@ -481,11 +524,18 @@ class App:
                                   "targets": {"network": tg}}, Path(self.ws.dir))
         except ScopeError as e:
             raise ApiError(400, str(e)) from None
-        run = run_scan(sc, str(Path(self.ws.dir) / "audit.jsonl"))
-        src = "src-active-scan"
-        if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
-            self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "scan", "Authorised active scan", S.now_iso()))
-        return S.ingest_run(self.ws, run, src, "scan", f"active scan ({by})")
+        # the scan runs in a background job with per-target progress (it can be minutes for a large set)
+        def do_scan(job, st):
+            def on_target(host, port):
+                st["detail"] = f"{host}:{port} probed"
+            sc.progress = on_target
+            run = run_scan(sc, str(Path(self.ws.dir) / "audit.jsonl"))
+            src = "src-active-scan"
+            if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
+                self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "scan", "Authorised active scan", S.now_iso()))
+            return S.ingest_run(self.ws, run, src, "scan", f"active scan ({by})")
+        j = self.jobs.start_bg(f"Authorised active scan ({by})", do_scan, "Probe the targets")
+        return {"job_id": j.id}
 
 
 def make_handler(app: App, port_getter):

@@ -86,7 +86,17 @@ const addBtn = () => h("button", { class: "pri", onclick: () => go("#/add") }, "
 // replaceChildren(null) renders the text "null" and replaceChildren(array) renders "[object HTMLDetailsElement],…"
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat(9).filter((c) => c != null && c !== false));
 function modal(...content) { const m = $("#modal"); m.replaceChildren(h("div", { class: "modal", onclick: (e) => e.target.classList.contains("modal") && closeModal() }, h("div", { class: "card" }, ...content))); }
-const closeModal = () => $("#modal").replaceChildren();
+function closeModal() { $("#modal").replaceChildren(); }
+// Wait for a background job (started by a POST that returned {job_id}) until it leaves running/waiting_input.
+// Slow work never runs in the request thread any more, so UI actions that need the result poll the run.
+async function waitJob(jid, ms = 400, tries = 300) {
+  for (let i = 0; i < tries; i++) {
+    const j = await api("/api/jobs/" + jid);
+    if (!["running", "waiting_input"].includes(j.status)) return j;
+    await new Promise((res) => setTimeout(res, ms));
+  }
+  throw new Error("the run did not finish in time");
+}
 async function retryLLM(label) {
   // a synchronous call that can take half a minute: show what is happening the whole time, then the outcome
   const spin = h("span", { class: "dot", style: "display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--acc);animation:runpulse 1.6s ease-in-out infinite;margin-right:8px" });
@@ -94,9 +104,12 @@ async function retryLLM(label) {
   modal(h("h2", {}, label), h("p", {}, spin, "Sending the summary to the provider…"), body, h("p", { class: "help" }, "You can leave this open; nothing else is blocked."));
   try {
     const r = await api("/api/llm/retry", { method: "POST", json: {} });
-    modal(h("h2", {}, "Report written"), h("p", {}, `Written by ${r.report.model}. It is kept under Reports.`),
+    const j = await waitJob(r.job_id);                       // the LLM call runs in a background run now
+    if (j.status !== "done") throw new Error((j.steps[0] && j.steps[0].detail) || "the run failed");
+    const rep = j.result && j.result.report;
+    modal(h("h2", {}, "Report written"), h("p", {}, `Written by ${rep.model}. It is kept under Reports.`),
       h("div", { class: "fix" }, h("button", { class: "pri", onclick: closeModal }, "Close"), " ", h("button", { onclick: () => { closeModal(); go("#/export"); } }, "Open in Reports")));
-    return r;
+    return { report: rep };
   } catch (e) {
     modal(h("h2", {}, "Could not write the report"), h("div", { class: "note err" }, String(e.message || e)),
       h("p", { class: "help" }, "Check the provider settings (model, base URL, key) and try again."),
@@ -395,8 +408,18 @@ function hostsTab(kind) {
     let names = ta.value.split(/\n/).map((x) => x.trim()).filter(Boolean), notes = [];
     if (sub && sub.checked) {
       for (const d of [...names]) {
-        try { const r = await api("/api/subdomains", { method: "POST", json: { domain: d } }); names.push(...r.names); notes.push(`${d}: ${r.names.length} subdomain${r.names.length === 1 ? "" : "s"} found`); }
-        catch (e) { notes.push(`${d}: ${e.message || e}`); }
+        // the lookup is a background run (crt.sh can take up to 30 s): wait for it here with a live note
+        try {
+          const r = await api("/api/subdomains", { method: "POST", json: { domain: d } });
+          let got = null;
+          for (let i = 0; i < 200; i++) {
+            const j = await api("/api/jobs/" + r.job_id);
+            if (!["running", "waiting_input"].includes(j.status)) { got = j; break; }
+            await new Promise((res) => setTimeout(res, 300));
+          }
+          const found = (got && got.result && got.result.names) || [];
+          names.push(...found); notes.push(`${d}: ${found.length} subdomain${found.length === 1 ? "" : "s"} found`);
+        } catch (e) { notes.push(`${d}: ${e.message || e}`); }
       }
     }
     names = [...new Set(names)];
@@ -438,8 +461,12 @@ function uploadTab() {
 function proposalCard(p) {
   const box = h("div", { class: "card" }), chosen = p.candidates.find((c) => c.id === p.chosen);
   const run = (choice, type) => guard(async () => {
+    // the import runs as a background job (an archive can take a while to analyse): the card shows progress
+    box.replaceChildren(head, h("div", { class: "note ok" }, "Importing… the upload is being analysed in the background."));
     const r = await api(`/api/proposals/${p.id}/confirm`, { method: "POST", json: { choice, type } });
-    const res = r.result, n = res.assets ?? res.declared;
+    const j = await waitJob(r.job_id);
+    if (j.status !== "done") return box.replaceChildren(head, h("div", { class: "note err" }, (j.steps[0] && j.steps[0].detail) || "The import failed; open the run for the reason."));
+    const res = (j.result && j.result.result) || {}, n = res.assets ?? res.declared;
     box.replaceChildren(h("b", {}, p.artifact.filename), h("div", { class: "note ok" }, res.note || `Imported${n != null ? ": " + n + " asset" + (n === 1 ? "" : "s") : ""}${res.findings != null ? ", " + res.findings + " finding" + (res.findings === 1 ? "" : "s") : ""}.`), h("a", { href: "#/inventory" }, "View assets"), " · ", h("a", { href: "#/findings" }, "View findings"));
   });
   const head = h("div", {}, h("b", {}, p.artifact.filename), " ", h("span", { class: "muted small" }, `${(p.artifact.size / 1024).toFixed(1)} KB`));
@@ -760,12 +787,13 @@ async function cdnRangesCard() {
     out.replaceChildren(h("p", { class: "muted" }, d.note),
       ...(d.ranges.length ? d.ranges.map(listRow) : [h("p", { class: "muted" }, "No provider lists are in effect.")]),
       h("div", { class: "bar" }, h("label", { class: "inl", style: "margin:0" }, "Refresh a published list: "),
-        Object.entries(d.presets).map(([p]) => h("button", { onclick: () => guard(async () => { const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: p } }); toast(`Stored ${r.snapshot.valid} range(s) for ${p}`); draw(); }) }, p))),
+        Object.entries(d.presets).map(([p]) => h("button", { onclick: () => guard(async () => { toast(`Fetching ${p} ranges…`); const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: p } }); const j = await waitJob(r.job_id); toast(j.status === "done" ? `Stored the ${p} range list` : "Fetch failed: open the run for the reason", j.status !== "done"); draw(); }) }, p))),
       h("div", { class: "bar" }, h("label", { class: "inl", style: "margin:0" }, "Or fetch your own "), prov, url,
         h("button", { onclick: () => guard(async () => {
           if (!prov.value || !/^https:\/\//i.test(url.value)) return toast("A provider name and an https URL are required", true);
           const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: prov.value, url: url.value } });
-          toast(`Stored ${r.snapshot.valid} range(s)`); draw();
+          const j = await waitJob(r.job_id);
+          toast(j.status === "done" ? `Stored the range list for ${prov.value}` : "Fetch failed: open the run for the reason", j.status !== "done"); draw();
         }) }, "Fetch URL")),
       h("details", { style: "margin-top:10px" }, h("summary", {}, "Paste ranges"),
         h("p", { class: "help" }, "One CIDR or IP per line. A 'provider: name' line switches the section; 'name: cidr' tags one line."),
@@ -866,7 +894,7 @@ async function settingsView() {
       h("label", { class: "inl" }, lf.on, "Make the report writer available"),
       h("div", { class: "row" }, h("div", {}, h("label", {}, "Provider"), lf.prov), h("div", {}, h("label", {}, "Model ", h("small", {}, "(required for a custom endpoint)")), lf.model)), h("label", {}, "Endpoint ", h("small", {}, "(optional)")), lf.base, h("label", {}, "Max output tokens ", h("small", {}, "(reasoning models need a lot; raise it if reports come back empty)")), lf.mt, h("label", {}, "API key"), lf.key,
       h("div", { class: "row", style: "margin-top:12px" }, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => guard(async () => { await saveLlm({}); toast("Saved"); settingsView(); }) }, "Save"), " ",
-        h("button", { onclick: () => guard(async () => { await saveLlm({}); toast("Testing…"); const r = await api("/api/llm/test", { method: "POST", json: {} }); toast("Works: " + r.model + " answered"); }) }, "Test connection"), lc.has_key ? h("button", { class: "dng", onclick: () => guard(async () => { if (confirm("Delete the stored API key?")) { await saveLlm({ delete_key: true }); toast("Key deleted"); settingsView(); } }) }, "Delete key") : null)), h("p", { class: "help" }, "Reports are written per run (Assess dialog) and kept under Reports.")),
+        h("button", { onclick: () => guard(async () => { await saveLlm({}); toast("Testing…"); const r = await api("/api/llm/test", { method: "POST", json: {} }); const j = await waitJob(r.job_id); if (j.status !== "done") return toast("Failed: open the run for the reason", true); toast("Works: " + (j.result && j.result.model) + " answered"); }) }, "Test connection"), lc.has_key ? h("button", { class: "dng", onclick: () => guard(async () => { if (confirm("Delete the stored API key?")) { await saveLlm({ delete_key: true }); toast("Key deleted"); settingsView(); } }) }, "Delete key") : null)), h("p", { class: "help" }, "Reports are written per run (Assess dialog) and kept under Reports.")),
     h("div", { class: "card" }, h("h2", {}, "Assessment"),
       h("label", { class: "inl" }, inc, h("span", {}, "Count 'not reachable' as failed",
         h("div", { class: "help" }, "On: a host whose saved ports were probed but could not be reached is shown as assessment failed. Off: it stays not assessed. Reachability depends on where this machine runs (for example a VPN), so neither state says anything about the cryptography itself."))),

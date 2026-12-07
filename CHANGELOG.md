@@ -4,7 +4,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
-### Changed (concurrency, part 1)
+### Changed (concurrency, part 2: slow work leaves the request thread)
+- Every slow POST handler now returns immediately with a `job_id` and runs in a background job with live status: the subdomain lookup (crt.sh, up to 30 s), CDN-range list downloads, the report writer (test / write / rewrite, up to its 120 s timeout), direct connector runs, direct authorised scans, and **upload -> confirm imports** (an archive import can run the whole engine). The top bar shows each run; cards that wait for a result (Add assets with subdomain lookup, proposal import, range fetch buttons) follow the run and update in place.
+- Known multi-user note: the hub still has a single shared URL token and no per-user identity; the audit log records "user" vs "system" only, plus the authorisation reference typed for active scans. Adding real user identity is a separate feature.
 - The workspace database now runs in **WAL mode** with a busy timeout: readers never block the writer and the writer never blocks readers - safe for several people using one hub at the same time (GETs stay instant while a scan ingests).
 - The global request lock is gone. Writes serialise at the SQLite transaction level only; slow work never holds a lock another request needs. The one serialization kept: **one refresh per stored connection at a time** (a provider API must not be hit twice concurrently with the same key); different connections run in parallel. Measured: while a hanging 30 s lookup runs, small writes from other threads complete in < 0.1 s (previously 30.2 s behind the global lock).
 - Every committed write path now bumps the workspace revision: `add_type` and the taxonomy seed (which commit through the transaction helper) previously did not, so live pages never refreshed after adding an asset type. Fixed; a regression test asserts the SSE-visible revision moves.

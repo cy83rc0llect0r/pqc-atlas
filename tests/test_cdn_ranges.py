@@ -350,6 +350,17 @@ def test_hub_range_store_paste_url_union_and_delete(tmp_path):
         ws.close()
 
 
+
+def wait_job(app, jid, t=20):
+    """POST handlers now return immediately with a job id: wait for the background run to finish."""
+    end = time.time() + t
+    while time.time() < end:
+        j = app.jobs.get(jid)
+        if j and j.status not in ("running", "waiting_input"):
+            return j
+        time.sleep(0.05)
+    raise AssertionError(f"job {jid} stuck: {app.jobs.get(jid).view() if app.jobs.get(jid) else 'gone'}")
+
 def test_hub_fetch_route_uses_explicit_url_and_failed_fetch_keeps_old_snapshot(tmp_path):
     from pqc_atlas.hub import server as SRV
     from pqc_atlas.hub.db import Workspace
@@ -381,14 +392,16 @@ def test_hub_fetch_route_uses_explicit_url_and_failed_fetch_keeps_old_snapshot(t
         assert {s["provider"] for s in v0["ranges"]} == {"arvancloud", "cloudflare", "sotoon"}
         assert v0["attribution"] == []
         r = app.post("/api/cdn-ranges/fetch", {"provider": "testcdn", "url": url}, None, {})
-        assert r["ok"] and r["snapshot"]["valid"] == 2 and r["snapshot"]["source"] == "url"
+        j = wait_job(app, r["job_id"])
+        assert j.status == "done" and j.result["snapshot"]["valid"] == 2 and j.result["snapshot"]["source"] == "url"
         assert calls == ["/"]
         v = app.get("/api/cdn-ranges", {})
         assert "testcdn" in [s["provider"] for s in v["ranges"]] and "cloudflare" in [s["provider"] for s in v["ranges"]]
         tc = next(s for s in v["ranges"] if s["provider"] == "testcdn")
         assert tc["list_kind"] == "url" and tc["age_days"] is not None    # snapshot age is shown
-        with pytest.raises(SRV.ApiError, match="previous snapshot was kept"):                    # all-invalid: 400, old kept
-            app.post("/api/cdn-ranges/fetch", {"provider": "testcdn", "url": url2}, None, {})
+        r2 = app.post("/api/cdn-ranges/fetch", {"provider": "testcdn", "url": url2}, None, {})   # all-invalid: failed run, old kept
+        j2 = wait_job(app, r2["job_id"])
+        assert j2.status == "failed" and "previous snapshot was kept" in (j2.steps[0]["detail"] or "")
         r = app.post("/api/cdn-ranges/paste", {"provider": "testcdn", "text": "192.0.2.0/24\nnope\n"}, None, {})
         assert r["ok"] and r["snapshot"]["valid"] == 1 and r["invalid_count"] == 1
         assert r["snapshot"]["fetched_at"]                            # a manual snapshot also carries a timestamp
@@ -506,9 +519,10 @@ def test_llm_retry_route_and_per_asset_assess_data(tmp_path, tls_servers):
         I._declare(ws, [{"name": "h.example", "wtype": "domain", "attrs": {"ports": "443"}}], "src-manual", "t")
         a = S.list_assets(ws)["items"][0]
         assert a["type"] == "domain" and a["coverage"] == "not_assessed" and not a["cdn"]
-        # retry route: writer not configured -> a clean 400 naming the problem, no traceback
-        with pytest.raises(SRV.ApiError, match="report writer"):
-            app.post("/api/llm/retry", {}, None, {})
+        # retry route: writer not configured -> the background run fails cleanly, naming the problem
+        r_bad = app.post("/api/llm/retry", {}, None, {})
+        j_bad = wait_job(app, r_bad["job_id"])
+        assert j_bad.status == "failed" and "report writer" in (j_bad.steps[0]["detail"] or "")
         # configure a fake provider: the retry writes a fresh report over all assets and stores it
         got = {}
         import threading as _th
@@ -526,11 +540,13 @@ def test_llm_retry_route_and_per_asset_assess_data(tmp_path, tls_servers):
         v = Vault(ws); v.put("llm", "k", {"api_key": "SK"})
         app.vault = v
         r = app.post("/api/llm/retry", {}, None, {})
-        assert r["ok"] and r["report"]["text"] == "Retry report text" and r["report"]["scope"] == "all assets"
+        j = wait_job(app, r["job_id"])
+        assert j.status == "done" and j.result["report"]["text"] == "Retry report text" and j.result["report"]["scope"] == "all assets"
         assert got["n"] == 1
         assert LLM.reports(ws)[0]["text"] == "Retry report text"       # stored under Reports
         r2 = app.post("/api/llm/retry", {}, None, {})                  # a retry of the retry: a NEW report
-        assert r2["ok"] and got["n"] == 2
+        j2 = wait_job(app, r2["job_id"])
+        assert j2.status == "done" and got["n"] == 2
         srv.shutdown()
     finally:
         ws.close()

@@ -253,21 +253,36 @@ def test_server_security_gates(app_server):
     assert s == 404 and b"Traceback" not in b
 
 
+
+def wait_job(base, jid, t=30):
+    """POST handlers that do slow work now return {job_id} immediately: wait for the background run to finish."""
+    import time as _t
+    end = _t.time() + t
+    while _t.time() < end:
+        j = json.loads(call(base, f"/api/jobs/{jid}")[1])
+        if j["status"] not in ("running", "waiting_input"):
+            return j
+        _t.sleep(0.05)
+    raise AssertionError(f"job {jid} stuck at {j['status']}")
+
 def test_credentials_via_api_are_write_only_and_connector_run(app_server):
     base, port, cf, tmp = app_server
     s, b = call(base, "/api/credentials", "POST", {"kind": "cloudflare", "label": "cf", "fields": {"token": "GOOD"}})
     cid = json.loads(b)["id"]
     assert b"GOOD" not in b and b"GOOD" not in call(base, "/api/credentials")[1] and b"GOOD" not in call(base, "/api/connectors")[1]
+    # the connector run is a background job now: the POST returns immediately with the job id
     s, b = call(base, "/api/connectors/cloudflare/run", "POST", {"credential_id": cid, "config": {"base_url": cf}})
     assert s == 200, b
-    assert json.loads(b)["zones"] == 1
+    j = wait_job(base, json.loads(b)["job_id"])
+    assert j["status"] == "done" and j["result"]["zones"] == 1
     assert any(x["type"] == "cdn_zone" for x in json.loads(call(base, "/api/assets")[1])["items"])
     for root, _, fs in os.walk(tmp):
         for f in fs:
             assert b"GOOD" not in (Path(root) / f).read_bytes(), f
     call(base, "/api/credentials/" + cid, "PUT", {"fields": {"token": "BAD"}})
     s, b = call(base, "/api/connectors/cloudflare/run", "POST", {"credential_id": cid, "config": {"base_url": cf}})
-    assert s == 502 and b"BAD" not in b
+    j2 = wait_job(base, json.loads(b)["job_id"])
+    assert j2["status"] == "failed" and b"BAD" not in b
     assert call(base, "/api/credentials/" + cid, "DELETE")[0] == 200 and json.loads(call(base, "/api/credentials")[1])["credentials"] == []
 
 
@@ -329,22 +344,25 @@ def test_cdn_upload_asks_about_dns_only_hosts_decline_then_zone_button(app_serve
     s, b = call(base, f"/api/proposals/{pid}/confirm", "POST", {"choice": "cdn_native"})
     assert s == 200
     r = json.loads(b)
-    tg = r["result"]["cdn_targets"]
+    imp = wait_job(base, r["job_id"])                        # the import itself runs in the background now
+    assert imp["status"] == "done"
+    tg = imp["result"]["result"]["cdn_targets"]
     assert len(tg) == 3 and {"private", "public"} == {t["kind"] for t in tg}       # private AND public both offered
-    assert r["job_id"]                                                              # the question runs right away
-    p = wait_prompt(r["job_id"])
+    assert imp["result"]["job_id"]                                                 # the question runs right away
+    p = wait_prompt(imp["result"]["job_id"])
     assert p["type"] == "choice" and p["options"][0]["id"] == "add"
     assert len(p["hosts"]) == 3 and any(len(h["hostnames"]) == 3 for h in p["hosts"])   # 3 names on 10.0.0.9 shown
-    assert call(base, f"/api/jobs/{r['job_id']}/answer", "POST", {"prompt_id": p["id"], "choice": "no"})[0] == 200
+    assert call(base, f"/api/jobs/{imp['result']['job_id']}/answer", "POST", {"prompt_id": p["id"], "choice": "no"})[0] == 200
     for _ in range(200):
-        if json.loads(call(base, f"/api/jobs/{r['job_id']}")[1])["status"] == "done":
+        if json.loads(call(base, f"/api/jobs/{imp['result']['job_id']}")[1])["status"] == "done":
             break
         _t.sleep(0.05)
     assert not [a for a in json.loads(call(base, "/api/assets")[1])["items"] if a["name"] in ("10.0.0.9", "93.184.216.34")]
     # a re-import does not ask again (declined is remembered)
     s, b = call(base, "/api/upload", "POST", json.dumps(CF_DOC).encode(), headers={"X-Filename": "cf2.json"})
     r2 = json.loads(call(base, f"/api/proposals/{json.loads(b)['id']}/confirm", "POST", {"choice": "cdn_native"})[1])
-    assert not r2["result"]["cdn_targets"] and "job_id" not in r2
+    imp2 = wait_job(base, r2["job_id"])
+    assert not imp2["result"]["result"]["cdn_targets"] and "job_id" not in imp2["result"]
     # the zone page offers them, and the button starts a run that asks for ports, then whether to scan now
     zone = next(a for a in json.loads(call(base, "/api/assets")[1])["items"] if a["type"] == "cdn_zone")
     z = json.loads(call(base, f"/api/assets/{enc(zone['id'])}")[1])

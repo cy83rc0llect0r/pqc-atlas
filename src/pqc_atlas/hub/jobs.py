@@ -181,7 +181,7 @@ class Job:
 
     def view(self) -> dict:
         return {"id": self.id, "title": self.title, "status": self.status, "steps": self.steps, "prompt": self.prompt, "log": self.log[-40:],
-                "created": self.created, "finished": self.finished, "report": self.report, "progress": self.progress}
+                "created": self.created, "finished": self.finished, "report": self.report, "progress": self.progress, "result": getattr(self, "result", None)}
 
     def note(self, msg: str):
         self.log.append(f"{time.strftime('%H:%M:%S')} {msg}")
@@ -268,6 +268,45 @@ class Jobs:
         job = Job(f"Add {plural(len(items), 'asset')}")
         self.jobs[job.id] = job
         threading.Thread(target=self._bulk_add, args=(job, items), daemon=True).start()
+        return job
+
+    def start_bg(self, title: str, fn, label: str = "") -> Job:
+        """Generic background run for slow work (network lookups, downloads, report writing): the HTTP request
+        returns immediately with the job id, and the run appears in the top bar with live status. `fn(job)` may
+        use job.step()/job.progress; its return value is stored on the job as `job.result` for the caller's
+        follow-up (the UI reads it from the run page or via /api/jobs when finished)."""
+        job = Job(title)
+        job.result = None
+        self.jobs[job.id] = job
+
+        def runner():
+            try:
+                st = job.step(label or title)
+                st["status"] = "running"
+                job.result = fn(job, st)
+                st["status"] = "done"
+                if not st["detail"]:
+                    st["detail"] = "Done"
+                job.status = "done"
+                job.note("Finished.")
+            except Cancelled:
+                job.status = "cancelled"
+                for s in job.steps:
+                    if s["status"] in ("pending", "running"):
+                        s["status"], s["detail"] = "cancelled", s["detail"] or "Stopped by you"
+            except Exception as e:  # noqa: BLE001
+                job.status = "failed"
+                job.note(f"Unexpected error: {type(e).__name__}")
+                for s in job.steps:
+                    if s["status"] in ("pending", "running"):
+                        s["status"], s["detail"] = "failed", f"failed: {e}"
+            finally:
+                job.progress = None
+                job.finished = now_iso()
+                job.prompt = None
+                self._remember(job)
+
+        threading.Thread(target=runner, daemon=True).start()
         return job
 
     def _bulk_add(self, job: Job, items: list):
