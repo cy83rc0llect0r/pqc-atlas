@@ -546,6 +546,7 @@ def cdn_range_view(ws: Workspace) -> dict:
                 ranges.append(snap)
     return {"presets": {p: preset_urls(p) for p in sorted(PRESET_URLS)},
             "ranges": ranges,
+            "providers": sorted({str(s.get("provider")) for s in ranges}),
             "stale_after_days": 30,
             "note": "A list is fetched only when you press the button; the last stored snapshot keeps the tool usable offline. "
                     "A snapshot older than 30 days is marked stale. These ranges are reference data for attribution: they are never scanned."}

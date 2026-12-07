@@ -481,7 +481,7 @@ const COV = ["assessed", "partially_assessed", "not_assessed", "inaccessible", "
 async function inventoryView() {
   const pre = Object.fromEntries(new URLSearchParams((location.hash.split("?")[1] || "")));
   const types = (await api("/api/types")).types.filter((t) => t.assets);
-  const cdnProviders = (await api("/api/cdn-ranges")).providers;
+  const cdnProviders = (await api("/api/cdn-ranges")).providers || [];   // the filter select; empty when no ranges are stored
   const f = { q: h("input", { type: "text", placeholder: "Search assets" }), type: h("select", {}, h("option", { value: "" }, "All types"), types.map((t) => h("option", { value: t.id }, `${t.label} (${t.assets})`))),
               cov: h("select", {}, h("option", { value: "" }, "Any coverage"), h("option", { value: "gaps", selected: pre.coverage === "gaps" }, "Not fully checked"), COV.map((c) => h("option", { value: c, selected: pre.coverage === c }, cap(c)))),
               cdn: h("select", {}, h("option", { value: "" }, "Any CDN"), cdnProviders.map((p) => h("option", { value: p, selected: pre.cdn === p }, "behind " + p))) };
@@ -688,22 +688,28 @@ async function cdnRangesCard() {
       h("div", { class: "muted small" }, `${s.valid} range(s)` + ((s.invalid || 0) ? ` · ${s.invalid} invalid line(s) skipped` : "") +
         ((s.private_flagged || []).length ? ` · ${(s.private_flagged || []).length} private/reserved (accepted, flagged)` : "") + (s.url ? ` · ${s.url}` : "")),
       h("div", { class: "fix", style: "margin-top:4px" }, h("button", { class: "dng", onclick: () => guard(async () => { await api(`/api/cdn-ranges/${enc(s.provider)}/${s.list_kind}`, { method: "DELETE", json: {} }); toast("Removed"); draw(); }) }, "Remove")));
-    const prov = h("input", { type: "text", placeholder: "provider name, e.g. custom-cdn" });
-    const url = h("input", { type: "text", placeholder: "https://example.com/ips.txt", style: "width:100%" });
+    const prov = h("input", { type: "text", placeholder: "provider name, e.g. custom-cdn", style: "max-width:230px" });
+    const url = h("input", { type: "text", placeholder: "https://example.com/ips.txt", style: "flex:1;min-width:220px" });
+    const pprov = h("input", { type: "text", placeholder: "provider name for the pasted ranges", style: "max-width:280px" });
     const ta = h("textarea", { rows: 4, style: "width:100%", placeholder: "203.0.113.0/24\n198.51.100.7\n# comments are fine" });
+    const btnRow = { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" };
     out.replaceChildren(h("p", { class: "muted" }, d.note),
-      d.ranges.length ? d.ranges.map(row) : h("p", { class: "muted" }, "No ranges stored yet. Scans then have nothing to attribute against."),
-      h("div", { class: "fix", style: "margin-top:10px" }, h("b", {}, "Fetch a published list: "), Object.entries(d.presets).map(([p]) =>
+      ...(d.ranges.length ? d.ranges.map(row) : [h("p", { class: "muted" }, "No ranges stored yet. Scans then have nothing to attribute against.")]),
+      h("label", {}, "Fetch a published list"),
+      h("div", { style: btnRow }, Object.entries(d.presets).map(([p]) =>
         h("button", { onclick: () => guard(async () => { const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: p } }); toast(`Stored ${r.snapshot.valid} range(s) for ${p}`); draw(); }) }, p))),
-      h("div", { class: "fix", style: "margin-top:8px" }, prov, " ", url, " ", h("button", { onclick: () => guard(async () => {
+      h("label", {}, "Or fetch your own list"),
+      h("div", { style: btnRow }, prov, url, h("button", { onclick: () => guard(async () => {
         if (!prov.value || !/^https:\/\//i.test(url.value)) return toast("A provider name and an https URL are required", true);
         const r = await api("/api/cdn-ranges/fetch", { method: "POST", json: { provider: prov.value, url: url.value } });
         toast(`Stored ${r.snapshot.valid} range(s)`); draw();
       }) }, "Fetch URL")),
-      h("details", { style: "margin-top:10px" }, h("summary", {}, "Paste ranges"), h("p", { class: "help" }, "One CIDR or IP per line. A 'provider: name' line switches the section; 'name: cidr' tags one line."), ta, " ",
-        h("button", { onclick: () => guard(async () => {
-          if (!ta.value.trim() || !prov.value) return toast("A provider name and at least one range are required", true);
-          const r = await api("/api/cdn-ranges/paste", { method: "POST", json: { provider: prov.value, text: ta.value } });
+      h("details", { style: "margin-top:10px" }, h("summary", {}, "Paste ranges"),
+        h("p", { class: "help" }, "One CIDR or IP per line. A 'provider: name' line switches the section; 'name: cidr' tags one line."),
+        pprov, " ", ta, " ",
+        h("button", { class: "pri", onclick: () => guard(async () => {
+          if (!ta.value.trim() || !pprov.value) return toast("A provider name and at least one range are required", true);
+          const r = await api("/api/cdn-ranges/paste", { method: "POST", json: { provider: pprov.value, text: ta.value } });
           toast(`Stored ${r.snapshot.valid} range(s)` + (r.invalid_count ? `, ${r.invalid_count} invalid line(s)` : "")); draw();
         }) }, "Save pasted ranges")));
   });
