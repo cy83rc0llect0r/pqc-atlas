@@ -482,3 +482,16 @@ def test_concurrent_posts_do_not_block_behind_slow_work(app_server):
         assert results[f"post{i}"][0] < 1.0, f"small POST took {results[f'post{i}'][0]}s while slow work ran: lock contention returned"
     assert results["get"][0] == 200 and results["get"][1] < 1.0, "GETs must stay fast"
     assert results["slow"][0] in (200, 502), "the slow lookup completes (result depends on network reachability from the test machine)"
+
+
+def test_local_mode_printed_url_still_logs_in(app_server):
+    """Regression: the printed URL is '/?token=...' - a STATIC path. The token->cookie exchange must run
+    before static serving (it was moved below it once, and local mode broke with 'login required' everywhere)."""
+    base, *_ = app_server
+    tok = "TOK"
+    s, b = call(base, "/?token=" + tok)
+    assert s == 200 or s == 302, f"the printed URL must open the app, got {s}"
+    # after the exchange the cookie works for API calls, and no endpoint says 'login required'
+    s, b = call(base, "/api/summary")
+    assert s == 200, f"API with the token cookie must work in local mode, got {s}: {b[:80]}"
+    assert b"login required" not in b

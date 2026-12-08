@@ -775,6 +775,12 @@ def make_handler(app: App, port_getter):
                 if not self._host_ok():
                     return self._json(403, {"error": "bad Host header"})
                 path = u.path
+                # local mode, FIRST visit: exchange the URL token for a cookie, then drop it from the URL.
+                # This must run before static serving - the printed URL is "/" with ?token=..., which is a static path.
+                if "token" in qs and method == "GET" and app.accounts is None:
+                    if hmac.compare_digest(qs["token"][0].encode(), app.token.encode()):
+                        return self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": f"cs_token={app.token}; HttpOnly; SameSite=Strict; Path=/"})
+                    return self._json(403, {"error": "bad token"})
                 # static assets (login page code, styles) carry no data and must load before login
                 if method == "GET" and not path.startswith("/api/"):
                     user, sid, _ = self._resolve_user()
@@ -784,11 +790,6 @@ def make_handler(app: App, port_getter):
                     return self._static(path)
                 if app.accounts is not None and method == "GET" and path == "/api/auth/state":
                     return self._json(200, app.auth_state())             # pre-login: which mode / setup needed
-                if "token" in qs and method == "GET" and app.accounts is None:
-                    # local mode, first visit: exchange URL token for a cookie, then drop it from the URL
-                    if hmac.compare_digest(qs["token"][0].encode(), app.token.encode()):
-                        return self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": f"cs_token={app.token}; HttpOnly; SameSite=Strict; Path=/"})
-                    return self._json(403, {"error": "bad token"})
                 user, sid, _ = self._resolve_user()
                 pre_login = (app.accounts is not None and method in ("POST", "PUT", "PATCH", "DELETE")
                              and path in ("/api/auth/login", "/api/auth/bootstrap", "/api/auth/logout"))

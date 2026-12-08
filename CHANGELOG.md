@@ -41,6 +41,9 @@ All notable changes to this project are documented in this file. The format is b
 - The hybrid key-exchange findings "negotiated" and "supported" for the same group merge into one finding carrying both probe methods; groups that are supported but never negotiated stay separate.
 
 ### Fixed
+- Local (single-user) mode was broken by the multi-user work: the printed URL is `/` with `?token=…` — a static path — and the token→cookie exchange had ended up below static serving, so the hub answered "login required" to everything. The exchange again runs first; a regression test opens the printed URL and asserts the API works.
+
+### Fixed
 - ArvanCloud: record contents for TXT (`text`), SRV (`target`) and ANAME (`location`) value objects were dropped (became null); only A/AAAA/CNAME/NS/MX values were read. Record values are now read by the keys the published 4.0 OpenAPI spec documents.
 - ArvanCloud: the "0 domains" hint suggested a base URL that does not exist; it now names the alternative servers from the API's own specification.
 - Error bodies of the form `{"message": "..."}` (ArvanCloud, and others) are now reduced to the text message instead of dumping raw JSON into the error.
