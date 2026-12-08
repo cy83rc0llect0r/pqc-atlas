@@ -326,3 +326,25 @@ def test_sha1_mac_suites_group_into_one_family():
     # a GCM suite lands in its own family, not with the CBC ones
     _collect_suite_fam(fams, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")
     assert ("cipher", "AES", 256, "GCM") in fams
+
+
+# ---------------------------------------------------------------- trust-path confirmation (Rule D input)
+def test_tls_chain_trust_status_platform_store_vs_ca_bundle(tmp_path, env, tls_servers):
+    """The second, verifying handshake records trust-path status: the self-signed fixture cert is
+    not_trusted against the platform store, confirmed_trusted when the scope's ca_bundle contains it.
+    The fixture cert is short-lived (365 days), so its tier must stay P3 either way (horizon gate)."""
+    port = tls_servers["classical"]
+    r = probe(tmp_path, port)
+    certs = [f for f in r.findings.values() if f.category == "certificate"]
+    assert certs, "the TLS probe must produce certificate findings"
+    assert all(f.attrs.get("trust_status") == "not_trusted" for f in certs), \
+        "self-signed fixture cert must not be trusted by the platform store"
+    assert all(f.attrs.get("verify_error") for f in certs)
+    assert all(f.priority["tier"] == "P3" for f in certs), "short-lived fixture root: horizon gate keeps it P3"
+
+    r2 = run_with(tmp_path, {"network": [{"host": "127.0.0.1", "ports": [port], "protocol": "tls"}]}, auth=AUTH,
+                  collectors=["network"], run_extra={"ca_bundle": str(env["certs"]["rsa2048"])})
+    certs2 = [f for f in r2.findings.values() if f.category == "certificate"]
+    assert certs2 and all(f.attrs.get("trust_status") == "confirmed_trusted" for f in certs2), \
+        "with the fixture cert in the ca_bundle the chain validates"
+    assert all("trust store" in (f.attrs.get("trust_basis") or "") for f in certs2)

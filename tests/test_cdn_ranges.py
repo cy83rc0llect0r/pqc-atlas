@@ -276,7 +276,8 @@ def test_cdn_table_in_report_and_new_csv_and_sarif_columns(tmp_path, env):
         assert "[behind" not in md                                                        # report rows stay clean; the badge lives in the drawer
         assert "CDN-fronted endpoints" in render.html_report(run)                     # the html report embeds the markdown
         csv_lines = exports.inventory_csv(run).splitlines()
-        assert csv_lines[0].endswith("cdn_provider,cdn_ranges")                        # new columns appended, existing unchanged
+        assert csv_lines[0].endswith("actionability,trust_status,remediation_owner,needs_context")   # newest columns appended last (additive)
+        assert "cdn_provider,cdn_ranges" in csv_lines[0]                                 # the CDN columns stay, order unchanged, before the newer additions
         assert any("testcdn" in ln and "127.1.0.0/24" in ln for ln in csv_lines)
         sarif = json.loads(exports.sarif(run))
         props = [r["properties"] for r in sarif["runs"][0]["results"]]

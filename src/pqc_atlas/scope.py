@@ -74,6 +74,10 @@ class Scope:
     retries: int = 1
     rate_limit: float = 20.0
     hndl_horizon_years: int = 10
+    policy_profile: str = "nist-ir-8547"   # reference timeline profile: nist-ir-8547 | cnsa-2.0 | custom
+    deprecation_date: str = "2030-12-31"  # custom profile: quantum-vulnerable public-key deprecation date
+    disallow_date: str = "2035-12-31"     # custom profile: disallow date ("" = none stated)
+    ca_bundle: str = ""                   # optional PEM bundle: TLS trust-path confirmation validates against it instead of the platform store
     shard: tuple = (1, 1)
     auth: Authorization = field(default_factory=Authorization)
     targets: dict = field(default_factory=dict)
@@ -147,7 +151,11 @@ def scope_from_dict(d: dict, base: Path | None = None) -> Scope:
     return Scope(
         name=run.get("name", "assessment"), workers=int(run.get("workers", 4)), timeout=float(run.get("timeout_seconds", 5)),
         retries=int(run.get("retries", 1)), rate_limit=float(run.get("rate_limit_per_second", 20)),
-        hndl_horizon_years=int(run.get("hndl_horizon_years", 10)), shard=shard, auth=auth, targets=targets,
+        hndl_horizon_years=int(run.get("hndl_horizon_years", 10)),
+        policy_profile=str(run.get("policy_profile", "nist-ir-8547")),
+        deprecation_date=str(run.get("deprecation_date", "2030-12-31")), disallow_date=str(run.get("disallow_date", "2035-12-31")),
+        ca_bundle=(str((base / run["ca_bundle"]).resolve()) if base is not None and run.get("ca_bundle") and not Path(run["ca_bundle"]).is_absolute() else str(run.get("ca_bundle", ""))),
+        shard=shard, auth=auth, targets=targets,
         context_rules=d.get("context", []), required_categories=d.get("required", {}).get("categories", []),
         exclude_globs=d.get("exclusions", {}).get("path_globs", []), max_file_bytes=int(run.get("max_file_bytes", 5_000_000)),
         cdn_ranges=_cdn_ranges_of(d), raw=d,

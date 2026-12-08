@@ -279,7 +279,7 @@ def _descendants(ws: Workspace, ids: list[str]) -> set:
 
 def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = "", track: str = "", asset_id: str = "", owner: str = "", team: str = "",
                   confidence: str = "", usage_state: str = "", limit: int = 500, offset: int = 0, include_closed: bool = False, page_by_group: bool = False,
-                  include_observations: bool = True, hide_cdn_fronted: bool = False) -> dict:
+                  include_observations: bool = True, hide_cdn_fronted: bool = False, actionability: str = "") -> dict:
     where, args = [], []
     if not status and not include_closed:
         where.append("f.status NOT IN ('resolved')")
@@ -294,6 +294,10 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
             vs = [v for v in val.split(",") if v]
             where.append(f"{col} IN ({','.join('?' * len(vs))})")
             args += vs
+    if actionability:
+        vs = [v for v in actionability.split(",") if v]
+        where.append(f"json_extract(f.row_json,'$.actionability') IN ({','.join('?' * len(vs))})")
+        args += vs
     if q:
         where.append("(LOWER(f.title) LIKE ? OR LOWER(f.algorithm) LIKE ? OR LOWER(a.name) LIKE ? OR LOWER(f.location) LIKE ?)")
         args += [f"%{q.lower()}%"] * 4
@@ -395,7 +399,16 @@ def explain(f: dict, row: dict) -> dict:
         r = f.get(k) or {}
         if r.get("reasons"):
             known.append(f"{k.replace('_', ' ')}: {r.get('level')} - {'; '.join(r['reasons'][:3])}")
+    at = f.get("attrs") or {}
+    if at.get("trust_status"):
+        known.append(f"Trust-path status: {at.get('trust_status')}" + (f" ({at.get('trust_basis') or at.get('verify_error')})" if (at.get("trust_basis") or at.get("verify_error")) else ""))
+    if at.get("remediation_owner"):
+        known.append(f"Remediation owner: {at.get('remediation_owner')} (ownership affects the remediation plan, never the technical tier)")
+    if (f.get("priority") or {}).get("actionability") and f.get("priority", {}).get("actionability") != "unknown":
+        known.append(f"Actionability: {f.get('priority', {}).get('actionability')}")
     unc = []
+    if (f.get("priority") or {}).get("needs_context"):
+        unc.append("Confidentiality lifetime is unknown: record the data's retention period and sensitivity (context rules) to refine this priority.")
     if f.get("usage_state") in ("configured", "declared_only", "supported_not_enabled", "used_in_code"):
         unc.append(f"'{f.get('usage_state')}' is not proof of use in production traffic.")
     if f.get("evidence_quality") in ("heuristic", "declared", "inferred"):
@@ -418,9 +431,10 @@ def snapshot_metrics(ws: Workspace, run_id: str = "", label: str = ""):
     is_obs = "(json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none')"
     open_observations = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND {is_obs}")["n"]
     open_risks = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND NOT {is_obs}")["n"]
+    hndl_unknown = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND json_extract(row_json,'$.hndl')='unknown' AND track='quantum_migration'")["n"]
     ws.x("INSERT INTO metrics(ts,run_id,label,json) VALUES(?,?,?,?)", (now_iso(), run_id, label,
           json.dumps({"findings_by_status": by_status, "open_by_priority": by_prio, "open_by_track": by_track, "coverage": cov,
-                      "open_risks": open_risks, "open_observations": open_observations})))
+                      "open_risks": open_risks, "open_observations": open_observations, "hndl_unknown_needs_context": hndl_unknown})))
 
 def trend(ws: Workspace) -> list[dict]:
     return [{"ts": r["ts"], "run_id": r["run_id"], "label": r["label"], **json.loads(r["json"])} for r in ws.q("SELECT * FROM metrics ORDER BY id")]
@@ -440,6 +454,9 @@ def dashboard(ws: Workspace) -> dict:
     gaps = ws.q(f"SELECT id, name, type, cov_status FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE} AND cov_status NOT IN ('assessed') ORDER BY cov_status LIMIT 8")
     unassigned = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND owner='' AND team=''")["n"]
     hndl = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND json_extract(row_json,'$.hndl') IN ('high','critical')")["n"]
+    # needs-context: quantum-track findings whose confidentiality lifetime is unknown (never silently P2;
+    # they are P3 until retention/sensitivity context is recorded)
+    hndl_unknown = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND json_extract(row_json,'$.hndl')='unknown' AND track='quantum_migration'")["n"]
     # Risks vs Observations: a finding whose quantum risk AND hndl are both "none" is a positive/informational
     # observation (hybrid/PQC in use, strong ciphers, protocol versions), not something to fix. Unknown levels
     # count as risks: missing evidence is never presented as "fine".
@@ -449,7 +466,8 @@ def dashboard(ws: Workspace) -> dict:
     return {"assets_top_level": len(top_assets), "assets_total": ws.one("SELECT COUNT(*) n FROM assets WHERE archived=0")["n"], "coverage": dict(cov),
             "readiness": dict(Counter(r["readiness_class"] for r in rd)), "findings_by_status": fst, "open_by_priority": prio, "open_by_track": tracks,
             "open_risks": risks, "open_observations": observations,
-            "asset_types": types, "least_covered": gaps, "unassigned_open_findings": unassigned, "hndl_high": hndl, "pending_proposals": ws.one("SELECT COUNT(*) n FROM proposals WHERE status='pending'")["n"],
+            "asset_types": types, "least_covered": gaps, "unassigned_open_findings": unassigned, "hndl_high": hndl, "hndl_unknown_needs_context": hndl_unknown,
+            "pending_proposals": ws.one("SELECT COUNT(*) n FROM proposals WHERE status='pending'")["n"],
             "sources": ws.one("SELECT COUNT(*) n FROM sources")["n"], "trend": trend(ws)[-30:],
             "statement": "No asset is ever labelled 'ready'. Readiness classes describe evidence, not safety; unassessed or partially assessed assets are listed under coverage."}
 

@@ -45,6 +45,11 @@ def cert_observations(ctx: Ctx, parent: Asset, der: bytes, location: str, method
         tags.append("intermediate_ca")
     if extra_attrs:
         attrs.update(extra_attrs)
+    # trust status: presence in a platform trust store IS active trust (that is what a trust store means);
+    # anything else defaults to not_checked unless the caller (e.g. the TLS chain probe) says otherwise
+    attrs.setdefault("trust_status", "confirmed_trusted" if trust_store else "not_checked")
+    if trust_store and attrs["trust_status"] == "confirmed_trusted":
+        attrs.setdefault("trust_basis", "certificate located in a platform trust store")
     attrs["trust_tags"] = tags + list(attrs.get("trust_tags", []))
     cat = "trust_store" if trust_store else "certificate"
     # certificate signature (issuer's key signed this cert)

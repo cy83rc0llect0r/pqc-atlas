@@ -15,7 +15,8 @@ from . import core
 CSV_FIELDS = ["finding_id", "asset_id", "asset_name", "asset_type", "asset_status", "algorithm", "raw_algorithm", "category", "purpose", "params", "pqc_state", "usage_state", "classical_risk",
               "quantum_risk", "quantum_class", "hndl", "operational_exposure", "migration_readiness", "evidence_quality", "confidence", "business_criticality", "priority", "track", "location",
               "methods", "title", "status", "evidence_count", "last_observed", "tool_version",
-              "cdn_provider", "cdn_ranges"]   # appended (additive): CDN edge attribution, empty when none
+              "cdn_provider", "cdn_ranges",   # appended (additive): CDN edge attribution, empty when none
+              "actionability", "trust_status", "remediation_owner", "needs_context"]   # appended (additive): who can act / trust-path status / context gap
 
 
 def to_json(run: RunResult) -> str:
@@ -73,7 +74,8 @@ def siem_jsonl(run: RunResult) -> str:
                                                                                           "severity": {"P0": 100, "P1": 80, "P2": 60, "P3": 40, "P4": 20}.get(r["priority"], 0)},
                                  "host": {"name": r["asset_name"], "type": r["asset_type"]}, "message": r["title"],
                                  "pqc_atlas": {k: r[k] for k in ("algorithm", "purpose", "pqc_state", "usage_state", "classical_risk", "quantum_risk", "quantum_class", "hndl", "operational_exposure", "migration_readiness",
-                                                                   "evidence_quality", "confidence", "business_criticality", "priority", "track", "location", "asset_status")},
+                                                                   "evidence_quality", "confidence", "business_criticality", "priority", "track", "location", "asset_status",
+                                                                   "actionability", "trust_status", "remediation_owner", "needs_context")},
                                  "observer": {"product": TOOL_NAME, "version": __version__}, "run": {"id": run.run_id}}, default=str))
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -94,7 +96,8 @@ def sarif(run: RunResult) -> str:
                "partialFingerprints": {"pqc_atlasFinding/v1": r["finding_id"]},
                # honest caveats and the CDN attribution travel with the finding into the export (additive properties)
                "properties": {**{k: r[k] for k in ("classical_risk", "quantum_risk", "quantum_class", "hndl", "operational_exposure", "migration_readiness", "evidence_quality",
-                                                   "confidence", "business_criticality", "priority", "track", "usage_state", "asset_status", "cdn_provider", "cdn_ranges")},
+                                                   "confidence", "business_criticality", "priority", "track", "usage_state", "asset_status", "cdn_provider", "cdn_ranges",
+                                                   "actionability", "trust_status", "remediation_owner", "needs_context")},
                                **({"limitations": r["limitations"]} if r.get("limitations") else {})},
                "logicalLocations": [{"name": r["asset_name"], "kind": r["asset_type"]}]}
         if m and ("/" in loc or "." in (m.group("path") or "")) and not loc.startswith(("k8s:", "tls:", "ssh:")) and " " not in (m.group("path") or ""):

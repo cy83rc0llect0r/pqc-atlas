@@ -8,6 +8,7 @@ Distinguishes four things per endpoint (spec 3.1):
 """
 from __future__ import annotations
 
+import hashlib
 import socket
 import ssl
 import struct
@@ -293,6 +294,58 @@ def ssl_certs(ctx: Ctx, host, port, proto, sni) -> tuple[list[bytes], dict]:
         ss.close()
 
 
+def verify_trust_path(ctx: Ctx, host, port, proto, sni) -> dict:
+    """Second, VERIFYING handshake: is the presented chain actively trusted by the platform trust store
+    (or the scope's ca_bundle)? Read-only observation. check_hostname stays off - the question is chain
+    trust, not name matching. On Python >= 3.13 get_verified_chain() confirms WHICH certs were on the
+    validated path (per-certificate fingerprints); on 3.11/3.12 only chain-level success/failure is
+    available and per-cert confirmation is not claimed."""
+    out: dict = {"verified": False, "error": "", "source": "", "verified_fingerprints": []}
+    bundle = getattr(ctx.scope, "ca_bundle", "") or ""
+    try:
+        sc = ssl.create_default_context()
+        sc.check_hostname = False
+        if bundle:
+            sc.load_verify_locations(cafile=bundle)
+            out["source"] = "ca-bundle"
+        else:
+            out["source"] = "platform"
+        s = open_conn(ctx, host, port, proto)
+        try:
+            ss = sc.wrap_socket(s, server_hostname=sni or None)
+            try:
+                out["verified"] = True
+                try:
+                    raw = ss.get_verified_chain()
+                    out["verified_fingerprints"] = [hashlib.sha256(c if isinstance(c, bytes) else ssl.PEM_cert_to_DER_cert(c)).hexdigest()
+                                                     for c in (raw or [])]
+                except AttributeError:
+                    pass          # Python < 3.13: chain-level confirmation only
+            finally:
+                ss.close()
+        except (ssl.SSLError, OSError, socket.timeout):
+            s.close()
+            raise
+    except (ssl.SSLError, OSError, socket.timeout) as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def _chain_trust_attrs(ver: dict | None, der: bytes) -> dict:
+    """trust_status attrs for one presented chain certificate, from the verify_trust_path result."""
+    if not ver:
+        return {"trust_status": "presented_unverified"}
+    if ver.get("verified"):
+        fps = ver.get("verified_fingerprints") or []
+        if not fps or hashlib.sha256(der).hexdigest() in fps:
+            # 3.13+: only certs on the validated path; pre-3.13 (no fingerprints): chain-level confirmation
+            return {"trust_status": "confirmed_trusted",
+                    "trust_basis": "chain validated against the " + ver.get("source", "") + " trust store"
+                                   + ("" if fps else " (chain-level; per-certificate path confirmation requires Python 3.13+)")}
+        return {"trust_status": "presented_unverified"}
+    return {"trust_status": "not_trusted", "verify_error": ver.get("error", "")}
+
+
 def _group_algo(name: str) -> str:
     return D.TLS_GROUP_TO_ALGO.get(name, kb.UNKNOWN)
 
@@ -383,6 +436,10 @@ def probe_tls(ctx: Ctx, ep, host: str, port: int, proto: str, snis: list[str] | 
         R["errors"].append(f"ssl-module certificate retrieval: {e}")
     if not R["certs"] and R["tls12"] and R["tls12"].certificates:
         R["certs"], R["cert_source"] = R["tls12"].certificates, "tls12-flight"
+    # 5b) trust-path confirmation: a second, VERIFYING handshake against the platform trust store
+    # (or the scope's ca_bundle). Read-only; check_hostname off (chain trust, not name matching).
+    if R["certs"]:
+        R["trust_verify"] = verify_trust_path(ctx, host, port, proto, sni)
     # 6) certificates per hostname: same address, different SNI can serve a different (or default) certificate
     for name in use[1:]:
         try:
@@ -391,7 +448,7 @@ def probe_tls(ctx: Ctx, ep, host: str, port: int, proto: str, snis: list[str] | 
             R["errors"].append(f"certificate with SNI {name}: {e}")
             continue
         if chain:
-            R["sni_certs"].append({"sni": name, "chain": chain})
+            R["sni_certs"].append({"sni": name, "chain": chain, "trust_verify": verify_trust_path(ctx, host, port, proto, name)})
     return R
 
 
@@ -495,16 +552,22 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
                                  title=f"TLS 1.2 ServerKeyExchange signature scheme {ske['sig_alg_name']}", detail={"scheme": ske["sig_alg_name"]}))
     # certificate chain
     chain = R.get("certs") or []
+    ver = R.get("trust_verify")
     for i, der in enumerate(chain[:10]):
         cert_observations(ctx, ep, der, f"{loc}#cert{i}", M, kind="confirmed_observed", usage="observed_in_use",
-                          extra_attrs={"chain_position": i, "chain_source": R.get("cert_source"), "trust_tags": [] if i == 0 else []},
-                          limitations=["certificate as presented by the server; trust-path validation not performed"])
+                          extra_attrs={"chain_position": i, "chain_source": R.get("cert_source"), "trust_tags": [] if i == 0 else [],
+                                       **_chain_trust_attrs(ver, der)},
+                          limitations=["certificate as presented by the server; trust-path validation not performed" if not (ver or {}).get("verified")
+                                      else "trust path validated against the " + (ver.get("source") or "platform") + " trust store"])
     # certificates fetched per hostname (same address, SNI selects the certificate actually served)
     for sc in R.get("sni_certs", []):
+        sver = sc.get("trust_verify")
         for i, der in enumerate(sc["chain"][:10]):
             cert_observations(ctx, ep, der, f"{loc} sni={sc['sni']}#cert{i}", M, kind="confirmed_observed", usage="observed_in_use",
-                              extra_attrs={"chain_position": i, "chain_source": "ssl-module", "sni": sc["sni"], "trust_tags": []},
-                              limitations=[f"certificate as presented for hostname {sc['sni']} (sent as SNI); trust-path validation not performed"])
+                              extra_attrs={"chain_position": i, "chain_source": "ssl-module", "sni": sc["sni"], "trust_tags": [] if i == 0 else [],
+                                           **_chain_trust_attrs(sver, der)},
+                              limitations=[f"certificate as presented for hostname {sc['sni']} (sent as SNI); trust-path validation not performed" if not (sver or {}).get("verified")
+                                           else f"trust path for hostname {sc['sni']} validated against the " + (sver.get("source") or "platform") + " trust store"])
     # TLS1.3 handshake signature is encrypted -> inferred from leaf key
     if chain and R["versions"].get("TLSv1.3"):
         from . import x509

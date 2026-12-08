@@ -14,6 +14,7 @@ Hard rules enforced here (and by tests):
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
 
 from . import kb
 from .model import EVIDENCE_RANK, Finding, Rating
@@ -24,11 +25,55 @@ CONF_LEVELS = ["low", "medium", "high"]
 USAGE_RANK = {"observed_in_use": 0, "used_in_code": 1, "configured": 2, "supported_not_enabled": 3,
               "declared_only": 4, "unknown": 5, "test_or_dev": 6}
 
+# Certificate trust status: was the certificate/trust component confirmed to be on an ACTIVE trust path?
+#   confirmed_trusted     - chain validated against the platform trust store or a user-supplied CA bundle
+#                          (TLS verified handshake), or the certificate was found IN a platform trust store.
+#   presented_unverified  - presented by a server during a handshake; trust-path validation not performed.
+#   not_trusted          - a verifying handshake against the trust store/bundle FAILED (error recorded).
+#   not_checked          - file/secret material; no trust-path statement made.
+TRUST_STATUSES = ("confirmed_trusted", "presented_unverified", "not_trusted", "not_checked")
+
+# Reference transition timelines (maintainer-reviewable defaults). These are PLANNING REFERENCES, not
+# compliance determinations: federal mandates (e.g. EO 14412, NSA CNSA 2.0 for national security systems)
+# bind only the organisations they apply to.
+#   nist-ir-8547: verified against the final NIST IR 8547 (published October 2026): quantum-vulnerable
+#     public-key algorithms (RSA, ECDSA, EdDSA, DH/ECDH - all >= 112-bit strengths) are DEPRECATED after
+#     2030-12-31 and DISALLOWED after 2035-12-31, effectively regardless of key size.
+#   cnsa-2.0: per-category "exclusive use" dates from the NSA CNSA 2.0 advisory/FAQ. NOT re-verified
+#     against the primary source (media.defense.gov rejects automated access): software/firmware signing
+#     2030, networking equipment (VPN, routers) 2030, web servers/browsers/cloud services 2033,
+#     operating systems 2033, niche equipment and large PKI 2033.
+POLICY_PROFILES = ("nist-ir-8547", "cnsa-2.0", "custom")
+NIST_IR_8547 = {"deprecation": "2030-12-31", "disallow": "2035-12-31",
+                "label": "NIST IR 8547 (Oct 2026): quantum-vulnerable public-key algorithms deprecated after 2030-12-31, disallowed after 2035-12-31"}
+CNSA_2_0_CATEGORIES = {   # category -> exclusive-use date (per the CNSA 2.0 FAQ; unverified against the primary PDF)
+    "software_firmware_signing": "2030-12-31",
+    "networking_equipment": "2030-12-31",
+    "web_servers_cloud": "2033-12-31",
+    "operating_systems": "2033-12-31",
+    "niche_equipment_large_pki": "2033-12-31",
+}
+
+
+# Data-sensitivity classification (a SEPARATE field from asset business criticality): the classes are
+# ordered low < medium < high < critical/secret, where "critical" and "secret" are equally the TOP
+# class. Business criticality (asset context "criticality") is a different dimension and is never
+# derived from or confused with data sensitivity.
+SENSITIVITY_TOP_CLASSES = ("secret", "critical")
+SENSITIVITY_HIGH_CLASSES = ("high",) + SENSITIVITY_TOP_CLASSES   # any of these without retention => HNDL high
+
 
 @dataclass
 class Settings:
     hndl_horizon_years: int = 10          # PLANNING ASSUMPTION for long-lived confidentiality, not a forecast
     long_lived_cert_years: int = 5        # cert/key validity considered "long-lived" for signature trust risk
+    policy_profile: str = "nist-ir-8547"  # reference timeline profile for the signature horizon gate;
+                                         # nist-ir-8547 is the default and the only actively supported
+                                         # profile; cnsa-2.0 is EXPERIMENTAL (dates not verified against
+                                         # the primary source, category mapping heuristic); any unset or
+                                         # unknown value behaves exactly like nist-ir-8547
+    deprecation_date: str = "2030-12-31"  # used when policy_profile == "custom"
+    disallow_date: str = "2035-12-31"     # used when policy_profile == "custom" ("" = none stated)
 
 
 def pqc_state_of(algo_id: str, category: str) -> str:
@@ -78,15 +123,152 @@ def quantum_class_of(algo_id: str, params: dict) -> str:
     return "unknown"
 
 
-def _long_lived(f: Finding, s: Settings) -> list[str]:
-    reasons = []
-    tags = set(f.attrs.get("trust_tags", []) or [])
-    if tags & LONG_LIVED_PURPOSE_TAGS:
-        reasons.append("long-lived trust role: " + ",".join(sorted(tags & LONG_LIVED_PURPOSE_TAGS)))
+def _trust_status(f: Finding) -> str:
+    ts = f.attrs.get("trust_status")
+    if ts in TRUST_STATUSES:
+        return ts
+    # default: TLS-presented chains are explicitly unverified; everything else was not checked
+    return "presented_unverified" if f.attrs.get("chain_source") else "not_checked"
+
+
+def _remediation_owner(f: Finding) -> str:
+    """Who can actually migrate this trust component. Does NOT change the technical tier - only the
+    remediation plan/recommendation text and the actionability field."""
+    if f.attrs.get("vendor_managed") or f.attrs.get("third_party_controlled"):
+        return "third_party"
+    tags = set(f.attrs.get("trust_tags") or [])
+    if tags & {"root_ca", "intermediate_ca"} and f.attrs.get("chain_source"):
+        return "issuing_ca"      # a CA certificate presented in a server's TLS chain is operated by the issuing CA
+    return "organisation"        # internal PKI, own code signing, own trust stores, SSH host keys
+
+
+def _parse_day(v) -> date | None:
+    s = str(v or "").strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError:
+        try:
+            return datetime.fromisoformat(s.replace("Z", "+00:00")).date()
+        except ValueError:
+            return None
+
+
+def _cnsa_category(f: Finding) -> tuple[str, str]:
+    """(category, basis) for the CNSA 2.0 profile. Heuristic mapping - a documented, maintainer-reviewable
+    default; users can override with attrs/context 'cnsa_category'."""
+    if f.attrs.get("cnsa_category") in CNSA_2_0_CATEGORIES:
+        return f.attrs["cnsa_category"], "user-specified category"
+    tags = set(f.attrs.get("trust_tags") or [])
+    if tags & {"code_signing", "firmware_signing", "secure_boot"}:
+        return "software_firmware_signing", "code/firmware signing or secure-boot trust role"
+    if f.attrs.get("protocol") == "ssh" or "device_identity" in tags:
+        return "networking_equipment", "SSH/networking context (VPN, routers)"
+    if tags & {"root_ca", "intermediate_ca"}:
+        return "niche_equipment_large_pki", "PKI trust anchor"
+    return "web_servers_cloud", "TLS/web context; category not otherwise determined"
+
+
+def _profile_dates(f: Finding, s: Settings) -> tuple[date | None, date | None, str]:
+    """(deprecation_date, disallow_date_or_None, reason) for this finding under the active policy profile.
+    Reference timelines only - never a compliance determination."""
+    if s.policy_profile == "custom":
+        d1, d2 = _parse_day(s.deprecation_date), (_parse_day(s.disallow_date) if s.disallow_date else None)
+        return d1, d2, (f"custom policy profile: deprecation {s.deprecation_date}"
+                        + (f", disallow {s.disallow_date}" if s.disallow_date else ""))
+    if s.policy_profile == "cnsa-2.0":
+        cat, basis = _cnsa_category(f)
+        d1 = _parse_day(CNSA_2_0_CATEGORIES[cat])
+        return d1, None, f"CNSA 2.0 (experimental profile) exclusive-use date for {cat} ({basis}): {CNSA_2_0_CATEGORIES[cat]} - dates not verified against the primary source; category mapping is heuristic"
+    return _parse_day(NIST_IR_8547["deprecation"]), _parse_day(NIST_IR_8547["disallow"]), NIST_IR_8547["label"]
+
+
+def _signature_trust(f: Finding, s: Settings) -> tuple[bool, list[str], str]:
+    """Rule D core. Returns (p2_qualifies, reasons, remediation_owner).
+
+    A Shor-vulnerable signature/trust component reaches quantum risk HIGH (-> P2) only when ALL hold:
+      * long-lived: a long-lived trust role (root/intermediate CA, code signing, firmware, secure boot,
+        device identity) OR total validity >= long_lived_cert_years (threshold unchanged, default 5);
+      * remaining lifetime reaches past the policy profile's deprecation date (or no expiry is recorded);
+      * active trust is CONFIRMED: certificates require trust_status confirmed_trusted (verified
+        handshake / found in a trust store); other trust components require observed use.
+    Long validity alone never establishes active trust. The tier never depends on the remediation owner.
+    """
+    tags = set(f.attrs.get("trust_tags") or [])
+    owner = _remediation_owner(f)
+    ts = _trust_status(f)
     vy = f.attrs.get("validity_years")
-    if isinstance(vy, (int, float)) and vy >= s.long_lived_cert_years:
-        reasons.append(f"validity {vy:.1f} years >= {s.long_lived_cert_years}")
-    return reasons
+    depr, disallow, prof_reason = _profile_dates(f, s)
+    is_ca = bool(tags & {"root_ca", "intermediate_ca"})
+    if is_ca:
+        role_txt = ("root CA" if "root_ca" in tags else "intermediate CA") + " certificate"
+    elif f.category == "certificate":
+        role_txt = "leaf certificate"
+    else:
+        role_txt = "authentication identity"
+    # long-lived by total validity / trust role
+    long_role = sorted(tags & LONG_LIVED_PURPOSE_TAGS)
+    long_total = isinstance(vy, (int, float)) and vy >= s.long_lived_cert_years
+    long_lived = bool(long_role) or long_total
+    # remaining-lifetime gate against the profile's deprecation date
+    na = _parse_day(f.attrs.get("not_after"))
+    if na is None:
+        beyond, beyond_txt = True, "no expiry recorded"
+    elif depr is None:
+        beyond, beyond_txt = False, "profile has no deprecation date"
+    else:
+        beyond = na > depr
+        beyond_txt = ("outlives the deprecation date " + depr.isoformat()) if beyond else ("expires " + na.isoformat() + ", before the deprecation date " + depr.isoformat())
+    # confirmed active trust
+    if f.category in ("certificate", "trust_store"):
+        confirmed = ts == "confirmed_trusted"
+        trust_txt = {"confirmed_trusted": "active trust confirmed (" + str(f.attrs.get("trust_basis") or "validated against a trust store") + ")",
+                     "presented_unverified": "presented by the server; trust-path relevance not verified",
+                     "not_trusted": "chain did not validate against the trust store" + ((": " + str(f.attrs.get("verify_error"))) if f.attrs.get("verify_error") else ""),
+                     "not_checked": "trust-path relevance not checked"}[ts]
+    else:
+        confirmed = f.usage_state == "observed_in_use" and ts != "not_trusted"
+        trust_txt = "actively used" if confirmed else ("not trusted: " + str(f.attrs.get("verify_error") or ts) if ts == "not_trusted" else "active use not confirmed")
+    reasons = []
+    if long_lived:
+        vy_txt = f" ({vy:.1f}-year validity)" if isinstance(vy, (int, float)) else ""
+        reasons.append(f"long-lived {role_txt}{vy_txt}: " + (",".join(long_role) if long_role else f"validity >= {s.long_lived_cert_years} years"))
+    reasons.append(trust_txt + ", so " + ("P2" if (long_lived and beyond and confirmed) else "P3"))
+    reasons.append(beyond_txt + (" [" + prof_reason + "]" if depr is not None else ""))
+    if disallow and beyond and na is not None and na > disallow:
+        reasons[-1] += f"; also outlives the disallow date {disallow.isoformat()}"
+    reasons.append("remediation owner: " + owner)
+    return long_lived and beyond and confirmed, reasons, owner
+
+
+def _actionability(f: Finding, owner: str) -> str:
+    """Who can act and how - separate from the tier; the tier NEVER changes because of it.
+    yes_config_change        - enable/upgrade a hybrid group or library on this server (config or library upgrade)
+    yes_replace_or_reissue    - own PKI, own code signing, own firmware, own SSH host keys: reissue/replace
+    no_third_party           - public CA chain or vendor-managed service: track the owner's migration plan
+    none_yet_no_deployable_standard - only when a deployable alternative provably does not exist
+                              (never auto-assigned: the tool cannot prove a negative; manual/context use only)
+    unknown                  - not determined. No claim is made about whether public CAs can issue
+                              post-quantum certificates (not verified from a primary source)."""
+    if f.quantum_class != "shor_vulnerable":
+        return "unknown"
+    purposes = f.purpose.split("|")
+    if any(p in ("key_establishment", "encryption") for p in purposes):
+        rl = f.migration_readiness.level
+        if rl in ("classical_upgradable", "classical_requires_stack_upgrade", "classical_blocked_code_change"):
+            return "yes_config_change"
+        if rl == "classical_blocked_vendor":
+            return "no_third_party"
+        return "unknown"
+    if "signature" in purposes:
+        if owner in ("issuing_ca", "third_party"):
+            return "no_third_party"
+        tags = set(f.attrs.get("trust_tags") or [])
+        if tags & {"code_signing", "firmware_signing", "secure_boot", "device_identity"} or tags & {"root_ca", "intermediate_ca"}:
+            return "yes_replace_or_reissue"
+        return "unknown"       # e.g. a leaf certificate: reissue depends on the CA's PQC offering (unknown)
+    return "unknown"
 
 
 def assess(f: Finding, asset_ctx: dict, asset_exposure: str, exposure_basis: str, s: Settings | None = None) -> Finding:
@@ -130,9 +312,10 @@ def assess(f: Finding, asset_ctx: dict, asset_exposure: str, exposure_basis: str
         if conf_purpose and not sig_purpose:
             qr = Rating("high", [f"{f.algorithm} {'/'.join(conf_purpose)} is breakable by Shor's algorithm on a sufficiently capable quantum computer"])
         elif sig_purpose and not conf_purpose:
-            ll = _long_lived(f, s)
-            qr = Rating("high" if ll else "medium",
-                        [f"{f.algorithm} signatures are forgeable by Shor's algorithm once such a computer exists (no HNDL for signatures)"] + ll)
+            p2, ll_reasons, owner = _signature_trust(f, s)
+            f.attrs["remediation_owner"] = owner
+            qr = Rating("high" if p2 else "medium",
+                        [f"{f.algorithm} signatures are forgeable by Shor's algorithm once such a computer exists (no HNDL for signatures)"] + ll_reasons)
         else:
             qr = Rating("medium", [f"{f.algorithm} is Shor-vulnerable; exact purpose ({f.purpose}) not determined"])
     elif qc == "grover_reduced_margin":
@@ -156,6 +339,8 @@ def assess(f: Finding, asset_ctx: dict, asset_exposure: str, exposure_basis: str
     # --- HNDL -------------------------------------------------------------------------
     ret = f.attrs.get("retention_years", asset_ctx.get("retention_years"))
     sens = f.attrs.get("sensitivity", asset_ctx.get("sensitivity"))
+    if sens:
+        f.attrs.setdefault("sensitivity", sens)   # effective sensitivity (attrs or asset context) for the priority rules
     if qc == "shor_vulnerable" and conf_purpose:
         if isinstance(ret, (int, float)):
             if ret >= s.hndl_horizon_years:
@@ -164,10 +349,10 @@ def assess(f: Finding, asset_ctx: dict, asset_exposure: str, exposure_basis: str
                 h = Rating("medium", [f"confidentiality lifetime {ret}y is within half of the planning horizon"])
             else:
                 h = Rating("low", [f"confidentiality lifetime {ret}y is short relative to the planning horizon"])
-        elif sens in ("high", "critical", "secret"):
-            h = Rating("high", [f"data sensitivity {sens}; retention not specified"])
+        elif sens in SENSITIVITY_HIGH_CLASSES:
+            h = Rating("high", [f"data sensitivity {sens} (top class)" if sens in SENSITIVITY_TOP_CLASSES else f"data sensitivity {sens}; retention not specified"])
         else:
-            h = Rating("unknown", ["data confidentiality lifetime not provided; add retention_years via context rules"])
+            h = Rating("unknown", ["data confidentiality lifetime not provided; unknown retention or sensitivity never implies medium or high HNDL risk - record retention_years/sensitivity via context rules to refine this priority (needs context)"])
         if f.attrs.get("passive_collection_possible") is False:
             h.reasons.append("path not observable by third parties (declared)")
         f.hndl = h
@@ -273,7 +458,6 @@ def _bump(tier: str, n: int, floor: str = "P0") -> str:
 
 def _priority(f: Finding) -> dict:
     ext = f.exposure.level == "external"
-    reasons: list[str] = []
     crit = f.business_criticality in ("high", "critical")
     # classical track ---------------------------------------------------------
     cl = f.classical_risk.level
@@ -286,58 +470,107 @@ def _priority(f: Finding) -> dict:
         classical_tier = "P3"
     # quantum track -------------------------------------------------------------------
     qtier = None
+    qreasons: list[str] = []
+    quantum_unconfirmed = False   # True when the quantum risk is NOT confirmed (weak evidence, unverified trust,
+                                  # or unknown HNDL): business criticality must not lift such a finding to P2
     if f.pqc_state == "unknown" or f.algorithm == kb.UNKNOWN:
         qtier = "P3"
-        reasons.append("unresolved algorithm: analyst triage required")
+        qreasons.append("unresolved algorithm: analyst triage required")
     elif f.pqc_state == "component":
         cap = f.attrs.get("pqc_capability")
         if cap == "not_capable":
             qtier = "P3"
-            reasons.append("component without PQC offering")
+            qreasons.append("component without PQC offering")
         elif cap == "unknown":
             qtier = "P4"
     elif f.quantum_class == "shor_vulnerable":
         purposes = f.purpose.split("|")
         conf = any(p in ("key_establishment", "encryption") for p in purposes) and "signature" not in purposes
         if conf:
-            if f.hndl.level == "high":
-                qtier = "P1"
-                reasons.append("quantum-vulnerable key establishment/encryption with long confidentiality requirement (HNDL high)")
-            elif f.hndl.level in ("medium", "unknown") and ext:
+            # Rule C: HNDL and unknown retention. HNDL is collection happening TODAY and therefore a
+            # near-term risk; a future quantum forgery alone never justifies P1. Unknown retention or
+            # sensitivity never implies medium or high HNDL risk.
+            hl = f.hndl.level
+            if hl in ("high", "critical"):
+                if ext:
+                    qtier = "P1"
+                    qreasons.append("quantum-vulnerable key establishment/encryption with long confidentiality requirement (HNDL high) on an externally exposed asset; the data is collectable today")
+                elif str(f.attrs.get("sensitivity", "")) in SENSITIVITY_TOP_CLASSES:
+                    qtier = "P1"
+                    qreasons.append("quantum-vulnerable key establishment/encryption with long confidentiality requirement (HNDL high) and top-class data sensitivity ("
+                                     + str(f.attrs.get("sensitivity")) + " - a separate field from asset business criticality)")
+                else:
+                    qtier = "P2"
+                    qreasons.append("internal quantum-vulnerable key establishment with long confidentiality requirement (HNDL high); P1 requires top-class data sensitivity (secret or critical)")
+            elif hl == "medium" and ext:
                 qtier = "P2"
-                reasons.append("quantum-vulnerable key establishment on externally exposed asset; confidentiality lifetime " + f.hndl.level)
-            elif f.hndl.level == "low":
+                qreasons.append("quantum-vulnerable key establishment on an externally exposed asset; confidentiality lifetime medium (evidence-backed)")
+            elif hl == "medium":
                 qtier = "P3"
-                reasons.append("short confidentiality lifetime")
+                qreasons.append("internal quantum-vulnerable key establishment; confidentiality lifetime medium (evidence-backed)")
+            elif hl == "low":
+                qtier = "P3"
+                qreasons.append("short confidentiality lifetime")
             else:
+                # unknown (or none without context): never P2 by default - flagged for context instead
                 qtier = "P3"
-                reasons.append("internal quantum-vulnerable key establishment; confidentiality lifetime " + f.hndl.level)
+                quantum_unconfirmed = True
+                qreasons.append("quantum-vulnerable key establishment; confidentiality lifetime unknown - record the data's retention period and sensitivity to refine this priority (needs context)")
         else:
+            # Rule D: quantum risk level was set by _signature_trust (high only for long-lived,
+            # horizon-reaching, CONFIRMED-trust components; everything else stays medium -> P3)
             if f.quantum_risk.level == "high":
                 qtier = "P2"
-                reasons.append("long-lived quantum-vulnerable signature/trust anchor: " + "; ".join(f.quantum_risk.reasons[1:]))
+                qreasons.append("long-lived quantum-vulnerable signature/trust anchor: " + "; ".join(f.quantum_risk.reasons[1:]))
             else:
                 qtier = "P3"
-                reasons.append("quantum-vulnerable signature/authentication; plan with PKI roadmap")
+                quantum_unconfirmed = True   # trust/long-lived test not met: criticality must not lift it
+                extra = "; ".join(f.quantum_risk.reasons[1:])
+                qreasons.append((extra + "; plan with the PKI roadmap") if extra else "quantum-vulnerable signature/authentication; plan with the PKI roadmap")
         if f.migration_readiness.level.startswith("classical_blocked"):
             # difficulty is recorded in the reasons, never used to hide a finding
-            reasons.append("migration blocked by " + f.migration_readiness.level.replace("classical_blocked_", ""))
+            qreasons.append("migration blocked by " + f.migration_readiness.level.replace("classical_blocked_", ""))
     elif f.pqc_state in ("pqc", "hybrid"):
         qtier = "P4"
         if f.migration_readiness.level.endswith("_nonstandard"):
             qtier = "P3"
-            reasons.append("PQC in use but algorithm is not a NIST final standard")
+            qreasons.append("PQC in use but algorithm is not a NIST final standard")
         else:
             # a positive observation still needs an explanation: never an empty "why"
             kind = "a hybrid key exchange that combines classical and post-quantum cryptography" if f.pqc_state == "hybrid" else "a post-quantum algorithm"
             if "key_establishment" in f.purpose.split("|"):
-                reasons.append(f"Our handshake with this service negotiated {f.algorithm}, {kind}. "
+                qreasons.append(f"Our handshake with this service negotiated {f.algorithm}, {kind}. "
                                "This is the expected, good outcome; it is recorded here as proof of what was checked, not as a problem.")
             else:
-                reasons.append(f"This service uses {f.algorithm}, {kind}. "
+                qreasons.append(f"This service uses {f.algorithm}, {kind}. "
                                "This is the expected, good outcome; it is recorded here as proof of what was checked, not as a problem.")
         if f.usage_state != "observed_in_use":
-            reasons.append("PQC presence not confirmed as negotiated/used")
+            qreasons.append("PQC presence not confirmed as negotiated/used")
+    # per-track evidence caps ----------------------------------------------------------------
+    # Weak CLASSICAL evidence caps only the classical track; weak QUANTUM evidence caps only the quantum
+    # track. A confirmed classical critical finding therefore still reaches P0/P1 even when the same
+    # finding's quantum side is weakly evidenced. "Partially confirmed" maps onto the existing
+    # vocabulary as 'inferred' (algorithm observed, exact role/trust-path unverified). The cap only
+    # DEMOTES urgent tiers (P0-P2) to P3; positive observations (P4) are not risks and are never demoted.
+    classical_capped = False
+    if classical_tier and f.evidence_quality in ("heuristic", "declared"):
+        classical_tier = "P3"
+        classical_capped = True
+    quantum_capped = bool(quantum_unconfirmed)
+    if qtier and f.evidence_quality in ("heuristic", "declared", "inferred") and TIERS.index(qtier) < TIERS.index("P3"):
+        qreasons.append(f"quantum evidence '{f.evidence_quality}' (algorithm observed, role/trust-path unverified): capped at P3 until verified")
+        qtier = "P3"
+        quantum_capped = True
+    # per-track business-critical modifier ----------------------------------------------------------------
+    # Classical: bump one tier, floor P0 (unchanged; never lifts a capped track). Quantum: lifts only a
+    # CONFIRMED P3 to P2 - criticality alone never produces a P1 (P1 comes only from the HNDL-high rule),
+    # never lifts an unverified/needs-context finding, and never touches positive observations (P4).
+    if crit:
+        if classical_tier and not classical_capped and classical_tier != "P0":
+            classical_tier = _bump(classical_tier, 1, "P0")
+        if qtier == "P3" and not quantum_capped:
+            qreasons.append(f"business criticality {f.business_criticality}: raised P3->P2 (confirmed quantum risk on a critical asset; never to P1 by criticality alone)")
+            qtier = "P2"
     # choose ------------------------------------------------------------------------------------
     cand = [(t, tr) for t, tr in ((classical_tier, "classical_hygiene"), (qtier, "quantum_migration")) if t]
     if not cand:
@@ -345,20 +578,14 @@ def _priority(f: Finding) -> dict:
         why = str(f.attrs.get("why") or "").strip()
         if why:
             reasons = [why] + reasons
-        return {"tier": "P4", "track": "informational", "reasons": reasons}
+        return {"tier": "P4", "track": "informational", "reasons": reasons, "actionability": "unknown"}
     tier, track = min(cand, key=lambda x: TIERS.index(x[0]))
-    if track == "classical_hygiene":
-        reasons = [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"] + (["externally exposed"] if ext else [])
-    if crit and tier not in ("P0", "P4"):
-        floor = "P1" if track == "quantum_migration" else "P0"
-        nt = _bump(tier, 1, floor)
-        if nt != tier:
-            reasons.append(f"business criticality {f.business_criticality}: raised {tier}->{nt}")
-            tier = nt
-    if f.evidence_quality in ("heuristic", "declared") and TIERS.index(tier) < TIERS.index("P3"):
-        reasons.append(f"evidence quality '{f.evidence_quality}': capped at P3 pending verification")
-        tier = "P3"
-    return {"tier": tier, "track": track, "reasons": reasons}
+    reasons = qreasons if track == "quantum_migration" else [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"] + (["externally exposed"] if ext else [])
+    out = {"tier": tier, "track": track, "reasons": reasons, "actionability": _actionability(f, f.attrs.get("remediation_owner") or _remediation_owner(f))}
+    if track == "quantum_migration" and f.hndl.level == "unknown" and f.quantum_class == "shor_vulnerable" \
+            and any(p in ("key_establishment", "encryption") for p in f.purpose.split("|")) and "signature" not in f.purpose.split("|"):
+        out["needs_context"] = True
+    return out
 
 
 # --- recommendations -----------------------------------------------------------------------------
@@ -406,13 +633,29 @@ def recommend(f: Finding) -> list[dict]:
                                                "negotiate with representative clients and confirm group in logs"],
                                  track="quantum_migration"))
         if "signature" in purposes:
-            recs.append(dict(action="Plan authentication/signature migration (certificates, code signing, tokens)",
-                             target="ML-DSA-65/87 (FIPS 204) or SLH-DSA (FIPS 205); LMS/XMSS (SP 800-208) for firmware/code signing; hybrid/composite where relying parties require classical fallback",
-                             dependencies=["CA/PKI software and HSM firmware support", "relying-party trust stores and verifiers", "size limits (certificates, tokens, protocol records)"],
-                             compatibility=["PQ signatures/keys are much larger than RSA/ECDSA; check TLS handshake size, JWT header limits, firmware-image slots",
-                                            "a PQ-capable key exchange does NOT make the certificate chain post-quantum"],
-                             verification=["issue a test PQ certificate in a non-production PKI and validate with every relying party", "verify revocation/transparency tooling copes"],
-                             track="quantum_migration"))
+            owner = f.attrs.get("remediation_owner") or _remediation_owner(f)
+            if owner in ("issuing_ca", "third_party"):
+                recs.append(dict(action=("Track the issuing CA's / vendor's PQC migration plan: this trust component is operated by a third party, so the remediation is their migration "
+                                         "(and your vendor management), not a change you can make unilaterally"),
+                                 target="Vendor roadmap; composite/PQC certificates when the CA offers them (issuance capability not verified by this tool)",
+                                 dependencies=["vendor contract/support channel", "relying-party trust stores"],
+                                 compatibility=["a PQ-capable key exchange does NOT make the certificate chain post-quantum"],
+                                 verification=["re-scan after the CA migrates; confirm the served chain carries PQC signatures"],
+                                 track="governance", actionability="no_third_party"))
+            else:
+                recs.append(dict(action="Plan your own PKI / signing migration (certificates, code signing, tokens)",
+                                 target="ML-DSA-65/87 (FIPS 204) or SLH-DSA (FIPS 205); LMS/XMSS (SP 800-208) for firmware/code signing; hybrid/composite where relying parties require classical fallback",
+                                 dependencies=["CA/PKI software and HSM firmware support", "relying-party trust stores and verifiers", "size limits (certificates, tokens, protocol records)"],
+                                 compatibility=["PQ signatures/keys are much larger than RSA/ECDSA; check TLS handshake size, JWT header limits, firmware-image slots",
+                                                "a PQ-capable key exchange does NOT make the certificate chain post-quantum"],
+                                 verification=["issue a test PQ certificate in a non-production PKI and validate with every relying party", "verify revocation/transparency tooling copes"],
+                                 track="quantum_migration", actionability="yes_replace_or_reissue"))
+        if "key_establishment" in purposes or "encryption" in purposes:
+            if (f.priority or {}).get("needs_context"):
+                recs.append(dict(action="Record the data's retention period and sensitivity (context rules) to refine this priority: the confidentiality lifetime is unknown, so the HNDL-driven tier cannot be sharpened",
+                                 target="context rule with retention_years / sensitivity for this asset", dependencies=["data-owner input"], compatibility=[],
+                                 verification=["re-run the assessment; the finding's HNDL level and tier update from the context"],
+                                 track="verification"))
     elif st in ("pqc", "hybrid"):
         a = kb.get(algo) or {}
         if a.get("std_status") in ("experimental", "non_nist", "unknown"):

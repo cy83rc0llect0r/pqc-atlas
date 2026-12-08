@@ -46,6 +46,8 @@ COLLECTORS = [("host", host.collect), ("network", netprobe.collect), ("kubernete
 def _sanitised_scope(scope: Scope) -> dict:
     a = scope.auth
     return {"name": scope.name, "shard": f"{scope.shard[0]}/{scope.shard[1]}", "read_only": True, "hndl_horizon_years": scope.hndl_horizon_years,
+            "policy_profile": scope.policy_profile,
+            "deprecation_date": scope.deprecation_date if scope.policy_profile == "custom" else "",
             "authorization": {"active_scan": a.active_scan, "authorized_by": a.authorized_by, "allowed_networks": a.allowed_networks, "allowed_hosts": a.allowed_hosts,
                               "allowed_ports": a.allowed_ports, "excluded_hosts": a.excluded_hosts, "kubernetes_api": a.kubernetes_api, "cloud_api": a.cloud_api, "runtime_inspection": a.runtime_inspection},
             "targets": {k: [(t.get("name") or t.get("host") or t.get("path") or t.get("context") or "?") for t in v] for k, v in scope.targets.items()},
@@ -57,7 +59,8 @@ def run_scan(scope: Scope, audit_path: str | None = None, settings: risk.Setting
     started = now_iso()
     audit = AuditLog(audit_path)
     ctx = Ctx(scope, audit)
-    settings = settings or risk.Settings(hndl_horizon_years=scope.hndl_horizon_years)
+    settings = settings or risk.Settings(hndl_horizon_years=scope.hndl_horizon_years, policy_profile=scope.policy_profile,
+                                         deprecation_date=scope.deprecation_date, disallow_date=scope.disallow_date)
     run_id = stable_id(scope.name, started, scope.shard, uuid.uuid4().hex, prefix="run-")   # nonce: runs in the same second must not collide in the append-only history
     audit.log("run_start", run_id=run_id, scope=scope.name, tool=f"{TOOL_NAME}/{__version__}", kb=KB_VERSION, read_only=True, shard=f"{scope.shard[0]}/{scope.shard[1]}",
               active_scan=scope.auth.active_scan, authorized_by=scope.auth.authorized_by)
