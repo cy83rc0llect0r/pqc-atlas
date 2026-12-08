@@ -495,3 +495,20 @@ def test_local_mode_printed_url_still_logs_in(app_server):
     s, b = call(base, "/api/summary")
     assert s == 200, f"API with the token cookie must work in local mode, got {s}: {b[:80]}"
     assert b"login required" not in b
+
+
+def test_health_endpoint_and_allowed_hosts(app_server, monkeypatch):
+    """K8s probes carry no credentials: /api/health answers ok before the auth gate and leaks nothing.
+    Behind an Ingress the Host header is the service name: only PQC_ATLAS_ALLOWED_HOSTS hosts pass the
+    DNS-rebinding gate - and wildcards are never accepted."""
+    base, *_ = app_server
+    s, b = call(base, "/api/health")
+    assert s == 200 and json.loads(b) == {"ok": True, "mode": "local"}      # data-free
+    # a non-loopback Host is rejected by default (DNS-rebinding defence)
+    assert call(base, "/api/health", headers={"Host": "evil.example"})[0] == 403
+    # ...and accepted only when the deployer explicitly allow-listed it
+    monkeypatch.setenv("PQC_ATLAS_ALLOWED_HOSTS", "hub.example.org")
+    assert call(base, "/api/health", headers={"Host": "hub.example.org"})[0] == 200
+    assert call(base, "/api/health", headers={"Host": "other.example.org"})[0] == 403
+    monkeypatch.setenv("PQC_ATLAS_ALLOWED_HOSTS", "*.example.org")
+    assert call(base, "/api/health", headers={"Host": "evil.example.org"})[0] == 403      # wildcards never pass

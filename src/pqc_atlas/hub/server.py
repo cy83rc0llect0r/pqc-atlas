@@ -681,8 +681,15 @@ def make_handler(app: App, port_getter):
 
         # ---- security gates
         def _host_ok(self) -> bool:
+            """DNS-rebinding defence: the Host header must be loopback (default) or one the deployer explicitly
+            allow-listed via PQC_ATLAS_ALLOWED_HOSTS (comma-separated, for running behind an Ingress/Service).
+            A wildcard is never accepted - the hosts must be named."""
+            import os
             h = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").startswith("[") else "[::1]"
-            return h in LOOPBACK
+            if h in LOOPBACK:
+                return True
+            allowed = {x.strip().lower() for x in os.environ.get("PQC_ATLAS_ALLOWED_HOSTS", "").split(",") if x.strip() and "*" not in x}
+            return h.lower() in allowed
 
         def _bearer(self) -> str:
             """Authorization: Bearer <token> (the future MCP and API clients) or the X-Token header."""
@@ -775,6 +782,10 @@ def make_handler(app: App, port_getter):
                 if not self._host_ok():
                     return self._json(403, {"error": "bad Host header"})
                 path = u.path
+                # k8s liveness/readiness probes carry no credentials: answer with a data-free ok. This is
+                # deliberately before the auth gate, and says nothing about users, assets or findings.
+                if path == "/api/health":
+                    return self._json(200, {"ok": True, "mode": "multi" if app.accounts is not None else "local"})
                 # local mode, FIRST visit: exchange the URL token for a cookie, then drop it from the URL.
                 # This must run before static serving - the printed URL is "/" with ?token=..., which is a static path.
                 if "token" in qs and method == "GET" and app.accounts is None:
@@ -894,11 +905,35 @@ def serve(data_dir: str, host: str = "127.0.0.1", port: int = 8765, passphrase: 
 def _serve_loop(app: App, host: str, port: int) -> int:
     srv = ThreadingHTTPServer((host, port), None)
     srv.RequestHandlerClass = make_handler(app, lambda: srv.server_address[1])
+
+    def _stop(signum, frame):
+        # k8s sends SIGTERM on pod shutdown: stop accepting, cancel running jobs so their history is
+        # recorded honestly, then let the loop exit. In-flight scans are lost (they are threads); finished
+        # results are already committed to the database.
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    import signal
+    signal.signal(signal.SIGTERM, _stop)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        for j in list(app.jobs.values()) if hasattr(app, "jobs") else []:
+            try:
+                j.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        for j in [j for ctx in app._ctxs.values() for j in ctx.jobs.jobs.values()]:
+            try:
+                j.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        for ctx in app._ctxs.values():
+            try:
+                ctx.ws.close()
+            except Exception:  # noqa: BLE001
+                pass
         srv.server_close()
     if app.accounts is not None:
         app.accounts.close()

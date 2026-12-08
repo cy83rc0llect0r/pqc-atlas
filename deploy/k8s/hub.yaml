@@ -1,0 +1,82 @@
+# PQC Atlas hub on Kubernetes. Read the comments before applying - two constraints are load-bearing:
+#   1. ONE replica (replicas: 1, strategy Recreate). SQLite allows a single writer; two pods on one PVC
+#      would corrupt the database. Scale-out requires the Postgres backend (not built yet).
+#   2. Block storage only (the default StorageClass on most clusters). SQLite's WAL needs real file
+#      locking, which NFS does not provide. Do not point this at an NFS PV.
+# TLS: the hub speaks plain HTTP and has no built-in TLS. Put an Ingress with a real certificate in
+# front of it (see docs/PLATFORM.md); never expose the Service directly.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pqc-atlas-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pqc-atlas-passphrase
+stringData:
+  # The vault key is derived from this; it is never stored on disk. Choose a long random value.
+  PQC_ATLAS_PASSPHRASE: "change-me-to-a-long-random-secret"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pqc-atlas
+spec:
+  replicas: 1                     # SQLite: exactly one writer. Do not raise.
+  strategy:
+    type: Recreate                # never two pods at once
+  selector:
+    matchLabels: { app: pqc-atlas }
+  template:
+    metadata:
+      labels: { app: pqc-atlas }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: hub
+          image: pqc-atlas:latest        # build from the repo root: docker build -t pqc-atlas:latest .
+          args: ["serve", "--data", "/data", "--host", "0.0.0.0", "--port", "8765", "--multi-user", "--passphrase-env", "PQC_ATLAS_PASSPHRASE"]
+          ports: [{ containerPort: 8765, name: http }]
+          env:
+            - name: PQC_ATLAS_PASSPHRASE
+              valueFrom: { secretKeyRef: { name: pqc-atlas-passphrase, key: PQC_ATLAS_PASSPHRASE } }
+            # Hosts the Ingress will present (the hub rejects any other Host header - DNS-rebinding defence).
+            # List your Ingress hostnames exactly; no wildcards.
+            - name: PQC_ATLAS_ALLOWED_HOSTS
+              value: "pqc-atlas.example.org"
+          volumeMounts: [{ name: data, mountPath: /data }]
+          livenessProbe:
+            httpGet: { path: /api/health, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: pqc-atlas-data }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pqc-atlas
+spec:
+  selector: { app: pqc-atlas }
+  ports: [{ port: 80, targetPort: 8765, name: http }]

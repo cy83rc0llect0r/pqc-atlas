@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added (Kubernetes deployment)
+- **`/api/health`** — an unauthenticated, data-free endpoint for liveness/readiness probes (`{"ok": true, "mode": ...}`); it sits before the auth gate and exposes nothing.
+- **`PQC_ATLAS_ALLOWED_HOSTS`** — comma-separated hostnames the hub accepts in the Host header when running behind an Ingress/Service (the DNS-rebinding gate rejected everything non-loopback before, which made any proxied deployment impossible). Wildcards are never accepted; loopback always passes.
+- **SIGTERM handling** — Kubernetes sends SIGTERM on pod shutdown: the hub now stops accepting, cancels running jobs so their history is recorded, and exits cleanly. In-flight scans are still lost (they are threads); finished results are already committed.
+- **`deploy/k8s/hub.yaml`** — a ready manifest: Deployment (replicas: 1, Recreate — SQLite allows one writer), PVC (block storage only; WAL needs real file locking, NFS breaks it), liveness/readiness probes, non-root security context, passphrase from a Secret, and a `Dockerfile`.
+
+### Fixed
+
 ### Added (multi-user mode)
 - **`--multi-user` flag on `pqc-atlas serve`** (env: `PQC_ATLAS_MULTI_USER=1`): a feature flag selecting the mode. Default **off** = today's single-user local mode, unchanged (one workspace, the printed URL token, works offline on a laptop). On = user accounts: a login page, one-time admin bootstrap link printed at startup, server-side sessions (7-day expiry, revoked on logout), PBKDF2-HMAC-SHA256 passwords (600k iterations, stdlib only), and **one sealed workspace per user** — each user's assets, findings, uploaded evidence, credential vault and runs live in their own directory with their own database, so no user can ever see another user's files or analysis; that is isolation by construction, not by query filters.
 - **Personal API tokens** (multi-user mode): created in Settings with a label, shown once, stored only as a SHA-256 hash; authenticate scripts and the planned MCP server via `Authorization: Bearer <token>` (the `X-Token` header keeps working). Deleting a token immediately stops everything using it.
