@@ -53,3 +53,4 @@ secrets.*
 .vscode/
 .DS_Store
 Thumbs.db
+ws/
