@@ -284,8 +284,11 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
     if not status and not include_closed:
         where.append("f.status NOT IN ('resolved')")
     if not include_observations:
-        # observations = positive/informational findings (quantum risk AND hndl both "none"); unknown levels stay visible
-        where.append("(COALESCE(json_extract(f.row_json,'$.quantum_risk'),'') != 'none' OR COALESCE(json_extract(f.row_json,'$.hndl'),'') != 'none')")
+        # observations = positive/informational findings: NO risk on ANY track (classical AND quantum AND
+        # hndl all "none"). A classical weakness (e.g. "Server accepts TLSv1.0") is a risk and stays visible
+        # even when positive observations are hidden; unknown levels also stay visible (never "fine").
+        where.append("(COALESCE(json_extract(f.row_json,'$.quantum_risk'),'') != 'none' OR COALESCE(json_extract(f.row_json,'$.hndl'),'') != 'none'"
+                     " OR COALESCE(json_extract(f.row_json,'$.classical_risk'),'') != 'none')")
     if asset_id:
         asset_id = ",".join(sorted(_descendants(ws, [a for a in asset_id.split(",") if a])))
     for col, val in (("f.status", status), ("f.priority", priority), ("f.track", track), ("f.asset_id", asset_id), ("f.owner", owner), ("f.team", team),
@@ -426,9 +429,9 @@ def snapshot_metrics(ws: Workspace, run_id: str = "", label: str = ""):
     by_prio = {r["priority"]: r["n"] for r in ws.q(f"SELECT priority, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY priority")}
     by_track = {r["track"]: r["n"] for r in ws.q(f"SELECT track, COUNT(*) n FROM findings WHERE status IN {active} GROUP BY track")}
     cov = {r["cov_status"]: r["n"] for r in ws.q(f"SELECT cov_status, COUNT(*) n FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE} GROUP BY cov_status")}
-    # additive split: positive/informational observations (quantum risk AND hndl both "none") vs everything else;
-    # open_by_priority still carries the raw total
-    is_obs = "(json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none')"
+    # additive split: positive/informational observations (NO risk on ANY track: classical, quantum and
+    # hndl all "none") vs everything else; open_by_priority still carries the raw total
+    is_obs = "(json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none' AND json_extract(row_json,'$.classical_risk')='none')"
     open_observations = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND {is_obs}")["n"]
     open_risks = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND NOT {is_obs}")["n"]
     hndl_unknown = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND json_extract(row_json,'$.hndl')='unknown' AND track='quantum_migration'")["n"]
@@ -457,10 +460,11 @@ def dashboard(ws: Workspace) -> dict:
     # needs-context: quantum-track findings whose confidentiality lifetime is unknown (never silently P2;
     # they are P3 until retention/sensitivity context is recorded)
     hndl_unknown = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND json_extract(row_json,'$.hndl')='unknown' AND track='quantum_migration'")["n"]
-    # Risks vs Observations: a finding whose quantum risk AND hndl are both "none" is a positive/informational
-    # observation (hybrid/PQC in use, strong ciphers, protocol versions), not something to fix. Unknown levels
-    # count as risks: missing evidence is never presented as "fine".
-    is_obs = "(json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none')"
+    # Risks vs Observations: a finding with NO risk on ANY track (classical, quantum and hndl all "none") is a
+    # positive/informational observation (hybrid/PQC in use, strong ciphers, acceptable protocol versions), not
+    # something to fix. A classical weakness (e.g. "Server accepts TLSv1.0") is a RISK even though its quantum
+    # side is "none". Unknown levels count as risks: missing evidence is never presented as "fine".
+    is_obs = "(json_extract(row_json,'$.quantum_risk')='none' AND json_extract(row_json,'$.hndl')='none' AND json_extract(row_json,'$.classical_risk')='none')"
     observations = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND {is_obs}")["n"]
     risks = ws.one(f"SELECT COUNT(*) n FROM findings WHERE status IN {active} AND NOT {is_obs}")["n"]
     return {"assets_top_level": len(top_assets), "assets_total": ws.one("SELECT COUNT(*) n FROM assets WHERE archived=0")["n"], "coverage": dict(cov),

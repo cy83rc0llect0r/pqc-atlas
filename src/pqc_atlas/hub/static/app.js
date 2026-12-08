@@ -661,21 +661,29 @@ async function findingsView() {
   const cdnAttr = (await api("/api/cdn-ranges")).attribution || [];   // provider -> the endpoints behind it
   const cdnLabel = (p) => ({ arvancloud: "ArvanCloud", cloudflare: "Cloudflare", sotoon: "Sotoon" }[p] || cap(p));
   const epCache = new Map();                                          // endpoint asset id -> its findings, fetched once per visit
+  // a filter is active when ANY of the filter inputs is set: the CDN grouping section is a no-filter
+  // navigation aid, never a filter result - with a filter active, fronted endpoints join the main
+  // filtered list instead (otherwise their matching findings would be invisible)
+  const hasFilter = () => !!(f.q.value.trim() || f.st.value || f.pr.value || f.tr.value || f.ac.value || f.ow.value.trim() || f.tm.value.trim() || assetId);
   const load = () => guard(async () => {
-    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, actionability: f.ac.value, owner: f.ow.value, team: f.tm.value, limit: 10, offset, observations: posObs.checked ? "1" : "0", ...(assetId ? {} : { nocdn: "1" }) }));
+    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, actionability: f.ac.value, owner: f.ow.value, team: f.tm.value, limit: 10, offset, observations: posObs.checked ? "1" : "0", ...(assetId || hasFilter() ? {} : { nocdn: "1" }) }));
     const groups = new Map(); d.items.forEach((x) => { const g = groups.get(x.group_id) || { name: x.group_name, items: [] }; g.items.push(x); groups.set(x.group_id, g); });
     const rank = (g) => Math.min(...g.items.map((x) => String(x.priority).charCodeAt(1) || 9));
     const sorted = [...groups.entries()].sort((a, b) => rank(a[1]) - rank(b[1]) || a[1].name.localeCompare(b[1].name));
     // findings that differ only in their last value ("SSH host-key algorithm advertised: a" / ": b") are one row
     const mergeRows = (items) => { const m = new Map(); items.forEach((x) => { const k = x.title.lastIndexOf(": "), val = k > 0 ? x.title.slice(k + 2) : ""; const key = k > 0 && val.length < 60 ? [x.title.slice(0, k), x.priority, x.status].join("|") : x.id; const g = m.get(key) || { pre: k > 0 && val.length < 60 ? x.title.slice(0, k) : x.title, vals: [], items: [] }; g.items.push(x); if (val && k > 0 && val.length < 60) g.vals.push(val); m.set(key, g); }); return [...m.values()]; };
-    const isObs = (x) => x.quantum_risk === "none" && x.hndl === "none";
+    // a positive/informational observation has NO risk on ANY track: classical none AND quantum none AND
+    // hndl none. A classical weakness (e.g. "Server accepts TLSv1.0") is a RISK even though its quantum
+    // side is "none" - it must never be badged "observed".
+    const isObs = (x) => x.quantum_risk === "none" && x.hndl === "none" && x.classical_risk === "none";
   const row = (g) => { const x = g.items[0], ids = g.items.map((i) => i.id); return { id: x.id, ids, group: g, cells: [h("input", { type: "checkbox", checked: ids.every((i) => sel.has(i)), onclick: (e) => { e.stopPropagation(); ids.forEach((i) => (e.target.checked ? sel.add(i) : sel.delete(i))); drawSel(); } }), isObs(x) ? badge("observed") : badge(x.priority),
       h("span", {}, g.items.length > 1 && g.vals.length ? g.pre + ": " : x.title, g.items.length > 1 && g.vals.length ? h("b", {}, [...new Set(g.vals)].join(", ")) : null),
       badge(x.status), [x.owner, x.team].filter(Boolean).join(" / ") || "—"] }; };
     // one expandable entry per provider ("CDN:ArvanCloud (7)"); inside it every endpoint is expandable and
-    // loads that endpoint's own findings - a fronted domain's findings live HERE, not as a separate group
+    // loads that endpoint's own findings - a fronted domain's findings live HERE, not as a separate group.
+    // Rendered ONLY when no filter is active: with a filter, fronted endpoints are in the main list above.
     const kids = [];
-    cdnAttr.forEach((r) => {
+    if (!hasFilter()) cdnAttr.forEach((r) => {
       const epDetails = r.endpoints.map((ep) => {
         const body = h("div", {});
         const det = h("details", { class: "sub", ontoggle: () => guard(async () => {
@@ -706,7 +714,7 @@ async function findingsView() {
         h("div", {}, [...cards.entries()].map(([name, items]) => trackedDetails("fsub", gid + "#" + name, !!openId && items.some((x) => x.id === openId),
           h("summary", {}, name, h("span", { class: "muted", style: "font-weight:400" }, ` · ${plural(items.length, "finding")}`)),
           table(["", "Priority", "Finding", "Status", "Owner"], mergeRows(items).map(row), (r) => (openId === r.id ? closeF() : openF(r.id, r.group.items)), (r) => r.group.items.some((i) => i.id === openId))), "sub")), "grp");
-    }) : [...(cdnAttr.length ? [] : [h("div", { class: "card muted" }, "No findings match.")])]));
+    }) : [...(hasFilter() || !cdnAttr.length ? [h("div", { class: "card muted" }, hasFilter() ? "No findings match the current filters." : "No findings match.")] : [])]));
     holder.replaceChildren(...kids,
       pager(d.total, offset, 10, (o) => { offset = o; load(); }),
       h("p", { class: "help" }, "10 assets per page, with all their findings. The count above is assets, not individual findings."));
@@ -717,7 +725,7 @@ async function findingsView() {
     drawer.replaceChildren(h("button", { class: "x", "aria-label": "Close", onclick: closeF }, "×"), ...(others ? [others] : []), findingPanel(await api("/api/findings/" + id), load, drawer)); load(); });
   const onKey = (e) => { if (e.key === "Escape" && openId) closeF(); };
   document.removeEventListener("keydown", window.__fk); window.__fk = onKey; document.addEventListener("keydown", onKey);
-  [f.q, f.ow, f.tm].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.st, f.pr, f.tr, posObs].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
+  [f.q, f.ow, f.tm].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.st, f.pr, f.tr, f.ac, posObs].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
   page("Findings", "Each finding is tied to an asset, its evidence, when it was observed, how it was found and how sure we are.", null,
     h("datalist", { id: "al" }, assets.map((a) => h("option", { value: a.name }))), h("datalist", { id: "ol" }, owners.owners.map((o) => h("option", { value: o }))), h("datalist", { id: "tl" }, owners.teams.map((o) => h("option", { value: o }))),
     h("p", { class: "help", style: "margin:0 0 10px" }, "Priorities (docs/RISK_METHODOLOGY.md): ", badge("P0", "P0"), " critical classical weakness, externally exposed · ", badge("P1", "P1"), " high severity, or quantum-vulnerable key exchange with long confidentiality lifetime · ", badge("P2", "P2"), " long-lived quantum-vulnerable signatures/trust anchors, medium external exposure · ", badge("P3", "P3"), " lower severity, non-standard PQC, unresolved algorithms · ", badge("P4", "P4"), " informational — includes positive observations, no action expected"),
@@ -729,9 +737,10 @@ async function findingsView() {
 }
 function findingPanel(d, reload, host) {
   const w = d.workflow, fi = d.finding, why = d.why_flagged;
+  const obs = fi.quantum_risk?.level === "none" && fi.hndl?.level === "none" && fi.classical_risk?.level === "none";   // same rule as the list badge
   const st = h("select", {}, STATUSES.map((s) => h("option", { value: s, selected: s === w.status }, cap(s))));
   const ow = h("input", { type: "text", value: w.owner || "", placeholder: "Owner" }), tm = h("input", { type: "text", value: w.team || "", placeholder: "Team" }), note = h("textarea", { rows: 2, placeholder: "Add a note (kept in the history)" });
-  return h("div", {}, h("h2", {}, fi.title), h("div", {}, badge(fi.priority?.tier || fi.priority), " ", badge(w.status), " ",
+  return h("div", {}, h("h2", {}, fi.title), h("div", {}, obs ? badge("observed") : badge(fi.priority?.tier || fi.priority), " ", badge(w.status), " ",
     ...(fi.priority?.needs_context ? [badge("needs context")] : []),
     ...(fi.priority?.actionability && fi.priority.actionability !== "unknown" ? [badge(fi.priority.actionability.replace(/_/g, " "))] : []),
     ...(d.cdn || []).map((p) => badge("cdn", "behind " + p)), " ",
