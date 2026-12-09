@@ -125,8 +125,16 @@ def test_no_secrets_in_any_export(full):
 
 def test_html_report_is_offline_and_escapes(full):
     h = render.html_report(full)
-    assert "<script src=" not in h and "http://" not in h.replace("http://www.w3.org", "") or "cdn" not in h.lower()
-    assert "cdn" not in h.lower() and "<link rel=\"stylesheet\"" not in h
+    # offline: no external scripts/stylesheets/resources of any kind (inline CSS/JS only)
+    assert "<script src=" not in h and "<link rel=\"stylesheet\"" not in h and "https://" not in h
+    # the redesign intentionally ADDS a CDN section to the report (spec: third-party dependencies);
+    # what must never appear is an external CDN reference. The section renders only when CDN
+    # attribution exists, and then the edge-not-origin caveat must be present with it.
+    from pqc_atlas.reports import core as _core
+    if _core.cdn_fronted(full):
+        assert "CDN-fronted endpoints" in h and "cdn edge, not the origin" in h.lower()
+    else:
+        assert "CDN-fronted endpoints" not in h
     assert "not a statement of" in h.lower() or "not evidence" in h.lower() or "blind" in h.lower()
 
 

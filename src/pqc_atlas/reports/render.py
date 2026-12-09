@@ -1,4 +1,9 @@
-"""Markdown and static-HTML renderers (no external assets; the HTML works offline and filters the inventory client-side)."""
+"""Renderers for report.md, summary.md and report.html.
+
+All three are dumb views of ONE ReportModel (reports/model.py), so a number can never disagree
+between sections or formats. Plain Markdown that renders on GitHub; one self-contained offline
+HTML file with inline CSS/vanilla JS; no external requests; every scan-derived value escaped.
+"""
 from __future__ import annotations
 
 import html
@@ -7,75 +12,526 @@ import json
 from .. import TOOL_NAME, __version__
 from ..run import RunResult
 from . import core
+from .model import TIER_ORDER, ReportModel, build_model
+
+# ------------------------------------------------------------------ text helpers
+
+
+def _clip(text, limit: int = 90) -> str:
+    """Shorten at a WORD boundary with an ellipsis - never mid-word. Full text stays in the exports."""
+    t = " ".join(str(text or "").split())
+    if len(t) <= limit:
+        return t
+    cut = t[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or t[:limit]) + "…"
+
+
+def _capped(items: list, limit: int, where: str) -> str:
+    if len(items) <= limit:
+        return ", ".join(items) if items else "none"
+    return ", ".join(items[:limit]) + f" … **showing {limit} of {len(items)}**; full list in {where}"
 
 
 def _c(v) -> str:
-    return str(v if v is not None else "").replace("|", "\\|").replace("\n", " ")[:220]
+    return str(v if v is not None else "").replace("|", "\\|").replace("\n", " ")
 
 
 def _table(head: list[str], rows: list[list]) -> str:
     if not rows:
         return "_none_\n"
-    return "| " + " | ".join(head) + " |\n|" + "|".join("---" for _ in head) + "|\n" + "\n".join("| " + " | ".join(_c(x) for x in r) + " |" for r in rows) + "\n"
+    return ("| " + " | ".join(head) + " |\n|" + "|".join("---" for _ in head) + "|\n"
+            + "\n".join("| " + " | ".join(_c(x) for x in r) + " |" for r in rows) + "\n")
+
+
+def _md_cell(v) -> str:
+    """No raw JSON/dicts in any cell: render mappings as readable 'k: v' pairs."""
+    if isinstance(v, dict):
+        return _c(", ".join(f"{k}: {n}" for k, n in sorted(v.items(), key=lambda x: str(x[0])) if n))
+    return _c(v)
+
+
+# ------------------------------------------------------------------ shared model views
+
+
+def _tier_rows(m: ReportModel) -> list[list]:
+    return [[t, groups, eps] for t, groups, eps in m.tier_table() if groups or t in ("P0", "P1")]
+
+
+def _fix_first(m: ReportModel, n: int = 10) -> list[Group]:
+    return [g for g in m.groups if g.tier in ("P0", "P1", "P2")][:n]
+
+
+def _cannot_tell(m: ReportModel) -> list[str]:
+    run = m.run
+    out = []
+    not_reached = sum(v for k, v in m.counts["endpoint_coverage"].items() if k in ("inaccessible", "assessment_failed", "not_assessed"))
+    if not_reached:
+        out.append(f"{not_reached} endpoint(s) were not reached, so nothing can be said about their cryptography (see Coverage).")
+    if m.counts["unknown_hndl_kex"]:
+        out.append(f"{m.counts['unknown_hndl_kex']} key-establishment finding group(s) have unknown data retention/sensitivity, so their harvest-now-decrypt-later priority is deliberately not ranked; provide context to rank them.")
+    cdn = core.cdn_fronted(run)
+    if cdn:
+        n = sum(len(r["endpoints"]) for r in cdn)
+        out.append(f"results for {n} endpoint(s) describe the CDN edge, not the origin server behind it.")
+    if run.blind_spots:
+        out.append(f"{len(run.blind_spots)} permanent blind spots apply to every scan (see Appendix A); they are not caused by this run.")
+    return out
+
+
+def _hndl_statement(m: ReportModel) -> str:
+    ranked = [g for g in m.groups if "key_establishment" in g.purpose and any("HNDL" in w or "confidentiality" in w for w in g.why)]
+    unknown = m.counts["unknown_hndl_kex"]
+    if ranked:
+        return (f"{len(ranked)} key-establishment group(s) carry an evidence-backed confidentiality-lifetime ranking. "
+                + (f"{unknown} group(s) have unknown retention/sensitivity and are NOT ranked - record the data's retention period and sensitivity to rank them." if unknown else ""))
+    if unknown:
+        return (f"No confidentiality mechanism has an evidence-backed HNDL ranking in this run. {unknown} key-establishment group(s) have unknown "
+                "retention/sensitivity, so they are not ranked; provide context (retention_years / sensitivity) to rank them. This is not a statement that no harvest-now-decrypt-later exposure exists.")
+    return "No public-key confidentiality mechanism was observed, so harvest-now-decrypt-later does not apply to this run's findings."
+
+
+def _readiness_blocks(run: RunResult) -> tuple[list[list], list[list]]:
+    rd = core.readiness_by_asset(run)
+    cls = [[k, v] for k, v in sorted(__import__("collections").Counter(r["readiness_class"] for r in rd).items())]
+    blockers: dict[str, list[str]] = {}
+    for r in rd:
+        if r["readiness_class"] != "not_ready":
+            continue
+        for why in r["reasons"]:
+            blockers.setdefault(_clip(why, 80), []).append(r["asset_name"])
+    bl = [[k, len(v), _capped(sorted(set(v)), 3, "run.json")] for k, v in sorted(blockers.items(), key=lambda x: -len(x[1]))]
+    return cls, bl
+
+
+# ------------------------------------------------------------------ markdown: report.md
 
 
 def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 150) -> str:
-    b = bundle or core.build_all(run)
-    S, R, K, C, M = b["summary"], b["readiness"], b["risk"], b["coverage"], b["roadmap"]
-    o = []
+    m = build_model(run)
+    o: list[str] = []
     w = o.append
-    w(f"# Post-Quantum Cryptography Discovery & Readiness Report\n\n_Run `{run.run_id}` - scope `{run.scope_name}` - {run.started} to {run.finished} - {run.tool_version}, KB {run.kb_version}_\n")
-    w("> **How to read this report.** Findings state what was *observed, configured or declared* - never inferred from package installation. A PQC-capable library, TLS 1.3 or AES-256 is **not** evidence of post-quantum security, and an asset with no classical algorithm found is **not** labelled ready. Coverage gaps below are part of the result.\n")
-    w("## 1. Executive summary\n")
-    w(f"- Assets discovered: **{S['assets']}**; findings: **{S['findings']}**; coverage gaps: **{S['gaps']}**")
-    w(f"- Coverage status counts: {json.dumps(S['coverage_totals'])}")
-    w(f"- PQC readiness (top-level assets): {json.dumps(S['readiness_summary'])}")
-    w(f"- Post-quantum or hybrid algorithms **observed in actual use**: **{S['pq_observed_in_use']}**; classical public-key findings: **{S['classical_public_key_findings']}**")
-    w(f"- Priority counts: {json.dumps(S['priority_counts'])}\n")
-    w("## 2. PQC readiness (Report B)\n")
-    w(R["statement"] + "\n")
-    w(_table(["Class", "Meaning"], [[k, v] for k, v in R["classes"].items()]))
-    w("\n" + _table(["Class", "Type", "Asset", "Coverage", "Why", "PQ scope by function", "Caveats"],
-                    [[r["readiness_class"], r["asset_type"], r["asset_name"], r["coverage_status"], "; ".join(r["reasons"])[:160], json.dumps(r["pq_scope"]), "; ".join(r["caveats"])[:160]] for r in R["assets"]]))
-    w("\n## 3. Risk report (Report C)\n")
-    w(f"{K['timeline_statement']} HNDL planning horizon assumption: **{K['hndl_horizon_years_assumption']} years** (configurable). Dimensions are rated separately - there is no combined score ({K['methodology']}).\n")
-    w("### Priority tiers by track\n" + _table(["Tier/track", "Findings"], [[k, v] for k, v in K["tier_counts"].items()]))
-    w("\n### Top findings\n" + _table(["Prio", "Track", "Asset", "Algorithm", "Purpose", "Usage", "Classical", "Quantum", "HNDL", "Exposure", "Readiness", "Evidence", "Conf.", "Caveats"],
-                                     [[r["priority"], r["track"], r["asset_name"], r["algorithm"], r["purpose"], r["usage_state"], r["classical_risk"], r["quantum_risk"], r["hndl"], r["operational_exposure"], r["migration_readiness"], r["evidence_quality"], r["confidence"], "; ".join(r.get("limitations") or [])] for r in K["top_findings"][:40]]))
-    w("\n### Harvest-now-decrypt-later exposure (confidentiality mechanisms only)\n" + _table(["Asset", "Algorithm", "HNDL", "Exposure", "Usage", "Evidence"], [[r["asset_name"], r["algorithm"], r["hndl"], r["operational_exposure"], r["usage_state"], r["evidence_quality"]] for r in K["hndl_exposed"][:30]]))
-    w("\n### By algorithm\n" + _table(["Algorithm", "Findings", "Assets", "Quantum class", "Highest priority"], [[r["algorithm"], r["findings"], r["assets"], r["quantum_class"], r["highest_priority"]] for r in K["by_algorithm"][:40]]))
-    w("\n## 4. Coverage report (Report D)\n")
-    w(C["methodology"] + "\n")
-    w("### Asset coverage by type\n" + _table(["Asset type", "Status counts"], [[k, json.dumps(v)] for k, v in C["by_asset_type"].items()]))
-    w("\n### Gaps (every asset not fully assessed)\n" + _table(["Type", "Asset", "Status", "Missing methods", "Why"], [[g["type"], g["asset"], g["status"], ", ".join(g["missing_methods"]), "; ".join(f"{p['method']}={p['result']}: {p.get('reason', '')[:90]}" for p in g["problems"][:3])] for g in C["gaps"]]))
-    if C["required_categories_missing"]:
-        w(f"\n**Required categories with zero discovered assets:** {', '.join(C['required_categories_missing'])}\n")
-    if C.get("cdn_fronted"):
-        w("\n### CDN-fronted endpoints (attributed from published IP ranges)\n")
-        w(_table(["Provider", "Endpoints", "Matched ranges"],
-                 [[r["provider"], f"{len(r['endpoints'])} scanned endpoint(s): " + ", ".join(r["endpoints"][:12]) + (" ..." if len(r["endpoints"]) > 12 else ""),
-                   ", ".join(r["matched_cidrs"][:8]) + (" ..." if len(r["matched_cidrs"]) > 8 else "")] for r in C["cdn_fronted"]]))
-        w("\nThe TLS results for these endpoints describe the CDN edge, not the origin server behind it.\n")
-    w("\n### Kubernetes / OpenShift clusters\n")
-    for k in C["kubernetes_clusters"]:
+    profile = run.scope.get("policy_profile", "nist-ir-8547")
+    w(f"# Post-Quantum Cryptography Readiness Report\n")
+    w(f"Run `{run.run_id}` · scope `{run.scope_name}` · {run.started} to {run.finished} · {run.tool_version} · knowledge base {run.kb_version} · reference timeline profile: **{profile}**\n")
+    w("Results depend on the scanning machine's DNS resolution and trust stores; a different vantage point can see different answers.\n")
+    w("> **How to read this report.** Findings state what was *observed, configured or declared* - never inferred from package installation. "
+      "No asset is labelled ready or quantum-safe, and coverage gaps are part of the result, not noise.\n")
+
+    # 1. Summary
+    w("## 1. Summary\n")
+    w("What was checked, what matters, and what was not checked. Counts are per asset type; a finding *group* is one distinct risk, "
+      "and the endpoints affected by it are listed separately - occurrences are never counted as separate risks.\n")
+    ec = m.counts["endpoint_coverage"]
+    assessed = ec.get("assessed", 0)
+    partial = ec.get("partially_assessed", 0)
+    not_reached = sum(v for k, v in ec.items() if k in ("inaccessible", "assessment_failed", "not_assessed", "unknown"))
+    w(_table(["In scope", "Count"], [["endpoints probed", sum(ec.values())],
+                                     ["endpoints fully assessed", assessed],
+                                     ["endpoints partially assessed", partial],
+                                     ["endpoints not reached", not_reached]]
+             + [[f"{t} assets", n] for t, n in sorted(m.counts["assets_by_type"].items())]))
+    w(_table(["Tier", "Distinct finding groups", "Endpoints affected"], _tier_rows(m)))
+    w(_table(["Post-quantum / hybrid key exchange", "Count"],
+             [[f"endpoints with hybrid/PQ key exchange observed (of {assessed} assessed)", len(m.hybrid_endpoints)]]
+             + [[f"CDN-fronted endpoints ({r['provider']})", len(r["endpoints"])] for r in core.cdn_fronted(run)]))
+    w("### Fix first\n")
+    ff = _fix_first(m)
+    if ff:
+        w(_table(["#", "Tier", "What", "Endpoints", "Owner", "Action"],
+                 [[i + 1, g.tier, _clip(g.title, 60), len(g.affected), g.remediation_owner or "—", _clip(g.recommendation or "see finding detail", 70)]
+                  for i, g in enumerate(ff)]))
+    else:
+        w("_No P0-P2 finding groups in this run. Planning items are in section 3._\n")
+    w("### What this report cannot tell you\n")
+    for b in _cannot_tell(m):
+        w(f"- {b}")
+    w("")
+
+    # 2. Findings that need action
+    w("## 2. Findings that need action (P0-P2)\n")
+    w("One block per DISTINCT finding group; the table under each lists the endpoints affected. "
+      "Full per-occurrence detail is in `inventory.csv` and `run.json`.\n")
+    act = m.groups_by_tier("P0", "P1", "P2")
+    if not act:
+        w("_No P0-P2 finding groups. This is not a statement that the estate is secure - check the coverage gaps and planning items._\n")
+    for g in act:
+        w(f"### [{g.tier}] {g.title}\n")
+        why = " ".join(g.why[:2]) if g.why else "see finding detail"
+        w(f"- **Why:** {_clip(why, 220)}")
+        w(f"- **Evidence:** {', '.join(f'{k} x{n}' for k, n in g.evidence_qualities.most_common())}"
+          + (f"; caveats: {'; '.join(g.limitations)}" if g.limitations else ""))
+        if g.recommendation:
+            w(f"- **Recommended:** {_clip(g.recommendation, 200)}")
+        owner = g.remediation_owner or "—"
+        w(f"- **Remediation owner:** {owner} · **actionability:** {g.actionability}")
+        w(_table(["Endpoint", "Tier", "Evidence", "Where"],
+                 [[o.asset_name, o.tier if o.tier != g.tier else "same", o.evidence, _clip(o.location, 60)] for o in g.occurrences[:15]]
+                 + ([["…", f"showing 15 of {len(g.occurrences)}", "", "full list in inventory.csv"]] if len(g.occurrences) > 15 else [])))
+    w("")
+
+    # 3. Planning items
+    w("## 3. Planning items (P3)\n")
+    w("Lower-severity and context-dependent items: one row per group, never per endpoint.\n")
+    p3 = m.groups_by_tier("P3")
+    if p3:
+        w(_table(["What", "Endpoints", "Owner", "What would change the priority"],
+                 [[_clip(g.title, 70), len(g.affected), g.remediation_owner or "—",
+                   "record the data's retention period and sensitivity (needs context)" if g.needs_context else _clip(g.recommendation or "verify usage", 80)]
+                  for g in p3[:60]]
+                 + ([["…", f"showing 60 of {len(p3)}", "", "full list in inventory.csv"]] if len(p3) > 60 else [])))
+    else:
+        w("_No P3 groups._\n")
+    w("")
+
+    # 4. Observations
+    w("## 4. Observations (P4 - positive/informational)\n")
+    p4 = m.groups_by_tier("P4")
+    if p4:
+        w("Proof of what was checked: strong primitives, acceptable protocol versions, PQ/hybrid in use. "
+          "A hybrid key exchange does NOT make the certificate chain post-quantum - signatures are assessed separately.\n")
+        w(_table(["What was observed", "Endpoints", "Caveats"],
+                 [[_clip(g.title, 80), len(g.affected), "; ".join(g.limitations) if g.limitations else "—"] for g in p4[:40]]
+                 + ([["…", f"showing 40 of {len(p4)}", ""]] if len(p4) > 40 else [])))
+    else:
+        w("_No positive observations in this run._\n")
+    w("")
+
+    # 5. Coverage
+    w("## 5. Coverage: what was not checked\n")
+    w("Every endpoint that was not fully assessed appears here exactly ONCE, grouped by cause. "
+      "Raw error text is kept in `coverage.csv`; transient causes are worth a re-scan.\n")
+    if m.causes:
+        w(_table(["Cause", "Endpoints", "Meaning", "What to do"],
+                 [[c["cause"], c["count"], _clip(c["meaning"], 90), _clip(c["what_to_do"], 80)] for c in m.causes]))
+        for c in m.causes:
+            w(f"- **{c['cause']}** ({c['count']}): {_capped(c['assets'], 10, 'coverage.csv')}")
+    else:
+        w("_Every asset in scope was fully assessed by the methods that apply to it (permanent blind spots still apply - see Appendix A)._\n")
+    clusters = [core.kubernetes_cluster_report(run, a) for a in run.assets.values() if a.type == "k8s_cluster"]
+    for k in clusters:
         w(k8s_markdown(k))
-    w("\n### Platform blind spots (always applicable)\n" + _table(["Blind spot", "Description", "Impact"], [[x["id"], x["description"], x["impact"]] for x in C["blind_spots"]]))
-    w("\n### Assessed assets with no findings\n" + C["no_findings_statement"] + "\n" + _table(["Asset", "Type", "Status"], [[x["asset"], x["type"], x["status"]] for x in C["assessed_assets_with_no_findings"]]))
-    if C["notes"]:
-        w("\n### Run notes\n" + "\n".join(f"- {_c(n)}" for n in C["notes"]))
-    w("\n## 5. Migration roadmap (Report E)\n\n" + M["statement"] + "\n")
+    w(f"\n{_hndl_statement(m)}\n")
+
+    # 6. Third-party dependencies
+    w("## 6. Third-party dependencies\n")
+    w("Facts owned by someone else: CDN edges and public CA certificates. One row per DISTINCT fact; "
+      "ownership changes the remediation plan, never the technical tier.\n")
+    cdn = core.cdn_fronted(run)
+    if cdn:
+        w("### CDN-fronted endpoints\n")
+        w(_table(["Provider", "Endpoints", "Matched ranges"],
+                 [[r["provider"], len(r["endpoints"]), _capped(r["matched_cidrs"], 4, "run.json")] for r in cdn]))
+        w("The TLS results for these endpoints describe the CDN edge, not the origin server behind it.\n")
+    if m.certs:
+        w("### Certificates presented by servers (one row per distinct certificate)\n")
+        w(_table(["Certificate", "Role", "Issuer", "Valid until", "Endpoints", "Tier", "Trust path", "Owner"],
+                 [[_clip(c.name, 40), c.role, _clip(c.issuer_cn, 30), c.valid_until, len(c.endpoints), c.tier, c.trust_status, c.remediation_owner or "—"]
+                  for c in m.certs[:40]]
+                 + ([["…", f"showing 40 of {len(m.certs)}", "", "", "", "", "", "full list in inventory.csv"]] if len(m.certs) > 40 else [])))
+    if not cdn and not m.certs:
+        w("_No CDN-fronted endpoints and no certificates observed._\n")
+    w("")
+
+    # 7. Readiness
+    w("## 7. PQC readiness\n")
+    w("One readiness class per top-level asset; 'not_ready' reasons are grouped, not repeated per host. "
+      "No asset is ever labelled ready: 'uses_pqc'/'hybrid' require OBSERVED use.\n")
+    cls, bl = _readiness_blocks(run)
+    w(_table(["Class", "Assets"], cls))
+    if bl:
+        w("\nNot-ready blockers (count x reason, 3 example assets each):\n")
+        w(_table(["Blocker", "Assets", "Examples"], bl))
+    w("")
+
+    # 8. Roadmap
+    w("## 8. Migration roadmap\n")
+    M = core.roadmap(run)
+    w(M["statement"] + "\n")
+    # map each roadmap item back to its group so phases count DISTINCT groups, not occurrences
+    f2g = {fid: g for g in m.groups for fid in g.finding_ids}
     for p in M["phases"]:
-        w(f"### Phase {p['phase']}: {p['name']}  ({p['findings']} finding group(s))\n")
-        w("- Dependencies: " + "; ".join(p["dependencies"]) + "\n- Verification: " + "; ".join(p["verification"]))
+        gids = {id(f2g[i["finding_id"]]) for i in p["items"] if i.get("finding_id") in f2g}
+        eps = {i["asset"] for i in p["items"]}
+        w(f"### Phase {p['phase']}: {p['name']}\n")
         if p["items"]:
-            w(_table(["Asset", "Algorithm", "Why"], [[i["asset"], i.get("algorithm", ""), i["why"]] for i in p["items"][:15]]))
-    w("\n**Never:** " + "; ".join(M["never"]) + "\n")
-    w(f"\n## 6. Inventory (Report A) - first {inventory_limit} rows (full, searchable inventory: `report.html`, `inventory.csv`, `run.json`)\n")
-    w(_table(["Prio", "Asset", "Algorithm", "Purpose", "Params", "Usage", "Quantum class", "Readiness", "Evidence", "Location"],
-             [[r["priority"], r["asset_name"], r["algorithm"], r["purpose"], r["params"], r["usage_state"], r["quantum_class"], r["migration_readiness"], r["evidence_quality"], r["location"]] for r in b["inventory"][:inventory_limit]]))
+            w(f"- {len(gids) or p['findings']} distinct group(s) across {len(eps)} asset(s); showing top {min(3, len(p['items']))} of {p['findings']} - full list in `run.json`")
+            for i in p["items"][:3]:
+                w(f"  - {_clip(i['asset'], 50)}: {_clip(i['why'], 100)}")
+        elif p["findings"]:
+            w(f"- {p['findings']} matching item(s); nothing to show in the top list")
+        else:
+            w(f"- empty in this run: nothing matched this phase yet")
+        w(f"- Dependencies: {'; '.join(p['dependencies'])}")
+        w(f"- Verification: {'; '.join(p['verification'])}\n")
+    w("**Never:** " + "; ".join(M["never"]) + "\n")
+
+    # Appendix A
+    w("## Appendix A: method, limitations and definitions\n")
+    w("This tool observes cryptography read-only (handshakes, files, manifests, exports); it changes nothing on any target. "
+      "Evidence levels: confirmed_observed (seen on the wire/loaded), confirmed_configured (parsed configuration), "
+      "inferred (derived from confirmed facts), heuristic (pattern match - may be a false positive), declared (presence only). "
+      "Weak evidence caps a finding at P3 pending verification.\n")
+    w("Permanent blind spots (apply to every run):\n")
+    for b in run.blind_spots:
+        w(f"- **{b['id']}:** {_clip(b['description'], 100)} - impact: {_clip(b['impact'], 90)}")
+    w("\nTiers: **P0** critical classical weakness, externally exposed · **P1** high severity or HNDL-high key exchange · "
+      "**P2** long-lived quantum-vulnerable trust anchors (confirmed trust, outliving the deprecation date) or medium external exposure · "
+      "**P3** lower severity, needs-context, non-standard PQC, unresolved algorithms · **P4** informational/positive observations.\n")
+    w("Readiness classes: " + "; ".join(f"**{k}** - {v}" for k, v in core.READINESS_CLASSES.items()) + "\n")
+    w("Other output files: `summary.md` (one-page summary), `report.html` (same content, searchable), `inventory.csv` (one row per finding occurrence), "
+      "`coverage.csv`, `findings.sarif`, `cbom.cdx.json`, `findings.siem.jsonl`, `cmdb.csv`, `run.json` (full machine-readable result).\n")
+
+    # Appendix B (markdown only for small runs)
+    if len(m.run.assets) < 100:
+        w("## Appendix B: by asset\n")
+        w("Each asset owner starts here: what affects this asset, in priority order.\n")
+        by_asset: dict[str, list] = {}
+        for g in m.groups:
+            for oc in g.occurrences:
+                by_asset.setdefault(oc.asset_name, []).append((TIER_ORDER.get(g.tier, 9), g.tier, g.title))
+        for name in sorted(by_asset):
+            items = sorted(by_asset[name])
+            w(f"- **{name}**: " + "; ".join(f"[{t}] {_clip(ti, 60)}" for _, t, ti in items[:6])
+              + (" …" if len(items) > 6 else ""))
+        w("")
     return "\n".join(o) + "\n"
 
 
+# ------------------------------------------------------------------ markdown: summary.md (one page)
+
+
+def summary_markdown(run: RunResult, bundle: dict | None = None) -> str:
+    m = build_model(run)
+    o: list[str] = []
+    w = o.append
+    profile = run.scope.get("policy_profile", "nist-ir-8547")
+    w(f"# PQC readiness - one-page summary\n")
+    w(f"Run `{run.run_id}` · {run.started} to {run.finished} · {run.tool_version} · KB {run.kb_version} · profile **{profile}**\n")
+    w("Results depend on the scanning machine's DNS and trust stores. Findings are observed/configured/declared facts; "
+      "no asset is labelled ready or quantum-safe.\n")
+    ec = m.counts["endpoint_coverage"]
+    assessed = ec.get("assessed", 0)
+    not_reached = sum(v for k, v in ec.items() if k in ("inaccessible", "assessment_failed", "not_assessed", "unknown"))
+    w("## At a glance\n")
+    w(_table(["", "Count"], [["endpoints probed", sum(ec.values())], ["fully assessed", assessed],
+                             ["not reached", not_reached]]
+             + [[f"{t} finding groups", groups] for t, groups, _eps in _tier_rows(m)]))
+    w("## Fix first\n")
+    ff = _fix_first(m, 5)
+    if ff:
+        for i, g in enumerate(ff):
+            w(f"{i + 1}. **[{g.tier}] {_clip(g.title, 70)}** - {len(g.affected)} endpoint(s) - {_clip(g.recommendation or 'see full report', 90)}")
+    else:
+        w("_No P0-P2 finding groups in this run._")
+    w("\n## What this report cannot tell you\n")
+    for b in _cannot_tell(m):
+        w(f"- {b}")
+    w("\nFull detail: `report.md`, `report.html` (searchable), `inventory.csv`, `run.json`.\n")
+    return "\n".join(o) + "\n"
+
+
+# ------------------------------------------------------------------ HTML: report.html
+
+_CSS = """
+:root{color-scheme:light dark}*{box-sizing:border-box}
+body{font:14px/1.5 system-ui,sans-serif;margin:0;color:#1b1f23;background:#fff}
+@media(prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}}
+h1,h2,h3{scroll-margin-top:3.5rem}h1{font-size:1.5rem;margin:.8rem 1.2rem}h2{border-bottom:1px solid #d0d7de;padding-bottom:.25rem;margin:1.4rem 1.2rem .6rem}
+@media(prefers-color-scheme:dark){h2{border-color:#30363d}}
+nav.toc{position:sticky;top:0;background:#f6f8fa;border-bottom:1px solid #d0d7de;padding:.4rem .8rem;font-size:12.5px;z-index:5;display:flex;flex-wrap:wrap;gap:.4rem}
+@media(prefers-color-scheme:dark){nav.toc{background:#161b22;border-color:#30363d}}
+nav.toc a{color:#0969da;text-decoration:none}nav.toc a:hover{text-decoration:underline}
+section,header{padding:0 1.2rem}p{margin:.5rem 0}
+table{border-collapse:collapse;width:100%;font-size:12.5px;margin:.4rem 0 1rem}
+th,td{border:1px solid #d0d7de;padding:3px 7px;text-align:left;vertical-align:top}
+@media(prefers-color-scheme:dark){th,td{border-color:#30363d}}
+th{background:#f6f8fa}@media(prefers-color-scheme:dark){th{background:#161b22}}
+.badge{display:inline-block;padding:0 .45em;border:1px solid;border-radius:.7em;font-size:11.5px;font-weight:600}
+.P0,.P1{background:#ffebe9;border-color:#cf222e;color:#a40e26}.P2{background:#fff1e5;border-color:#bc4c00;color:#bc4c00}
+.P3{background:#ddf3ff;border-color:#0969da;color:#0969da}.P4{background:#dafbe1;border-color:#116f29;color:#116f29}
+@media(prefers-color-scheme:dark){.P0,.P1{background:#3d1d20}.P2{background:#3a2410}.P3{background:#0e2a3d}.P4{background:#0f2e1c}}
+.cards{display:flex;flex-wrap:wrap;gap:.6rem;margin:.6rem 0}.card{border:1px solid #d0d7de;border-radius:6px;padding:.5rem .9rem;min-width:9rem}
+@media(prefers-color-scheme:dark){.card{border-color:#30363d}}
+.card b{font-size:1.25rem;display:block}.card span{font-size:12px;opacity:.8}
+.group{border:1px solid #d0d7de;border-radius:6px;padding:.6rem .9rem;margin:.6rem 0}
+@media(prefers-color-scheme:dark){.group{border-color:#30363d}}
+.group h3{margin:.2rem 0;font-size:1.02rem}.group .why{font-size:12.5px;opacity:.9}
+details{margin:.3rem 0}summary{cursor:pointer;font-weight:600}
+.controls input,.controls button,.controls .chip{margin:.15rem .25rem .15rem 0;padding:3px 8px;font-size:12.5px}
+.chip{border:1px solid #d0d7de;background:#f6f8fa;border-radius:10px;cursor:pointer}
+@media(prefers-color-scheme:dark){.chip{background:#161b22;border-color:#30363d}}
+.chip[aria-pressed="true"]{background:#0969da;color:#fff;border-color:#0969da}
+.warn{background:#fff8c5;border:1px solid #d4a72c;padding:.6rem;margin:.6rem 0;border-radius:6px}
+@media(prefers-color-scheme:dark){.warn{background:#2d2a12;border-color:#9e6a03}}
+footer{padding:1rem 1.2rem;font-size:12px;opacity:.75}
+@media print{nav.toc,.controls,button,.noprint{display:none!important}body{font-size:11px}section,.group{break-inside:avoid-page}h2{break-after:avoid}}
+"""
+
+
+def html_report(run: RunResult, bundle: dict | None = None) -> str:
+    m = build_model(run)
+    e = lambda v: html.escape(str(v if v is not None else ""), quote=True)  # every scan-derived value goes through this
+
+    def tbl(head: list, rows: list[list], cls: str = "") -> str:
+        if not rows:
+            return "<p class='muted'>none</p>"
+        th = "".join(f'<th scope="col">{e(h)}</th>' for h in head)
+        trs = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+        return f"<table class='{cls}'><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>"
+
+    def badge(tier: str) -> str:
+        return f'<span class="badge {e(tier)}">{e(tier)}</span>'
+
+    ec = m.counts["endpoint_coverage"]
+    assessed = ec.get("assessed", 0)
+    partial = ec.get("partially_assessed", 0)
+    not_reached = sum(v for k, v in ec.items() if k in ("inaccessible", "assessment_failed", "not_assessed", "unknown"))
+    profile = run.scope.get("policy_profile", "nist-ir-8547")
+
+    # ---- sections
+    cdn_fronted = core.cdn_fronted(run)
+    card_items = [(sum(ec.values()), "endpoints probed"), (assessed, "fully assessed"), (partial, "partially assessed"),
+                  (not_reached, "not reached"), (len(m.groups), "distinct finding groups"),
+                  (len(m.hybrid_endpoints), f"hybrid/PQ kex endpoints (of {assessed} assessed)")]
+    if cdn_fronted:
+        card_items.append((sum(len(r["endpoints"]) for r in cdn_fronted), "CDN-fronted endpoints"))
+    cards = "".join(f'<div class="card"><b>{e(v)}</b><span>{e(l)}</span></div>' for v, l in card_items)
+    tier_tbl = tbl(["Tier", "Distinct groups", "Endpoints affected"], [[badge(t), g, eps] for t, g, eps in m.tier_table() if g])
+    ff = _fix_first(m)
+    fix_tbl = tbl(["#", "Tier", "What", "Endpoints", "Owner", "Action"],
+                  [[i + 1, badge(g.tier), e(_clip(g.title, 70)), len(g.affected), e(g.remediation_owner or "—"), e(_clip(g.recommendation or "see detail", 90))]
+                   for i, g in enumerate(ff)]) if ff else "<p class='muted'>No P0-P2 finding groups in this run.</p>"
+    cannot = "".join(f"<li>{e(b)}</li>" for b in _cannot_tell(m))
+
+    act_blocks = []
+    for g in m.groups_by_tier("P0", "P1", "P2"):
+        occ_rows = "".join(f"<tr><td>{e(o.asset_name)}</td><td>{badge(o.tier)}</td><td>{e(o.evidence)}</td><td>{e(_clip(o.location, 70))}</td></tr>"
+                           for o in g.occurrences[:15])
+        more = (f"<p class='muted'>showing 15 of {len(g.occurrences)} - full list in inventory.csv</p>" if len(g.occurrences) > 15 else "")
+        lim = f"<p class='muted small'>Caveats: {e('; '.join(g.limitations))}</p>" if g.limitations else ""
+        act_blocks.append(
+            f"<article class='group' id='g-{e(str(abs(hash(g.key)) % 10**8))}' data-tier='{e(g.tier)}' data-text=\"{e((g.title + ' ' + ' '.join(g.why)).lower())}\">"
+            f"<h3>{badge(g.tier)} {e(_clip(g.title, 110))}</h3>"
+            f"<p class='why'><b>Why:</b> {e(_clip(' '.join(g.why[:2]), 260))}</p>"
+            f"<p class='why'><b>Evidence:</b> {e(', '.join(f'{k} x{n}' for k, n in g.evidence_qualities.most_common()))}"
+            f" · <b>Owner:</b> {e(g.remediation_owner or '—')} · <b>Actionability:</b> {e(g.actionability)}</p>"
+            + (f"<p class='why'><b>Recommended:</b> {e(_clip(g.recommendation, 240))}</p>" if g.recommendation else "")
+            + lim
+            + f"<details><summary>Affected endpoints ({len(g.occurrences)})</summary>"
+            + f"<table><thead><tr><th scope='col'>Endpoint</th><th scope='col'>Tier</th><th scope='col'>Evidence</th><th scope='col'>Where</th></tr></thead>"
+            + f"<tbody>{occ_rows}</tbody></table>{more}</details></article>")
+    if not act_blocks:
+        act_blocks = ["<p class='muted'>No P0-P2 finding groups. This is not a statement that the estate is secure - check coverage gaps and planning items.</p>"]
+
+    p3 = m.groups_by_tier("P3")
+    p3_tbl = tbl(["What", "Endpoints", "Owner", "What would change the priority"],
+                 [[e(_clip(g.title, 80)), len(g.affected), e(g.remediation_owner or "—"),
+                   e("record the data's retention period and sensitivity (needs context)" if g.needs_context else _clip(g.recommendation or "verify usage", 90))]
+                  for g in p3[:80]]) if p3 else "<p class='muted'>No P3 groups.</p>"
+    p3_more = f"<p class='muted'>showing 80 of {len(p3)} - full list in inventory.csv</p>" if len(p3) > 80 else ""
+
+    p4 = m.groups_by_tier("P4")
+    p4_tbl = tbl(["Observed", "Endpoints", "Caveats"],
+                 [[e(_clip(g.title, 90)), len(g.affected), e("; ".join(g.limitations)) if g.limitations else "—"] for g in p4]) if p4 else "<p class='muted'>No positive observations.</p>"
+
+    cause_rows = "".join(f"<tr><td>{e(c['cause'])}</td><td>{c['count']}</td><td>{e(c['meaning'])}</td><td>{e(c['what_to_do'])}</td></tr>" for c in m.causes)
+    cause_lists = "".join(f"<li><b>{e(c['cause'])}</b> ({c['count']}): {e(_capped(c['assets'], 10, 'coverage.csv'))}</li>" for c in m.causes)
+    coverage_html = (f"<table><thead><tr><th scope='col'>Cause</th><th scope='col'>Endpoints</th><th scope='col'>Meaning</th><th scope='col'>What to do</th></tr></thead>"
+                     f"<tbody>{cause_rows}</tbody></table><ul>{cause_lists}</ul>") if m.causes \
+        else "<p class='muted'>Every asset in scope was fully assessed by the methods that apply to it (permanent blind spots still apply).</p>"
+
+    cdn = core.cdn_fronted(run)
+    cdn_html = ("<h3>CDN-fronted endpoints</h3>" + tbl(["Provider", "Endpoints", "Matched ranges"],
+                   [[e(r["provider"]), len(r["endpoints"]), e(_capped(r["matched_cidrs"], 4, "run.json"))] for r in cdn])
+                + "<p class='muted'>The TLS results for these endpoints describe the CDN edge, not the origin server behind it.</p>") if cdn else ""
+    cert_tbl = tbl(["Certificate", "Role", "Issuer", "Valid until", "Endpoints", "Tier", "Trust path", "Owner"],
+                   [[e(_clip(c.name, 44)), e(c.role), e(_clip(c.issuer_cn, 34)), e(c.valid_until), len(c.endpoints), badge(c.tier),
+                     e(c.trust_status), e(c.remediation_owner or "—")] for c in m.certs[:60]])
+    cert_more = f"<p class='muted'>showing 60 of {len(m.certs)} - full list in inventory.csv</p>" if len(m.certs) > 60 else ""
+
+    cls, bl = _readiness_blocks(run)
+    ready_html = tbl(["Class", "Assets"], [[e(k), v] for k, v in cls])
+    if bl:
+        ready_html += "<h3>Not-ready blockers</h3>" + tbl(["Blocker", "Assets", "Examples"],
+                                                          [[e(k), v, e(_capped(x, 3, "run.json"))] for k, v, x in bl])
+
+    M = core.roadmap(run)
+    road = "".join(f"<div class='group'><h3>Phase {p['phase']}: {e(p['name'])}</h3>"
+                   + (f"<p class='why'>{p['findings']} matching item(s); top items: " + e("; ".join(_clip(i['asset'] + ' - ' + i['why'], 90) for i in p["items"][:3])) + "</p>" if p["items"] else f"<p class='why'>empty in this run: nothing matched this phase yet</p>")
+                   + f"<p class='why small'>Dependencies: {e('; '.join(p['dependencies']))} · Verification: {e('; '.join(p['verification']))}</p></div>"
+                   for p in M["phases"])
+
+    blind = "".join(f"<li><b>{e(b['id'])}:</b> {e(b['description'])} - impact: {e(b['impact'])}</li>" for b in run.blind_spots)
+
+    by_asset: dict[str, list] = {}
+    for g in m.groups:
+        for oc in g.occurrences:
+            by_asset.setdefault(oc.asset_name, []).append((TIER_ORDER.get(g.tier, 9), g.tier, g.title))
+    byasset_items = "".join(f"<li data-text=\"{e((name + ' ' + ' '.join(t for _, _, t in items)).lower())}\"><b>{e(name)}</b>: "
+                            + "; ".join(f"{badge(t)} {e(_clip(ti, 60))}" for _, t, ti in sorted(items)[:8])
+                            + (" …" if len(items) > 8 else "") + "</li>"
+                            for name, items in sorted(by_asset.items()))
+
+    toc = "".join(f"<a href='#{i}'>{e(t)}</a>" for i, t in [
+        ("summary", "1 Summary"), ("action", "2 Action (P0-P2)"), ("planning", "3 Planning (P3)"), ("observations", "4 Observations"),
+        ("coverage", "5 Coverage"), ("thirdparty", "6 Third-party"), ("readiness", "7 Readiness"), ("roadmap", "8 Roadmap"),
+        ("appendixA", "A Method"), ("byasset", "B By asset")])
+
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{e(f'PQC readiness - {run.scope_name}')}</title><style>{_CSS}</style></head><body>
+<nav class="toc" aria-label="Table of contents">{toc}</nav>
+<h1>Post-Quantum Cryptography Readiness Report</h1>
+<header><p>Run <code>{e(run.run_id)}</code> · scope <code>{e(run.scope_name)}</code> · {e(run.started)} → {e(run.finished)} · {e(run.tool_version)} · KB {e(run.kb_version)} · reference timeline profile <b>{e(profile)}</b></p>
+<p class="muted small">Results depend on the scanning machine's DNS resolution and trust stores; a different vantage point can see different answers.</p>
+<div class="warn"><b>Read with care:</b> findings state what was observed, configured or declared. PQC-capable libraries, TLS 1.3 or AES-256 are not evidence of post-quantum security, and no asset is labelled ready or quantum-safe. Coverage gaps are part of the result.</div></header>
+<section id="summary"><h2>1. Summary</h2>
+<p>What was checked, what matters, and what was not checked. Counts are per asset type; a finding <i>group</i> is one distinct risk with its affected endpoints listed separately - occurrences are never counted as separate risks.</p>
+<div class="cards">{cards}</div>
+{tier_tbl}
+<h3>Fix first</h3>{fix_tbl}
+<h3>What this report cannot tell you</h3><ul>{cannot}</ul></section>
+<section id="action"><h2>2. Findings that need action (P0-P2)</h2>
+<div class="controls noprint"><input id="fq" type="search" placeholder="search groups" size="34" aria-label="Search finding groups">
+<span role="group" aria-label="Filter by tier">{"".join(f"<button class='chip' data-chip='{t}' aria-pressed='false'>{t}</button>" for t in ("P0", "P1", "P2"))}</span></div>
+{"".join(act_blocks)}</section>
+<section id="planning"><h2>3. Planning items (P3)</h2><p>One row per group, never per endpoint.</p>{p3_tbl}{p3_more}</section>
+<section id="observations"><h2>4. Observations (P4 - positive/informational)</h2>
+<p>Proof of what was checked. A hybrid key exchange does <b>not</b> make the certificate chain post-quantum - signatures are assessed separately.</p>{p4_tbl}</section>
+<section id="coverage"><h2>5. Coverage: what was not checked</h2>
+<p>Every endpoint that was not fully assessed appears here exactly once, grouped by cause. Raw error text is in coverage.csv; transient causes are worth a re-scan.</p>
+{coverage_html}<p>{e(_hndl_statement(m))}</p></section>
+<section id="thirdparty"><h2>6. Third-party dependencies</h2>
+<p>Facts owned by someone else: CDN edges and public CA certificates. One row per distinct fact; ownership changes the remediation plan, never the technical tier.</p>
+{cdn_html}<h3>Certificates presented by servers (one row per distinct certificate)</h3>{cert_tbl}{cert_more}</section>
+<section id="readiness"><h2>7. PQC readiness</h2>
+<p>One readiness class per top-level asset; not-ready reasons are grouped, not repeated per host. No asset is ever labelled ready: 'uses_pqc'/'hybrid' require observed use.</p>
+{ready_html}</section>
+<section id="roadmap"><h2>8. Migration roadmap</h2><p>{e(M['statement'])}</p>{road}</section>
+<section id="appendixA"><h2>Appendix A: method, limitations and definitions</h2>
+<p>This tool observes cryptography read-only (handshakes, files, manifests, exports); it changes nothing on any target. Evidence levels: confirmed_observed, confirmed_configured, inferred, heuristic (may be a false positive), declared (presence only). Weak evidence caps a finding at P3 pending verification.</p>
+<h3>Permanent blind spots</h3><ul>{blind}</ul>
+<h3>Tiers</h3><p><b>P0</b> critical classical weakness, externally exposed · <b>P1</b> high severity or HNDL-high key exchange · <b>P2</b> long-lived quantum-vulnerable trust anchors (confirmed trust, outliving the deprecation date) or medium external exposure · <b>P3</b> lower severity, needs-context, non-standard PQC, unresolved algorithms · <b>P4</b> informational/positive observations.</p>
+<h3>Other output files</h3><p>summary.md · report.md · inventory.csv (one row per occurrence) · coverage.csv · findings.sarif · cbom.cdx.json · findings.siem.jsonl · cmdb.csv · run.json</p></section>
+<section id="byasset"><h2>Appendix B: by asset</h2>
+<p>Each asset owner starts here: what affects this asset, in priority order.</p>
+<div class="controls noprint"><input id="bq" type="search" placeholder="search assets" size="34" aria-label="Search assets"></div>
+<ul id="byassetlist">{byasset_items}</ul></section>
+<footer>Generated by {e(TOOL_NAME + ' ' + __version__)}. Read-only assessment; no target was modified.</footer>
+<script>
+(function(){{
+  var q=document.getElementById('fq');if(q)q.addEventListener('input',function(){{
+    var t=q.value.toLowerCase();document.querySelectorAll('#action .group').forEach(function(g){{
+      g.style.display=(!t||g.getAttribute('data-text').indexOf(t)>=0)?'':'none';}});}}); 
+  var chips=document.querySelectorAll('.chip');chips.forEach(function(c){{c.addEventListener('click',function(){{
+    var on=c.getAttribute('aria-pressed')==='true';c.setAttribute('aria-pressed',on?'false':'true');
+    var want={{}};chips.forEach(function(x){{if(x.getAttribute('aria-pressed')==='true')want[x.getAttribute('data-chip')]=1;}});
+    document.querySelectorAll('#action .group').forEach(function(g){{
+      var ok=!Object.keys(want).length||want[g.getAttribute('data-tier')];g.style.display=ok?'':'none';}});}});}});
+  var bq=document.getElementById('bq');if(bq)bq.addEventListener('input',function(){{
+    var t=bq.value.toLowerCase();document.querySelectorAll('#byassetlist li').forEach(function(li){{
+      li.style.display=(!t||li.getAttribute('data-text').indexOf(t)>=0)?'':'none';}});}});
+}})();
+</script></body></html>"""
 def k8s_markdown(k: dict) -> str:
     o = [f"#### Cluster `{k['cluster']}` - overall: **{k['overall_status']}**\n", k["overall_statement"] + "\n"]
     idn = k["identity"]
@@ -100,37 +556,3 @@ def k8s_markdown(k: dict) -> str:
     return "\n".join(o) + "\n"
 
 
-HTML_TMPL = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title}</title>
-<style>body{{font:14px/1.45 system-ui,sans-serif;margin:1.5rem;color:#1b1f23}}h1,h2{{border-bottom:1px solid #d0d7de;padding-bottom:.3rem}}table{{border-collapse:collapse;width:100%;font-size:12.5px}}
-th,td{{border:1px solid #d0d7de;padding:3px 6px;text-align:left;vertical-align:top}}th{{background:#f6f8fa;position:sticky;top:0;cursor:pointer}}.warn{{background:#fff8c5;border:1px solid #d4a72c;padding:.6rem;margin:.6rem 0}}
-.P0,.P1{{background:#ffebe9}}.P2{{background:#fff1e5}}input,select{{margin:0 .5rem .5rem 0;padding:3px}}code{{background:#f6f8fa;padding:1px 4px}}pre{{white-space:pre-wrap;background:#f6f8fa;padding:.8rem;overflow:auto}}</style></head><body>
-<h1>{title}</h1><div class="warn"><b>Read with care:</b> findings state what was observed, configured or declared. PQC-capable libraries, TLS 1.3 or AES-256 are not evidence of post-quantum security, and no asset is labelled "ready". Coverage gaps are part of the result.</div>
-<p>Run <code>{run_id}</code> &middot; {started} &rarr; {finished} &middot; {tool} &middot; KB {kb}</p>
-<h2>Searchable inventory (Report A)</h2>
-<input id="q" placeholder="search asset / algorithm / location / title" size="44">
-<select id="fp"><option value="">priority: any</option>{prios}</select><select id="fs"><option value="">PQC state: any</option>{states}</select><select id="fu"><option value="">usage: any</option>{usages}</select><select id="fa"><option value="">asset status: any</option>{astat}</select>
-<span id="cnt"></span><div style="max-height:62vh;overflow:auto"><table id="inv"><thead><tr></tr></thead><tbody></tbody></table></div>
-<h2>Report</h2><pre>{md}</pre>
-<script id="data" type="application/json">{data}</script>
-<script>
-const rows=JSON.parse(document.getElementById('data').textContent);
-const cols=["priority","asset_name","asset_type","asset_status","algorithm","purpose","params","pqc_state","usage_state","classical_risk","quantum_risk","hndl","operational_exposure","migration_readiness","evidence_quality","confidence","location","title"];
-const th=document.querySelector('#inv thead tr');cols.forEach(c=>{{const e=document.createElement('th');e.textContent=c;e.onclick=()=>{{sortBy=c;asc=!asc;draw()}};th.appendChild(e)}});
-let sortBy=null,asc=true;const tb=document.querySelector('#inv tbody');
-function draw(){{const q=document.getElementById('q').value.toLowerCase(),fp=document.getElementById('fp').value,fs=document.getElementById('fs').value,fu=document.getElementById('fu').value,fa=document.getElementById('fa').value;
-let r=rows.filter(x=>(!fp||x.priority==fp)&&(!fs||x.pqc_state==fs)&&(!fu||x.usage_state==fu)&&(!fa||x.asset_status==fa)&&(!q||(x.asset_name+' '+x.algorithm+' '+x.location+' '+x.title+' '+x.params).toLowerCase().includes(q)));
-if(sortBy)r.sort((a,b)=>String(a[sortBy]).localeCompare(String(b[sortBy]))*(asc?1:-1));document.getElementById('cnt').textContent=r.length+' of '+rows.length+' findings';
-tb.textContent='';r.slice(0,3000).forEach(x=>{{const tr=document.createElement('tr');tr.className=x.priority;cols.forEach(c=>{{const td=document.createElement('td');td.textContent=x[c]==null?'':x[c];tr.appendChild(td)}});tb.appendChild(tr)}})}}
-['q','fp','fs','fu','fa'].forEach(i=>document.getElementById(i).addEventListener('input',draw));draw();
-</script></body></html>"""
-
-
-def html_report(run: RunResult, bundle: dict | None = None) -> str:
-    b = bundle or core.build_all(run)
-    inv = b["inventory"]
-    opts = lambda key: "".join(f'<option>{html.escape(str(v))}</option>' for v in sorted({r[key] for r in inv}))
-    slim = [{k: r[k] for k in ("priority", "asset_name", "asset_type", "asset_status", "algorithm", "purpose", "params", "pqc_state", "usage_state", "classical_risk", "quantum_risk", "hndl", "operational_exposure",
-                               "migration_readiness", "evidence_quality", "confidence", "location", "title", "limitations")} for r in inv]
-    data = json.dumps(slim).replace("</", "<\\/")
-    return HTML_TMPL.format(title=f"PQC readiness - {html.escape(run.scope_name)}", run_id=html.escape(run.run_id), started=run.started, finished=run.finished, tool=html.escape(run.tool_version), kb=html.escape(run.kb_version),
-                            prios=opts("priority"), states=opts("pqc_state"), usages=opts("usage_state"), astat=opts("asset_status"), md=html.escape(markdown(run, b, 60)), data=data)

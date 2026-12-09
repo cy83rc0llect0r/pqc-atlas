@@ -32,6 +32,7 @@ def _write_reports(run: RunResult, out: Path, formats: list[str]):
         w("k8s_clusters.json", json.dumps(bundle["coverage"]["kubernetes_clusters"], indent=1, default=str))
     if "md" in formats:
         w("report.md", render.markdown(run, bundle))
+        w("summary.md", render.summary_markdown(run, bundle))
     if "html" in formats:
         w("report.html", render.html_report(run, bundle))
     for k in ("inventory.csv", "coverage.csv", "sarif", "cbom", "siem", "cmdb"):
