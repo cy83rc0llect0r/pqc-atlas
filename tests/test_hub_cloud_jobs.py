@@ -1430,3 +1430,30 @@ def test_bulk_delete_runs_as_a_job_with_per_asset_progress(ws):
     assert job.progress is None, "progress is cleared when the run ends"
     assert ws.one("SELECT COUNT(*) n FROM assets WHERE name LIKE 'del%.example'")["n"] == 0
     assert revs[0] < revs[-1], "the revision moves across the delete: the Assets page sees the change (live)"
+
+
+def test_pdf_export_from_headless_browser(ws):
+    """report.pdf: the printable report rendered to PDF by a headless Chromium/Chrome on the host.
+    Skipped when no browser binary exists (the export then answers 501 with the Print->Save-as-PDF hint)."""
+    import shutil
+    if not any(shutil.which(b) for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "headless_shell")):
+        pytest.skip("no Chromium/Chrome binary on this machine")
+    from pqc_atlas.hub import server as SRV
+    from pqc_atlas.hub.vault import Vault
+    app = SRV.App(ws, Vault(ws), "TOK")
+    ct, pdf = app.export("report.pdf")
+    assert ct == "application/pdf" and pdf.startswith(b"%PDF") and len(pdf) > 1000
+
+
+def test_pdf_export_without_browser_binary_is_a_clear_501(ws, monkeypatch):
+    """No browser binary on the host: the export must fail with the honest 501 and the
+    Print -> Save as PDF hint, never a stack trace or an empty file."""
+    import shutil as _sh
+    from pqc_atlas.hub import server as SRV
+    from pqc_atlas.hub.vault import Vault
+    monkeypatch.setattr(_sh, "which", lambda b: None)
+    app = SRV.App(ws, Vault(ws), "TOK")
+    with pytest.raises(Exception) as ei:
+        app.export("report.pdf")
+    assert getattr(ei.value, "code", None) == 501
+    assert "Save as PDF" in str(ei.value)

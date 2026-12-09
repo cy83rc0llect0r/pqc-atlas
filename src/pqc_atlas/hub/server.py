@@ -206,6 +206,8 @@ class App:
 
     def export(self, name: str):
         run = S.current_run(self.ws, include_closed=False)
+        if name == "report.pdf":
+            return ("application/pdf", self._report_pdf())
         if name == "findings.csv":
             rows = [["finding_id", "asset", "asset_type", "priority", "track", "status", "owner", "team", "algorithm", "usage_state", "evidence_quality", "confidence", "title", "location", "first_seen", "last_seen", "limitations"]]
             for f in S.list_findings(self.ws, include_closed=True, limit=2000)["items"]:
@@ -223,6 +225,34 @@ class App:
             raise ApiError(404, "unknown export")
         ct, fn = table[name]
         return (ct, fn(run))
+
+    def _report_pdf(self) -> bytes:
+        """PDF export of the printable report, rendered by a headless Chromium/Chrome found on this
+        machine (no Python PDF dependency). The report's @media print stylesheet drives the layout:
+        clean summary, page-break-friendly sections, no interactive controls. When no browser binary
+        exists the caller gets a clear error pointing at the browser's own Print -> Save as PDF."""
+        import shutil
+        import subprocess
+        import tempfile
+        binary = next((shutil.which(b) for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "headless_shell") if shutil.which(b)), None)
+        if not binary:
+            raise ApiError(501, "PDF export needs a Chromium/Chrome binary on the server. "
+                                 "Open the printable report and use your browser's Print -> Save as PDF instead.")
+        html = PRINT.html_report(self.ws)
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "report.html"
+            out = Path(td) / "report.pdf"
+            src.write_text(html)
+            base = [binary, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                    f"--print-to-pdf={out}", "--virtual-time-budget=5000"]
+            for extra in (["--no-pdf-header-footer"], []):        # newer Chrome knows the flag; older ones reject it
+                try:
+                    subprocess.run(base + extra + [src.as_uri()], capture_output=True, timeout=60, check=True)
+                    if out.is_file() and out.read_bytes().startswith(b"%PDF"):
+                        return out.read_bytes()
+                except (subprocess.SubprocessError, OSError):
+                    continue
+        raise ApiError(500, "the browser binary could not produce the PDF; use Print -> Save as PDF on the printable report")
 
     # -- authentication (multi-user mode) -----------------------------------------------------------------
     AUTH_PUBLIC = {"state": True, "login": True, "bootstrap": True}     # reachable without a session
