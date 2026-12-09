@@ -275,7 +275,10 @@ def coverage_report(run: RunResult) -> dict:
     cov_by_method = Counter((c["method"], c["result"]) for c in run.coverage)
     failures = [c for c in run.coverage if c["result"] in ("failed", "timeout")]
     multi = Counter(len({m.split(".")[0] for m in a.discovered_by}) for a in run.assets.values())
-    no_findings = [{"asset": a.name, "type": a.type, "status": _status(run, a.id)} for a in run.assets.values() if a.type in ("host", "network_endpoint", "container_image", "repository") and not any(f.asset_id == a.id for f in run.findings.values())]
+    no_findings = [{"asset": a.name, "type": a.type, "status": _status(run, a.id)} for a in run.assets.values()
+                   if a.type in ("host", "network_endpoint", "container_image", "repository")
+                   and _status(run, a.id) == "assessed"                 # never list unreachable/failed assets here: they are coverage gaps, not "no findings"
+                   and not any(f.asset_id == a.id for f in run.findings.values())]
     clusters = [kubernetes_cluster_report(run, a) for a in run.assets.values() if a.type == "k8s_cluster"]
     return {
         "methodology": "docs/COVERAGE_METHODOLOGY.md. An asset is 'assessed' only if EVERY method required for its type succeeded. Anything else is reported as a gap.",

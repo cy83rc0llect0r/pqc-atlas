@@ -287,6 +287,17 @@ def assess(f: Finding, asset_ctx: dict, asset_exposure: str, exposure_basis: str
             and f.algorithm in ("MD5", "SHA-1", "MD4", "MD2")):
         lvl = "medium"
         reasons.append("used as a plain hash: collision weakness matters for signatures/integrity/password storage; security context not established")
+    if (f.category in ("certificate", "trust_store") and "signature" in f.purpose.split("|")
+            and "root_ca" in (f.attrs.get("trust_tags") or []) and f.attrs.get("self_signed")
+            and f.params.get("hash") and lvl in ("critical", "high")):
+        # A trust anchor's SELF-signature is not validated by relying parties (path validation starts AT the
+        # anchor), so a weak signature HASH on a self-signed root is hygiene, not an exploitable weakness.
+        # Only the signature-algorithm finding (it carries the hash param) is downgraded; a weak root KEY
+        # keeps its full level - clients DO use the root's public key to verify intermediates.
+        # Intermediates and leaves are path-validated and keep their full level.
+        lvl = "medium"
+        reasons.append("self-signature of a root trust anchor: relying parties do not verify a trust anchor's self-signature, "
+                       "so the weak signature is recorded as hygiene, not an exploitable weakness; replace the anchor on its own schedule")
     if f.attrs.get("protocol_version"):
         pv = f.attrs["protocol_version"]
         from .kb.data import PROTOCOLS
