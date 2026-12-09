@@ -88,6 +88,7 @@ def build_report_fixture(n_hosts: int = 300, n_unreachable: int = 90, n_ca_prese
         leaf = make_asset("certificate", f"00leaf{i:04x}|CN={hname}", parent_id=ep.id)
         add(leaf, "assessed")
         obs.append(_obs(leaf, "RSA-2048", "certificate", f"{loc}#cert0", role="signature", api="x509.signature",
+                        params={"hash": "SHA-256"},
                         attrs={"subject": f"CN={hname}", "issuer": CA_SUBJECT, "not_before": "2026-01-01T00:00:00Z",
                                "not_after": "2027-01-01T00:00:00Z", "validity_years": 1.0, "is_ca": False, "self_signed": False,
                                "serial": f"leaf{i:04x}", "trust_tags": [], "chain_position": 0, "chain_source": "ssl-module",
@@ -96,12 +97,15 @@ def build_report_fixture(n_hosts: int = 300, n_unreachable: int = 90, n_ca_prese
         if j < n_ca_presenters:
             ca = make_asset("certificate", f"{CA_SERIAL[:12]}|{CA_SUBJECT[:40]}", parent_id=ep.id)
             add(ca, "assessed")
+            ca_attrs = {"subject": CA_SUBJECT, "issuer": CA_ISSUER, "not_before": "2025-08-01T00:00:00Z",
+                        "not_after": "2040-08-01T00:00:00Z", "validity_years": 15.0, "is_ca": True, "self_signed": False,
+                        "serial": CA_SERIAL, "trust_tags": ["intermediate_ca"], "chain_position": 1,
+                        "chain_source": "ssl-module", "trust_status": "presented_unverified"}
+            ca_lims = ["certificate as presented by the server; trust-path validation not performed"]
             obs.append(_obs(ca, "RSA-2048", "certificate", f"{loc}#cert1", role="signature", api="x509.signature",
-                            attrs={"subject": CA_SUBJECT, "issuer": CA_ISSUER, "not_before": "2025-08-01T00:00:00Z",
-                                   "not_after": "2040-08-01T00:00:00Z", "validity_years": 15.0, "is_ca": True, "self_signed": False,
-                                   "serial": CA_SERIAL, "trust_tags": ["intermediate_ca"], "chain_position": 1,
-                                   "chain_source": "ssl-module", "trust_status": "presented_unverified"},
-                            limitations=["certificate as presented by the server; trust-path validation not performed"]))
+                            params={"hash": "SHA-256"}, attrs=ca_attrs, limitations=ca_lims))
+            obs.append(_obs(ca, "RSA-2048", "certificate", f"{loc}#cert1", role="signature", api="x509.subject_public_key",
+                            params={"key_bits": 2048}, attrs=ca_attrs, limitations=ca_lims))
         if j < n_legacy_tls:
             obs.append(_obs(ep, "TLSv1.0" if j % 2 == 0 else "TLSv1.1", "protocol", f"{loc}#v", kind="confirmed_observed",
                            usage="configured", attrs={"protocol_version": "TLSv1.0" if j % 2 == 0 else "TLSv1.1", "protocol": "tls"}, api="tls.version"))

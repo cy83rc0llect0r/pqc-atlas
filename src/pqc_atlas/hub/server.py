@@ -869,7 +869,8 @@ def make_handler(app: App, port_getter):
                     r = app.get(path, qs)
                     if isinstance(r, tuple):
                         fn = path.rsplit("/", 1)[-1]
-                        return self._send(200, r[1].encode(), r[0], {"Content-Disposition": f'attachment; filename="{fn}"'} if "report.html" not in fn else {})
+                        body = r[1] if isinstance(r[1], bytes) else r[1].encode()   # exports return str OR bytes (e.g. the rendered PDF)
+                        return self._send(200, body, r[0], {"Content-Disposition": f'attachment; filename="{fn}"'} if "report.html" not in fn else {})
                     return self._json(200, r)
                 # no global lock: writes serialise at the SQLite transaction level (WAL). Slow work runs in
                 # background jobs, so a request thread only ever does short DB work while holding nothing.

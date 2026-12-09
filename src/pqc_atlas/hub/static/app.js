@@ -923,7 +923,7 @@ async function reportsView() {
     G.map(([t, l]) => h("div", { class: "card" }, h("h2", {}, t), l.map(([f, n]) => h("div", { class: "step" }, h("div", {}, n), h("a", { href: "/api/export/" + f, download: f }, "Download"))))),
     h("div", { class: "card" }, h("h2", {}, "Plain-language reports"), listHolder),
     h("div", { class: "card" }, h("h2", {}, "Printable report"), h("p", { class: "muted" }, "Opens a complete HTML report. To get a PDF, use your browser's Print and choose Save as PDF."), h("a", { href: "/api/export/report.html", target: "_blank", rel: "noopener" }, h("button", {}, "Open report")), " ",
-    h("a", { href: "/api/export/report.pdf", download: "report.pdf" }, h("button", {}, "Download PDF")), h("p", { class: "help" }, "The PDF is rendered on the server by a headless browser; if the server has none, use Print and Save as PDF on the opened report."));
+    h("a", { href: "/api/export/report.pdf", download: "report.pdf" }, h("button", {}, "Download PDF")), h("p", { class: "help" }, "The PDF is rendered on the server by a headless browser; if the server has none, use Print and Save as PDF on the opened report.")));
   keepLive(() => guard(refresh));   // a report written by a running job appears here; open reports stay open
   await refresh();
 }

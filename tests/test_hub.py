@@ -512,3 +512,15 @@ def test_health_endpoint_and_allowed_hosts(app_server, monkeypatch):
     assert call(base, "/api/health", headers={"Host": "other.example.org"})[0] == 403
     monkeypatch.setenv("PQC_ATLAS_ALLOWED_HOSTS", "*.example.org")
     assert call(base, "/api/health", headers={"Host": "evil.example.org"})[0] == 403      # wildcards never pass
+
+
+def test_pdf_export_through_the_http_layer(app_server):
+    """Regression: the export handler assumed every export body is a STRING and called .encode() on it;
+    the PDF export returns BYTES, so the download 500'd with AttributeError through HTTP while direct
+    App.export() calls worked. This test goes through the real HTTP path."""
+    import shutil
+    if not any(shutil.which(b) for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "headless_shell")):
+        pytest.skip("no Chromium/Chrome binary on this machine")
+    base, port, _, _ = app_server
+    status, body = call(base, "/api/export/report.pdf")
+    assert status == 200 and body.startswith(b"%PDF"), (status, body[:80])

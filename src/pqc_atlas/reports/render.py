@@ -11,7 +11,7 @@ import json
 
 from .. import TOOL_NAME, __version__
 from ..run import RunResult
-from . import core
+from . import core, model
 from .model import TIER_ORDER, ReportModel, build_model
 
 # ------------------------------------------------------------------ text helpers
@@ -51,6 +51,27 @@ def _md_cell(v) -> str:
 
 
 # ------------------------------------------------------------------ shared model views
+
+
+def _example_occurrences(g, n: int = 5) -> list:
+    """The most distinct/severe occurrences: worst tier first, then one per DISTINCT endpoint
+    (and distinct certificate in aggregated groups) - never just the alphabetical first N."""
+    picked: list = []
+    seen: set = set()
+    for o in sorted(g.occurrences, key=lambda o: (TIER_ORDER.get(o.tier, 9), o.asset_name)):
+        k = (o.asset_name, o.detail) if o.detail else o.asset_name
+        if k in seen:
+            continue
+        seen.add(k)
+        picked.append(o)
+        if len(picked) >= n:
+            return picked
+    for o in g.occurrences:
+        if len(picked) >= n:
+            break
+        if o not in picked:
+            picked.append(o)
+    return picked
 
 
 def _tier_rows(m: ReportModel) -> list[list]:
@@ -149,24 +170,59 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
 
     # 2. Findings that need action
     w("## 2. Findings that need action (P0-P2)\n")
-    w("One block per DISTINCT finding group; the table under each lists the endpoints affected. "
-      "Full per-occurrence detail is in `inventory.csv` and `run.json`.\n")
+    w("One block per DISTINCT finding group; the table under each lists example endpoints (the most "
+      "severe/distinct ones - never just the alphabetical first). Full per-occurrence detail is in `inventory.csv` and `run.json`.\n")
     act = m.groups_by_tier("P0", "P1", "P2")
     if not act:
         w("_No P0-P2 finding groups. This is not a statement that the estate is secure - check the coverage gaps and planning items._\n")
-    for g in act:
+    actionable = [g for g in act if g.actionability.startswith("yes_")]
+    trackable = [g for g in act if not g.actionability.startswith("yes_")]
+
+    def _block(g: model.Group) -> None:
         w(f"### [{g.tier}] {g.display_title}\n")
+        if g.algorithms:
+            w(f"- **Algorithms:** {', '.join(g.algorithms)}")
+        if g.cert_names:
+            w(f"- **Certificates:** {_capped(g.cert_names, 5, 'the certificate table and inventory.csv')}")
         why = " ".join(g.why[:2]) if g.why else "see finding detail"
         w(f"- **Why:** {_clip(why, 220)}")
-        w(f"- **Evidence:** {', '.join(f'{k} x{n}' for k, n in g.evidence_qualities.most_common())}"
+        w(f"- **Evidence:** {', '.join(f'{k} on {n} endpoint(s)' for k, n in g.evidence_endpoints.most_common())}"
           + (f"; caveats: {'; '.join(g.limitations)}" if g.limitations else ""))
         if g.recommendation:
             w(f"- **Recommended:** {_clip(g.recommendation, 200)}")
         owner = g.remediation_owner or "—"
         w(f"- **Remediation owner:** {owner} · **actionability:** {g.actionability}")
-        w(_table(["Endpoint", "Tier", "Evidence", "Where"],
-                 [[o.asset_name, o.tier if o.tier != g.tier else "same", o.evidence, _clip(o.location, 60)] for o in g.occurrences[:15]]
-                 + ([["…", f"showing 15 of {len(g.occurrences)}", "", "full list in inventory.csv"]] if len(g.occurrences) > 15 else [])))
+        # adaptive occurrence table: uniform columns are dropped, never padded with 'same'
+        occs = _example_occurrences(g, 5)
+        uniform_tier = all(o.tier == g.tier for o in g.occurrences)
+        uniform_ev = len({o.evidence for o in g.occurrences}) <= 1
+        head = ["Certificate · endpoint"] if g.cert_names else ["Endpoint"]
+        if not uniform_tier:
+            head.append("Tier")
+        if not uniform_ev:
+            head.append("Evidence")
+        rows_ = []
+        for o in occs:
+            cell = f"{o.detail} · {o.asset_name}" if o.detail else o.asset_name
+            row = [cell]
+            if not uniform_tier:
+                row.append(o.tier)
+            if not uniform_ev:
+                row.append(o.evidence)
+            rows_.append(row)
+        if len(g.occurrences) > len(occs):
+            rows_.append(["…", *(["…"] * (len(head) - 2)), f"showing {len(occs)} of {len(g.occurrences)} - full list in inventory.csv"][-len(head):])
+        w(_table(head, rows_))
+
+    if actionable:
+        w("### Act now (actionable by you)\n")
+        for g in actionable:
+            _block(g)
+    if trackable:
+        w("### Track (not actionable by you)\n")
+        w("Public CA chains and vendor-managed items: the remediation belongs to the third party - track their migration plan.\n")
+        for g in trackable:
+            _block(g)
     w("")
 
     # 3. Planning items
@@ -212,28 +268,44 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
         w(k8s_markdown(k))
     w(f"\n{_hndl_statement(m)}\n")
 
-    # 6. Third-party dependencies
+    # 6. Third-party dependencies (CDN edges + CA certificates ONLY - the organisation's own leaf
+    # certificates have their own section)
     w("## 6. Third-party dependencies\n")
-    w("Facts owned by someone else: CDN edges and public CA certificates. One row per DISTINCT fact; "
-      "ownership changes the remediation plan, never the technical tier.\n")
+    w("Facts owned by someone else: CDN edges and public CA certificates (roots and intermediates). "
+      "One row per DISTINCT fact; ownership changes the remediation plan, never the technical tier.\n")
     cdn = core.cdn_fronted(run)
+    ca_certs = [c for c in m.certs if c.role in ("root", "intermediate")]
     if cdn:
         w("### CDN-fronted endpoints\n")
         w(_table(["Provider", "Endpoints", "Matched ranges"],
                  [[r["provider"], len(r["endpoints"]), _capped(r["matched_cidrs"], 4, "run.json")] for r in cdn]))
         w("The TLS results for these endpoints describe the CDN edge, not the origin server behind it.\n")
-    if m.certs:
-        w("### Certificates presented by servers (one row per distinct certificate)\n")
+    if ca_certs:
+        w("### CA certificates (one row per distinct certificate)\n")
         w(_table(["Certificate", "Role", "Issuer", "Valid until", "Endpoints", "Tier", "Trust path", "Owner"],
                  [[_clip(c.name, 40), c.role, _clip(c.issuer_cn, 30), c.valid_until, len(c.endpoints), c.tier, c.trust_status, c.remediation_owner or "—"]
-                  for c in m.certs[:40]]
-                 + ([["…", f"showing 40 of {len(m.certs)}", "", "", "", "", "", "full list in inventory.csv"]] if len(m.certs) > 40 else [])))
-    if not cdn and not m.certs:
-        w("_No CDN-fronted endpoints and no certificates observed._\n")
+                  for c in ca_certs[:40]]
+                 + ([["…", f"showing 40 of {len(ca_certs)}", "", "", "", "", "", "full list in inventory.csv"]] if len(ca_certs) > 40 else [])))
+    if not cdn and not ca_certs:
+        w("_No CDN-fronted endpoints and no CA certificates observed._\n")
     w("")
 
-    # 7. Readiness
-    w("## 7. PQC readiness\n")
+    # 7. Certificates you operate (the organisation's own leaf certificates)
+    leaf_certs = [c for c in m.certs if c.role == "leaf"]
+    w("## 7. Certificates you operate\n")
+    if leaf_certs:
+        w(f"The leaf certificates presented by your own endpoints ({len(leaf_certs)} distinct). You renew and "
+          "replace these; the issuing CA's own migration is covered in section 6.\n")
+        w(_table(["Certificate", "Issuer", "Valid until", "Endpoints", "Tier", "Trust path"],
+                 [[_clip(c.name, 44), _clip(c.issuer_cn, 30), c.valid_until, len(c.endpoints), c.tier, c.trust_status]
+                  for c in leaf_certs[:40]]
+                 + ([["…", f"showing 40 of {len(leaf_certs)}", "", "", "", "full list in inventory.csv"]] if len(leaf_certs) > 40 else [])))
+    else:
+        w("_No leaf certificates observed in this run._\n")
+    w("")
+
+    # 8. Readiness
+    w("## 8. PQC readiness\n")
     w("One readiness class per top-level asset; 'not_ready' reasons are grouped, not repeated per host. "
       "No asset is ever labelled ready: 'uses_pqc'/'hybrid' require OBSERVED use.\n")
     cls, bl = _readiness_blocks(run)
@@ -243,27 +315,30 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
         w(_table(["Blocker", "Assets", "Examples"], bl))
     w("")
 
-    # 8. Roadmap
-    w("## 8. Migration roadmap\n")
-    M = core.roadmap(run)
-    w(M["statement"] + "\n")
-    # map each roadmap item back to its group so phases count DISTINCT groups, not occurrences
-    f2g = {fid: g for g in m.groups for fid in g.finding_ids}
-    for p in M["phases"]:
-        gids = {id(f2g[i["finding_id"]]) for i in p["items"] if i.get("finding_id") in f2g}
-        eps = {i["asset"] for i in p["items"]}
+    # 8. Roadmap - rendered from the SAME groups as every other section (counts can never disagree)
+    w("## 9. Migration roadmap\n")
+    w("A sequenced plan for humans; the scanner performs NO automatic changes (read-only). Phases are ordered by "
+      "dependency and exposure, not by calendar dates; quantum timelines are not asserted.\n")
+    for p in model.roadmap_phases(m):
+        gs = p["groups"]
+        eps = {o.asset_name for g in gs for o in g.occurrences}
         w(f"### Phase {p['phase']}: {p['name']}\n")
-        if p["items"]:
-            w(f"- {len(gids) or p['findings']} distinct group(s) across {len(eps)} asset(s); showing top {min(3, len(p['items']))} of {p['findings']} - full list in `run.json`")
-            for i in p["items"][:3]:
-                w(f"  - {_clip(i['asset'], 50)}: {_clip(i['why'], 100)}")
-        elif p["findings"]:
-            w(f"- {p['findings']} matching item(s); nothing to show in the top list")
+        if gs:
+            w(f"- **{len(gs)} group(s) across {len(eps)} endpoint(s)**; showing top {min(3, len(gs))} - full list in sections 2-4 and `inventory.csv`")
+            for g in gs[:3]:
+                w(f"  - [{g.tier}] {g.display_title} - {len(g.affected)} endpoint(s)")
+        elif p.get("causes") is not None:
+            if p["causes"]:
+                w(f"- **{len(p['causes'])} cause(s) of not-reached endpoints** (see section 5): "
+                  + "; ".join(f"{c['cause']} ({c['count']})" for c in p["causes"][:4]))
+            else:
+                w(f"- empty in this run: {p.get('empty_why') or 'nothing matched this phase'}")
         else:
-            w(f"- empty in this run: nothing matched this phase yet")
-        w(f"- Dependencies: {'; '.join(p['dependencies'])}")
-        w(f"- Verification: {'; '.join(p['verification'])}\n")
-    w("**Never:** " + "; ".join(M["never"]) + "\n")
+            w(f"- empty in this run: {p.get('empty_why') or 'nothing matched this phase yet'}")
+        w(f"- Dependencies: {'; '.join(p['deps'])}")
+        w(f"- Verification: {'; '.join(p['verify'])}\n")
+    w("**Never:** replace all classical cryptography with PQC (symmetric/hash primitives with adequate margins need no PQC replacement); "
+      "treat TLS 1.3, AES-256 or PQC-capable libraries as evidence of PQ security.\n")
 
     # Appendix A
     w("## Appendix A: method, limitations and definitions\n")
@@ -407,23 +482,50 @@ def html_report(run: RunResult, bundle: dict | None = None, interactive: bool = 
                    for i, g in enumerate(ff)]) if ff else "<p class='muted'>No P0-P2 finding groups in this run.</p>"
     cannot = "".join(f"<li>{e(b)}</li>" for b in _cannot_tell(m))
 
-    act_blocks = []
-    for g in m.groups_by_tier("P0", "P1", "P2"):
-        occ_rows = "".join(f"<tr><td>{e(o.asset_name)}</td><td>{badge(o.tier)}</td><td>{e(o.evidence)}</td><td>{e(_clip(o.location, 70))}</td></tr>"
-                           for o in g.occurrences[:15])
-        more = (f"<p class='muted'>showing 15 of {len(g.occurrences)} - full list in inventory.csv</p>" if len(g.occurrences) > 15 else "")
+    def _h_block(g) -> str:
+        occs = _example_occurrences(g, 15)
+        uniform_tier = all(o.tier == g.tier for o in g.occurrences)
+        uniform_ev = len({o.evidence for o in g.occurrences}) <= 1
+        head = ["Certificate · endpoint"] if g.cert_names else ["Endpoint"]
+        if not uniform_tier:
+            head.append("Tier")
+        if not uniform_ev:
+            head.append("Evidence")
+        rows_html = ""
+        for o in occs:
+            cell = f"{o.detail} · {o.asset_name}" if o.detail else o.asset_name
+            rows_html += f"<tr><td>{e(cell)}</td>"
+            if not uniform_tier:
+                rows_html += f"<td>{badge(o.tier)}</td>"
+            if not uniform_ev:
+                rows_html += f"<td>{e(o.evidence)}</td>"
+            rows_html += "</tr>"
+        more = (f"<p class='muted'>showing {len(occs)} of {len(g.occurrences)} - full list in inventory.csv</p>" if len(g.occurrences) > len(occs) else "")
         lim = f"<p class='muted small'>Caveats: {e('; '.join(g.limitations))}</p>" if g.limitations else ""
-        act_blocks.append(
+        return (
             f"<article class='group' id='g-{e(str(abs(hash(g.key)) % 10**8))}' data-tier='{e(g.tier)}' data-text=\"{e((g.display_title + ' ' + ' '.join(g.why)).lower())}\">"
             f"<h3>{badge(g.tier)} {e(_clip(g.display_title, 110))}</h3>"
-            f"<p class='why'><b>Why:</b> {e(_clip(' '.join(g.why[:2]), 260))}</p>"
-            f"<p class='why'><b>Evidence:</b> {e(', '.join(f'{k} x{n}' for k, n in g.evidence_qualities.most_common()))}"
+            + (f"<p class='why'><b>Algorithms:</b> {e(', '.join(g.algorithms))}</p>" if g.algorithms else "")
+            + (f"<p class='why'><b>Certificates:</b> {e(_capped(g.cert_names, 5, 'the certificate table and inventory.csv'))}</p>" if g.cert_names else "")
+            + f"<p class='why'><b>Why:</b> {e(_clip(' '.join(g.why[:2]), 260))}</p>"
+            f"<p class='why'><b>Evidence:</b> {e(', '.join(f'{k} on {n} endpoint(s)' for k, n in g.evidence_endpoints.most_common()))}"
             f" · <b>Owner:</b> {e(g.remediation_owner or '—')} · <b>Actionability:</b> {e(g.actionability)}</p>"
             + (f"<p class='why'><b>Recommended:</b> {e(_clip(g.recommendation, 240))}</p>" if g.recommendation else "")
             + lim
             + f"<details><summary>Affected endpoints ({len(g.occurrences)})</summary>"
-            + f"<table><thead><tr><th scope='col'>Endpoint</th><th scope='col'>Tier</th><th scope='col'>Evidence</th><th scope='col'>Where</th></tr></thead>"
-            + f"<tbody>{occ_rows}</tbody></table>{more}</details></article>")
+            + "<table><thead><tr>" + "".join(f"<th scope='col'>{e(h)}</th>" for h in head) + "</tr></thead>"
+            + f"<tbody>{rows_html}</tbody></table>{more}</details></article>")
+
+    act = m.groups_by_tier("P0", "P1", "P2")
+    act_blocks = []
+    actionable = [g for g in act if g.actionability.startswith("yes_")]
+    trackable = [g for g in act if not g.actionability.startswith("yes_")]
+    if actionable:
+        act_blocks.append("<h3>Act now (actionable by you)</h3>")
+        act_blocks += [_h_block(g) for g in actionable]
+    if trackable:
+        act_blocks.append("<h3>Track (not actionable by you)</h3><p class='muted'>Public CA chains and vendor-managed items: the remediation belongs to the third party - track their migration plan.</p>")
+        act_blocks += [_h_block(g) for g in trackable]
     if not act_blocks:
         act_blocks = ["<p class='muted'>No P0-P2 finding groups. This is not a statement that the estate is secure - check coverage gaps and planning items.</p>"]
 
@@ -448,10 +550,18 @@ def html_report(run: RunResult, bundle: dict | None = None, interactive: bool = 
     cdn_html = ("<h3>CDN-fronted endpoints</h3>" + tbl(["Provider", "Endpoints", "Matched ranges"],
                    [[e(r["provider"]), len(r["endpoints"]), e(_capped(r["matched_cidrs"], 4, "run.json"))] for r in cdn])
                 + "<p class='muted'>The TLS results for these endpoints describe the CDN edge, not the origin server behind it.</p>") if cdn else ""
+    ca_certs = [c for c in m.certs if c.role in ("root", "intermediate")]
+    leaf_certs_h = [c for c in m.certs if c.role == "leaf"]
     cert_tbl = tbl(["Certificate", "Role", "Issuer", "Valid until", "Endpoints", "Tier", "Trust path", "Owner"],
                    [[e(_clip(c.name, 44)), e(c.role), e(_clip(c.issuer_cn, 34)), e(c.valid_until), len(c.endpoints), badge(c.tier),
-                     e(c.trust_status), e(c.remediation_owner or "—")] for c in m.certs[:60]])
-    cert_more = f"<p class='muted'>showing 60 of {len(m.certs)} - full list in inventory.csv</p>" if len(m.certs) > 60 else ""
+                     e(c.trust_status), e(c.remediation_owner or "—")] for c in ca_certs[:60]])
+    cert_more = f"<p class='muted'>showing 60 of {len(ca_certs)} - full list in inventory.csv</p>" if len(ca_certs) > 60 else ""
+    yourcerts_html = (f"<p>The leaf certificates presented by your own endpoints ({len(leaf_certs_h)} distinct). You renew and replace these; the issuing CA's own migration is covered in section 6.</p>"
+                      + tbl(["Certificate", "Issuer", "Valid until", "Endpoints", "Tier", "Trust path"],
+                            [[e(_clip(c.name, 44)), e(_clip(c.issuer_cn, 34)), e(c.valid_until), len(c.endpoints), badge(c.tier), e(c.trust_status)]
+                             for c in leaf_certs_h[:60]])
+                      + (f"<p class='muted'>showing 60 of {len(leaf_certs_h)} - full list in inventory.csv</p>" if len(leaf_certs_h) > 60 else "")) \
+        if leaf_certs_h else "<p class='muted'>No leaf certificates observed in this run.</p>"
 
     cls, bl = _readiness_blocks(run)
     ready_html = tbl(["Class", "Assets"], [[e(k), v] for k, v in cls])
@@ -459,11 +569,20 @@ def html_report(run: RunResult, bundle: dict | None = None, interactive: bool = 
         ready_html += "<h3>Not-ready blockers</h3>" + tbl(["Blocker", "Assets", "Examples"],
                                                           [[e(k), v, e(_capped(x, 3, "run.json"))] for k, v, x in bl])
 
-    M = core.roadmap(run)
-    road = "".join(f"<div class='group'><h3>Phase {p['phase']}: {e(p['name'])}</h3>"
-                   + (f"<p class='why'>{p['findings']} matching item(s); top items: " + e("; ".join(_clip(i['asset'] + ' - ' + i['why'], 90) for i in p["items"][:3])) + "</p>" if p["items"] else f"<p class='why'>empty in this run: nothing matched this phase yet</p>")
-                   + f"<p class='why small'>Dependencies: {e('; '.join(p['dependencies']))} · Verification: {e('; '.join(p['verification']))}</p></div>"
-                   for p in M["phases"])
+    road_parts = []
+    for p in model.roadmap_phases(m):
+        gs = p["groups"]
+        eps_n = len({o.asset_name for g in gs for o in g.occurrences})
+        if gs:
+            top = "; ".join(f"[{g.tier}] {g.display_title} ({len(g.affected)} ep)" for g in gs[:3])
+            body = f"<p class='why'><b>{len(gs)} group(s) across {eps_n} endpoint(s)</b>; top: {e(top)}</p>"
+        else:
+            causes = p.get("causes") or []
+            why = p.get("empty_why") or ("; ".join(f"{c['cause']} ({c['count']})" for c in causes[:4]) if causes else "nothing matched this phase yet")
+            body = f"<p class='why'>empty in this run: {e(why)}</p>"
+        road_parts.append(f"<div class='group'><h3>Phase {p['phase']}: {e(p['name'])}</h3>{body}"
+                          f"<p class='why small'>Dependencies: {e('; '.join(p['deps']))} · Verification: {e('; '.join(p['verify']))}</p></div>")
+    road = "".join(road_parts)
 
     blind = "".join(f"<li><b>{e(b['id'])}:</b> {e(b['description'])} - impact: {e(b['impact'])}</li>" for b in run.blind_spots)
 
@@ -494,8 +613,8 @@ def html_report(run: RunResult, bundle: dict | None = None, interactive: bool = 
               "})();\n</script>")
     toc = "".join(f"<a href='#{i}'>{e(t)}</a>" for i, t in [
         ("summary", "1 Summary"), ("action", "2 Action (P0-P2)"), ("planning", "3 Planning (P3)"), ("observations", "4 Observations"),
-        ("coverage", "5 Coverage"), ("thirdparty", "6 Third-party"), ("readiness", "7 Readiness"), ("roadmap", "8 Roadmap"),
-        ("appendixA", "A Method"), ("byasset", "B By asset")])
+        ("coverage", "5 Coverage"), ("thirdparty", "6 Third-party"), ("yourcerts", "7 Your certificates"), ("readiness", "8 Readiness"),
+        ("roadmap", "9 Roadmap"), ("appendixA", "A Method"), ("byasset", "B By asset")])
 
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{e(f'PQC readiness - {run.scope_name}')}</title><style>{_CSS}</style></head><body>
@@ -520,12 +639,13 @@ def html_report(run: RunResult, bundle: dict | None = None, interactive: bool = 
 <p>Every endpoint that was not fully assessed appears here exactly once, grouped by cause. Raw error text is in coverage.csv; transient causes are worth a re-scan.</p>
 {coverage_html}<p>{e(_hndl_statement(m))}</p></section>
 <section id="thirdparty"><h2>6. Third-party dependencies</h2>
-<p>Facts owned by someone else: CDN edges and public CA certificates. One row per distinct fact; ownership changes the remediation plan, never the technical tier.</p>
-{cdn_html}<h3>Certificates presented by servers (one row per distinct certificate)</h3>{cert_tbl}{cert_more}</section>
-<section id="readiness"><h2>7. PQC readiness</h2>
+<p>Facts owned by someone else: CDN edges and public CA certificates (roots and intermediates). One row per distinct fact; ownership changes the remediation plan, never the technical tier.</p>
+{cdn_html}<h3>CA certificates (one row per distinct certificate)</h3>{cert_tbl}{cert_more}</section>
+<section id="yourcerts"><h2>7. Certificates you operate</h2>{yourcerts_html}</section>
+<section id="readiness"><h2>8. PQC readiness</h2>
 <p>One readiness class per top-level asset; not-ready reasons are grouped, not repeated per host. No asset is ever labelled ready: 'uses_pqc'/'hybrid' require observed use.</p>
 {ready_html}</section>
-<section id="roadmap"><h2>8. Migration roadmap</h2><p>{e(M['statement'])}</p>{road}</section>
+<section id="roadmap"><h2>9. Migration roadmap</h2><p>A sequenced plan for humans; the scanner performs NO automatic changes (read-only). Phases are ordered by dependency and exposure, not by calendar dates; quantum timelines are not asserted.</p>{road}</section>
 <section id="appendixA"><h2>Appendix A: method, limitations and definitions</h2>
 <p>This tool observes cryptography read-only (handshakes, files, manifests, exports); it changes nothing on any target. Evidence levels: confirmed_observed, confirmed_configured, inferred, heuristic (may be a false positive), declared (presence only). Weak evidence caps a finding at P3 pending verification.</p>
 <h3>Permanent blind spots</h3><ul>{blind}</ul>

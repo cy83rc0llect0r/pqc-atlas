@@ -1,5 +1,5 @@
 """Printable report: the redesigned report.html in script-free mode (the hub's CSP blocks inline
-scripts), plus the latest plain-language (LLM) report injected after the header. Print to PDF from the browser."""
+scripts). LLM-written summaries are not part of the report files. Print to PDF from the browser."""
 from __future__ import annotations
 
 import html
@@ -7,7 +7,6 @@ import re
 from collections import Counter
 
 from ..reports import render
-from . import llm as LLM
 from . import service as S
 
 E = html.escape
@@ -67,15 +66,7 @@ def md_html(text: str) -> str:
 def html_report(ws, title: str = "Cryptography readiness report") -> str:
     """The hub's printable report: the redesigned report.html (reports/render.py) in STATIC mode -
     no inline scripts, because the hub serves pages under a CSP that blocks them; collapsible lists
-    are native <details> and the print stylesheet works either way. The latest plain-language
-    (LLM) report, if one exists, is injected after the header: it rewrites the findings, it is not
-    an assessment."""
+    are native <details> and the print stylesheet works either way. LLM-written summaries are NOT
+    included in the report files: they stay a separate, clearly-labelled view in the hub."""
     run = S.current_run(ws, include_closed=False)
-    html = render.html_report(run, interactive=False)
-    reps = LLM.reports(ws)
-    if reps:
-        llm = ('<section id="plainlanguage"><h2>Plain-language summary</h2>'
-               f'<p class="note">Written by {E(reps[0]["model"])} on {E(reps[0]["generated"][:10])}. It rewrites the findings below; it is not an assessment.</p>'
-               + md_html(reps[0]["text"]) + "</section>")
-        html = html.replace("</header>", "</header>" + llm, 1)
-    return html
+    return render.html_report(run, interactive=False)

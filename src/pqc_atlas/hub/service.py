@@ -226,6 +226,11 @@ def current_run(ws: Workspace, include_closed: bool = False) -> RunResult:
             r.findings[row["id"]] = f
     r.coverage = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records")]
     r.blind_spots = PLATFORM_BLIND_SPOTS
+    # Re-assess with the CURRENT rules: findings may have been ingested by an older version of the
+    # prioritisation policy, and every report/export must reflect the rules in force NOW, not the
+    # rules at scan time. Assessment is pure computation over stored evidence - nothing is invented.
+    from .. import pipeline
+    pipeline.finalize_findings(r.findings, r.assets)
     return r
 
 

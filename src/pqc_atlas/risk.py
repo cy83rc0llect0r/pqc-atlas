@@ -242,7 +242,7 @@ def _signature_trust(f: Finding, s: Settings) -> tuple[bool, list[str], str]:
     return long_lived and beyond and confirmed, reasons, owner
 
 
-def _actionability(f: Finding, owner: str) -> str:
+def _actionability(f: Finding, owner: str, track: str = "") -> str:
     """Who can act and how - separate from the tier; the tier NEVER changes because of it.
     yes_config_change        - enable/upgrade a hybrid group or library on this server (config or library upgrade)
     yes_replace_or_reissue    - own PKI, own code signing, own firmware, own SSH host keys: reissue/replace
@@ -252,6 +252,10 @@ def _actionability(f: Finding, owner: str) -> str:
     unknown                  - not determined. No claim is made about whether public CAs can issue
                               post-quantum certificates (not verified from a primary source)."""
     if f.quantum_class != "shor_vulnerable":
+        # a CLASSICAL weakness (deprecated protocol, broken cipher) is fixed by a configuration change
+        # on that server - it is actionable even though it is not a PQC-migration item
+        if track == "classical_hygiene" and f.classical_risk.level in ("high", "critical"):
+            return "yes_config_change"
         return "unknown"
     purposes = f.purpose.split("|")
     if any(p in ("key_establishment", "encryption") for p in purposes):
@@ -592,7 +596,7 @@ def _priority(f: Finding) -> dict:
         return {"tier": "P4", "track": "informational", "reasons": reasons, "actionability": "unknown"}
     tier, track = min(cand, key=lambda x: TIERS.index(x[0]))
     reasons = qreasons if track == "quantum_migration" else [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"] + (["externally exposed"] if ext else [])
-    out = {"tier": tier, "track": track, "reasons": reasons, "actionability": _actionability(f, f.attrs.get("remediation_owner") or _remediation_owner(f))}
+    out = {"tier": tier, "track": track, "reasons": reasons, "actionability": _actionability(f, f.attrs.get("remediation_owner") or _remediation_owner(f), track)}
     if track == "quantum_migration" and f.hndl.level == "unknown" and f.quantum_class == "shor_vulnerable" \
             and any(p in ("key_establishment", "encryption") for p in f.purpose.split("|")) and "signature" not in f.purpose.split("|"):
         out["needs_context"] = True

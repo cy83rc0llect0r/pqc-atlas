@@ -66,14 +66,17 @@ def _cn_of(dn: str) -> str:
     return m.group(1).strip() if m else (dn or "")
 
 
+def _org_of(dn: str) -> str:
+    m = re.search(r"O\s*=\s*([^,]+)", dn or "")
+    return m.group(1).strip() if m else ""
+
+
 def _norm_title(title: str) -> str:
-    """Strip per-asset suffixes and parenthetical detail so the same fact gets the same title:
-    'Certificate signature algorithm (RSA/SHA-256) for CN=host' -> 'Certificate signature algorithm';
-    'Cipher suites AES-256-GCM: bulk cipher AES (2 suites...)' -> 'Cipher suites AES-256-GCM: bulk cipher AES';
-    'SSH host-key algorithm advertised: rsa-sha2-256' -> 'SSH host-key algorithm advertised'
-    (the stripped value is kept in Group.values, never lost)."""
+    """Strip per-asset suffixes and parenthetical detail so the same fact gets the same title.
+    The trailing-parenthetical strip handles NESTED parens - real titles contain 'suite(s): ...'
+    and a naive [^)]* stops at the ')' inside 'suite(s)' and fails to strip anything."""
     t = re.sub(r"\s*for\s+CN=.*$", "", title or "")
-    t = re.sub(r"\s*\([^)]*\)\s*$", "", t).strip()
+    t = re.sub(r"\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*$", "", t).strip()
     return t
 
 
@@ -99,6 +102,7 @@ class Occurrence:
     tier: str
     evidence: str
     methods: list[str] = field(default_factory=list)
+    detail: str = ""       # extra context (e.g. the certificate name inside an aggregated leaf group)
 
 
 @dataclass
@@ -116,10 +120,17 @@ class Group:
     actionability: str
     needs_context: bool
     evidence_qualities: Counter = field(default_factory=Counter)
+    evidence_endpoints: Counter = field(default_factory=Counter)   # evidence level -> DISTINCT ENDPOINT count (never findings)
     limitations: list[str] = field(default_factory=list)
     occurrences: list[Occurrence] = field(default_factory=list)
     finding_ids: set = field(default_factory=set)   # every finding that rolled into this group - nothing is lost
     values: list[str] = field(default_factory=list)  # stripped ': value' variants (e.g. advertised algorithms), kept visible
+    algorithms: list[str] = field(default_factory=list)  # certificate groups: the merged findings' algorithm labels
+    hndl: str = "unknown"                          # worst occurrence's HNDL level (roadmap phases)
+    readiness: str = ""                            # worst occurrence's migration readiness (roadmap phases)
+    unresolved: bool = False                       # unknown algorithm (roadmap phase 5)
+    cert_count: int = 0                            # aggregated leaf groups: number of DISTINCT certificates
+    cert_names: list[str] = field(default_factory=list)   # aggregated leaf groups: readable certificate names (capped)
 
     @property
     def affected(self) -> list[str]:
@@ -156,17 +167,38 @@ def _cert_role(f) -> str:
     return "root" if "root_ca" in tags else "intermediate" if "intermediate_ca" in tags else "leaf"
 
 
+def _algo_family(f) -> str:
+    """Algorithm FAMILY for leaf aggregation: the signature and public-key findings of one
+    certificate are aspects of the same family (RSA sig + RSA key = one 'RSA' group)."""
+    a = f.algorithm
+    return {"EC-KEYTYPE": "EC", "ECDSA": "EC"}.get(a, a)
+
+
 def _fact_key(f, a) -> tuple:
-    """Deterministic identity of the underlying fact. Certificate findings group by what determines
-    the ACTION (algorithm, role, trust status, signature hash/key size) - so the same intermediate CA
-    presented by 40 endpoints is ONE group, and 210 leaf certificates with the same signature scheme
-    are ONE planning row. Per-certificate identity (serial, full DN) lives in the certificate TABLE
-    and the exports, never lost. Severity-relevant parameters stay in the key, so a SHA-1-signed
-    certificate never hides inside a SHA-256 group."""
-    if f.category in ("certificate", "trust_store"):
-        param = str(f.params.get("hash") or f.params.get("key_bits") or f.params.get("curve") or "")
-        return ("cert", f.algorithm, f.purpose.split("|")[0], _cert_role(f), str(f.attrs.get("trust_status") or "not_checked"), param)
+    """Deterministic identity of the underlying fact. CA certificates (root/intermediate) group
+    PER CERTIFICATE (serial + subject): one group = exactly one certificate, merging its signature
+    and public-key findings, so titles, reasons (validity) and tiers always match that certificate.
+    LEAF certificates - the organisation's own, dozens with the same scheme and the same action -
+    aggregate into ONE group per (algorithm family, tier) - signature and public-key findings of
+    the same certificates merge - with the certificate count in the title and per-certificate
+    detail kept in the certificate table and the CSV. Everything else groups by
+    category+algorithm+purpose+normalized title."""
+    if f.category in ("certificate", "trust_store") and (f.attrs.get("serial") or f.attrs.get("subject")):
+        if _cert_role(f) == "leaf":
+            return ("certleaf", _algo_family(f), (f.priority or {}).get("tier", "P4"))
+        return ("cert", str(f.attrs.get("serial") or ""), str(f.attrs.get("subject") or ""))
     return ("finding", f.category, f.algorithm, f.purpose.split("|")[0], _base_title(f.title))
+
+
+def _algo_label(f) -> str:
+    """Short per-finding algorithm label for certificate groups: 'signature RSA/SHA-256' or 'public key RSA 2048'."""
+    if f.params.get("hash"):
+        return f"signature {f.algorithm}/{f.params['hash']}"
+    if f.params.get("key_bits") or f.params.get("curve"):
+        bits = f" {f.params['key_bits']}" if f.params.get("key_bits") else ""
+        curve = f" {f.params['curve']}" if f.params.get("curve") else ""
+        return f"public key {f.algorithm}{bits}{curve}"
+    return f"{'signature' if 'signature' in f.purpose.split('|') else 'public key'} {f.algorithm}"
 
 
 def _first_or(lst, default=""):
@@ -180,6 +212,8 @@ def build_groups(run: RunResult) -> list[Group]:
     rows = {r["finding_id"]: r for r in core.inventory_rows(run)}
     groups: dict[tuple, Group] = {}
     per_asset: dict[tuple, dict[str, Occurrence]] = {}
+    ev_endpoints: dict[tuple, dict[str, set]] = {}      # key -> endpoint name -> evidence levels seen there
+    leaf_certs: dict[tuple, set] = {}                   # aggregated leaf key -> distinct (serial, subject)
     for f in run.findings.values():
         r = rows.get(f.id)
         if r is None:
@@ -191,7 +225,13 @@ def build_groups(run: RunResult) -> list[Group]:
             recs = f.recommendations or []
             title = _base_title(f.title) or f.title
             if key[0] == "cert":
-                title = f"{title} - {key[3]} certificate"
+                # one group = exactly ONE certificate: readable name (CN, else organisation), never a raw DN slice
+                subject = key[2]
+                readable = _cn_of(subject) or _org_of(subject) or key[1][:12]
+                title = f"Certificate {readable} - {_cert_role(f)} CA"
+            elif key[0] == "certleaf":
+                # aggregated: the certificate count is appended after the loop
+                title = f"Leaf certificates - {key[1]}"   # key[1] = algorithm family; the count is appended after the loop
             g = groups[key] = Group(key=key, tier=(f.priority or {}).get("tier", "P4"),
                                     title=title, track=(f.priority or {}).get("track", ""),
                                     algorithm=f.algorithm, purpose=f.purpose, category=f.category,
@@ -199,13 +239,23 @@ def build_groups(run: RunResult) -> list[Group]:
                                     recommendation=_first_or([x.get("action") for x in recs]),
                                     remediation_owner=str(f.attrs.get("remediation_owner") or ""),
                                     actionability=(f.priority or {}).get("actionability", "unknown"),
-                                    needs_context=bool((f.priority or {}).get("needs_context")))
+                                    needs_context=bool((f.priority or {}).get("needs_context")),
+                                    hndl=f.hndl.level, readiness=f.migration_readiness.level,
+                                    unresolved=(f.algorithm == "UNKNOWN" or f.status == "unresolved"))
+            if key[0] in ("cert", "certleaf"):
+                g.algorithms.append(_algo_label(f))
         else:
             if TIER_ORDER.get((f.priority or {}).get("tier", "P4"), 9) < TIER_ORDER.get(g.tier, 9):
                 # a worse occurrence becomes the group's face: tier, reasons and recommendation follow it
                 g.tier = (f.priority or {}).get("tier", g.tier)
                 g.why = list((f.priority or {}).get("reasons") or g.why)
                 g.recommendation = _first_or([x.get("action") for x in (f.recommendations or [])], g.recommendation)
+                g.hndl, g.readiness = f.hndl.level, f.migration_readiness.level
+                g.unresolved = g.unresolved or (f.algorithm == "UNKNOWN" or f.status == "unresolved")
+            if key[0] in ("cert", "certleaf"):
+                lbl = _algo_label(f)
+                if lbl not in g.algorithms:
+                    g.algorithms.append(lbl)
         g.evidence_qualities[f.evidence_quality] += 1
         g.finding_ids.add(f.id)
         v = _title_value(f.title)
@@ -214,19 +264,28 @@ def build_groups(run: RunResult) -> list[Group]:
         for lim in sorted({l for e in f.evidence for l in e.limitations}):
             if lim not in g.limitations:
                 g.limitations.append(lim)
+        # evidence counted per DISTINCT ENDPOINT, never per finding (a merged sig+pubkey pair is one endpoint)
+        ep_name = r["asset_name"]
+        if f.category in ("certificate", "trust_store") and a is not None and a.parent_id:
+            par = run.assets.get(a.parent_id)
+            if par is not None:
+                ep_name = par.name
+        ev_endpoints.setdefault(key, {}).setdefault(ep_name, set()).add(f.evidence_quality)
+        if key[0] == "certleaf":
+            leaf_certs.setdefault(key, set()).add((str(f.attrs.get("serial") or ""), str(f.attrs.get("subject") or "")))
         occ_key = f.asset_id
         occ = per_asset.setdefault(key, {}).get(occ_key)
         if occ is None:
             # for certificate findings the actionable "affected asset" is the ENDPOINT that presented
             # the certificate (its parent), not the per-endpoint certificate asset itself
-            name = r["asset_name"]
-            if f.category in ("certificate", "trust_store") and a is not None and a.parent_id:
-                par = run.assets.get(a.parent_id)
-                if par is not None:
-                    name = par.name
+            name = ep_name
+            detail = ""
+            if key[0] == "certleaf":
+                subject = str(f.attrs.get("subject") or "")
+                detail = _cn_of(subject) or _org_of(subject) or str(f.attrs.get("serial") or "")[:12]
             occ = Occurrence(asset_id=f.asset_id, asset_name=name, location=f.first_location,
                              tier=(f.priority or {}).get("tier", "P4"), evidence=f.evidence_quality,
-                             methods=sorted(f.methods))
+                             methods=sorted(f.methods), detail=detail)
             per_asset[key][occ_key] = occ
             g.occurrences.append(occ)
         else:
@@ -235,7 +294,18 @@ def build_groups(run: RunResult) -> list[Group]:
                     occ.methods.append(m)
     for g in groups.values():
         g.occurrences.sort(key=lambda o: (TIER_ORDER.get(o.tier, 9), o.asset_name))
-    return sorted(groups.values(), key=lambda g: (TIER_ORDER.get(g.tier, 9), -len(g.affected), g.title))
+        # evidence per DISTINCT ENDPOINT (never per finding): each level counts endpoints where it was seen
+        for eps in ev_endpoints.get(g.key, {}).values():
+            for lvl in eps:
+                g.evidence_endpoints[lvl] += 1
+        if g.key[0] == "certleaf":
+            g.cert_count = len(leaf_certs.get(g.key, set()))
+            g.title = f"{g.title} ({g.cert_count} certificate{'s' if g.cert_count != 1 else ''})"
+            g.cert_names = sorted({_cn_of(s) or _org_of(s) or (sr or "")[:12] for sr, s in leaf_certs.get(g.key, set())})[:10]
+    # actionable groups (yes_*) rank BEFORE not-actionable-by-you items (no_third_party) within a tier,
+    # so TLS 1.0/3DES config fixes are never buried under CA-chain items
+    act_rank = {"yes_config_change": 0, "yes_replace_or_reissue": 0, "none_yet_no_deployable_standard": 1, "unknown": 1, "no_third_party": 2}
+    return sorted(groups.values(), key=lambda g: (TIER_ORDER.get(g.tier, 9), act_rank.get(g.actionability, 1), -len(g.affected), g.title))
 
 
 def build_cert_table(run: RunResult) -> list[CertRow]:
@@ -273,19 +343,40 @@ def build_cert_table(run: RunResult) -> list[CertRow]:
 
 
 def build_coverage_causes(run: RunResult) -> list[dict]:
-    """Every not-reached / partial asset appears in EXACTLY ONE cause bucket (or 'other'),
-    with the raw reason kept for the CSV/JSON."""
+    """Every not-reached / partial ENDPOINT appears in EXACTLY ONE cause bucket. A host/domain whose
+    coverage is a ROLLUP of its probed ports (the hub derives it from the endpoint children, with the
+    generic 'probe did not complete') is never listed separately: the probed child carries the
+    specific cause, so a host is never counted twice (once as a domain rollup and once as its
+    endpoint under the real cause)."""
+    def candidate(aid, a) -> bool:
+        st = run.statuses.get(aid, {}).get("status", "unknown")
+        return st != "assessed" and a.type not in ("certificate", "k8s_resource", "k8s_workload")
+
+    kids_of: dict[str, list] = {}
+    for a in run.assets.values():
+        if a.parent_id:
+            kids_of.setdefault(a.parent_id, []).append(a.id)
+    endpoint_names = {a.name for a in run.assets.values() if a.type == "network_endpoint"}
     reasons: dict[str, set[str]] = {}
     meta: dict[str, dict] = {}
     for aid, a in run.assets.items():
-        st = run.statuses.get(aid, {}).get("status", "unknown")
-        if st in ("assessed",) or a.type in ("certificate", "k8s_resource", "k8s_workload"):
+        if not candidate(aid, a):
             continue
         det = run.statuses.get(aid, {}).get("detail", {})
         if det.get("inherited_from"):
             continue
+        # represented by a probed child? the child's specific cause says it; a rollup adds nothing
+        if any(candidate(k, run.assets[k]) for k in kids_of.get(aid, [])):
+            continue
+        # the hub's HOST/SUBDOMAIN ROLLUP record (problems shaped 'port N' with the generic
+        # 'probe did not complete') duplicates the endpoint's specific cause - skip it when the
+        # probed endpoint exists in the run; the endpoint row carries the real cause
         probs = det.get("problems") or []
-        raw = "; ".join(p.get("reason", "") for p in probs[:3]) or st
+        if any(str(p.get("method", "")).startswith("port ") for p in probs):
+            ports = [str(p.get("method", "")).replace("port ", "") for p in probs]
+            if any(f"{a.name}:{p}" in endpoint_names for p in ports):
+                continue
+        raw = "; ".join(p.get("reason", "") for p in probs[:3]) or run.statuses.get(aid, {}).get("status", "unknown")
         cause, meaning, todo = classify_failure(raw)
         reasons.setdefault(cause, set()).add(a.name)
         meta[cause] = {"meaning": meaning, "todo": todo}
@@ -294,6 +385,43 @@ def build_coverage_causes(run: RunResult) -> list[dict]:
         out.append({"cause": cause, "count": len(reasons[cause]), "meaning": meta[cause]["meaning"],
                     "what_to_do": meta[cause]["todo"], "assets": sorted(reasons[cause])})
     return out
+
+
+def roadmap_phases(m: "ReportModel") -> list[dict]:
+    """Roadmap phases computed from the SAME groups as every other section, so the counts can never
+    disagree with the findings sections. Each phase lists GROUPS (readable titles, affected-endpoint
+    counts), never per-host rows; an empty phase says WHY."""
+    g = m.groups
+    classical = [x for x in g if x.track == "classical_hygiene" and x.tier in ("P0", "P1", "P2")]
+    kex_ranked = [x for x in g if "key_establishment" in x.purpose.split("|") and x.track == "quantum_migration"
+                  and x.hndl in ("high", "critical", "medium") and x.tier in ("P1", "P2")]
+    kex_unknown = [x for x in g if x.needs_context]
+    sigs = [x for x in g if "signature" in x.purpose.split("|") and x.track == "quantum_migration" and x.tier in ("P1", "P2", "P3")]
+    blocked = [x for x in g if x.readiness.startswith(("classical_blocked", "classical_requires_stack_upgrade"))]
+    unresolved = [x for x in g if x.unresolved]
+    return [
+        {"phase": 0, "name": "Fix classical weaknesses (independent of quantum migration)", "groups": classical,
+         "deps": ["change windows", "client compatibility review"], "verify": ["re-scan and confirm the finding is resolved", "protocol/cipher probe after change"]},
+        {"phase": 1, "name": "Close visibility gaps before deciding", "groups": [], "causes": m.causes,
+         "empty_why": "every endpoint in scope was reached by the methods that apply to it" if not m.causes else None,
+         "deps": ["credentials/authorisation for active probing, node access, cloud exports", "asset owners"],
+         "verify": ["coverage report shows status 'assessed' for the asset or a documented reason it cannot be"]},
+        {"phase": 2, "name": "Protect long-lived confidentiality first (harvest-now-decrypt-later): hybrid key establishment", "groups": kex_ranked,
+         "empty_why": (f"{len(kex_unknown)} key-establishment group(s) have unknown retention/sensitivity, so none were ranked into this phase; "
+                       "record the data's retention period and sensitivity to rank them.") if not kex_ranked else None,
+         "deps": ["PQC-capable TLS/SSH/VPN stack versions", "client support (negotiation falls back to classical)", "middlebox/handshake-size compatibility"],
+         "verify": ["active probe shows a hybrid group negotiated (observed_in_use)", "fallback behaviour tested"]},
+        {"phase": 3, "name": "Plan signatures, PKI and code-signing migration (long-lived trust anchors need lead time)", "groups": sigs,
+         "deps": ["CA/PKI and HSM support for PQ or composite signatures", "relying-party validators", "trust-store distribution"],
+         "verify": ["test PQ/composite certificate validated by every relying party in non-production"]},
+        {"phase": 4, "name": "Unblock vendor-, code- and stack-dependent items", "groups": blocked,
+         "deps": ["vendor roadmaps/contracts", "code ownership", "platform upgrade plans"],
+         "verify": ["vendor written confirmation of PQC support timeline", "code change merged and re-scanned"]},
+        {"phase": 5, "name": "Resolve unknown/unidentified cryptography", "groups": unresolved,
+         "deps": ["owners of the affected components"], "verify": ["algorithm identified and KB entry added or finding closed with evidence"]},
+        {"phase": 6, "name": "Verify, monitor and re-scan", "groups": [],
+         "deps": ["scheduled re-scans", "baseline comparison (pqc-atlas diff)"], "verify": ["migration metrics trend in the run history; regressions flagged by diff"]},
+    ]
 
 
 @dataclass
