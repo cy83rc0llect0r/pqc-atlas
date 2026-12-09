@@ -138,7 +138,7 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
     ff = _fix_first(m)
     if ff:
         w(_table(["#", "Tier", "What", "Endpoints", "Owner", "Action"],
-                 [[i + 1, g.tier, _clip(g.title, 60), len(g.affected), g.remediation_owner or "—", _clip(g.recommendation or "see finding detail", 70)]
+                 [[i + 1, g.tier, _clip(g.display_title, 60), len(g.affected), g.remediation_owner or "—", _clip(g.recommendation or "see finding detail", 70)]
                   for i, g in enumerate(ff)]))
     else:
         w("_No P0-P2 finding groups in this run. Planning items are in section 3._\n")
@@ -155,7 +155,7 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
     if not act:
         w("_No P0-P2 finding groups. This is not a statement that the estate is secure - check the coverage gaps and planning items._\n")
     for g in act:
-        w(f"### [{g.tier}] {g.title}\n")
+        w(f"### [{g.tier}] {g.display_title}\n")
         why = " ".join(g.why[:2]) if g.why else "see finding detail"
         w(f"- **Why:** {_clip(why, 220)}")
         w(f"- **Evidence:** {', '.join(f'{k} x{n}' for k, n in g.evidence_qualities.most_common())}"
@@ -175,7 +175,7 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
     p3 = m.groups_by_tier("P3")
     if p3:
         w(_table(["What", "Endpoints", "Owner", "What would change the priority"],
-                 [[_clip(g.title, 70), len(g.affected), g.remediation_owner or "—",
+                 [[_clip(g.display_title, 70), len(g.affected), g.remediation_owner or "—",
                    "record the data's retention period and sensitivity (needs context)" if g.needs_context else _clip(g.recommendation or "verify usage", 80)]
                   for g in p3[:60]]
                  + ([["…", f"showing 60 of {len(p3)}", "", "full list in inventory.csv"]] if len(p3) > 60 else [])))
@@ -190,7 +190,7 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
         w("Proof of what was checked: strong primitives, acceptable protocol versions, PQ/hybrid in use. "
           "A hybrid key exchange does NOT make the certificate chain post-quantum - signatures are assessed separately.\n")
         w(_table(["What was observed", "Endpoints", "Caveats"],
-                 [[_clip(g.title, 80), len(g.affected), "; ".join(g.limitations) if g.limitations else "—"] for g in p4[:40]]
+                 [[_clip(g.display_title, 80), len(g.affected), "; ".join(g.limitations) if g.limitations else "—"] for g in p4[:40]]
                  + ([["…", f"showing 40 of {len(p4)}", ""]] if len(p4) > 40 else [])))
     else:
         w("_No positive observations in this run._\n")
@@ -288,7 +288,7 @@ def markdown(run: RunResult, bundle: dict | None = None, inventory_limit: int = 
         by_asset: dict[str, list] = {}
         for g in m.groups:
             for oc in g.occurrences:
-                by_asset.setdefault(oc.asset_name, []).append((TIER_ORDER.get(g.tier, 9), g.tier, g.title))
+                by_asset.setdefault(oc.asset_name, []).append((TIER_ORDER.get(g.tier, 9), g.tier, g.display_title))
         for name in sorted(by_asset):
             items = sorted(by_asset[name])
             w(f"- **{name}**: " + "; ".join(f"[{t}] {_clip(ti, 60)}" for _, t, ti in items[:6])
@@ -320,7 +320,7 @@ def summary_markdown(run: RunResult, bundle: dict | None = None) -> str:
     ff = _fix_first(m, 5)
     if ff:
         for i, g in enumerate(ff):
-            w(f"{i + 1}. **[{g.tier}] {_clip(g.title, 70)}** - {len(g.affected)} endpoint(s) - {_clip(g.recommendation or 'see full report', 90)}")
+            w(f"{i + 1}. **[{g.tier}] {_clip(g.display_title, 70)}** - {len(g.affected)} endpoint(s) - {_clip(g.recommendation or 'see full report', 90)}")
     else:
         w("_No P0-P2 finding groups in this run._")
     w("\n## What this report cannot tell you\n")
@@ -368,7 +368,11 @@ footer{padding:1rem 1.2rem;font-size:12px;opacity:.75}
 """
 
 
-def html_report(run: RunResult, bundle: dict | None = None) -> str:
+def html_report(run: RunResult, bundle: dict | None = None, interactive: bool = True) -> str:
+    """One self-contained offline HTML file. interactive=True (default, for the CLI's report.html opened
+    as a local file) includes the vanilla-JS search/filter controls; interactive=False omits every
+    script - for contexts that serve the report under a CSP which blocks inline scripts (the hub's
+    printable report). Collapsible lists are native <details> and work either way."""
     m = build_model(run)
     e = lambda v: html.escape(str(v if v is not None else ""), quote=True)  # every scan-derived value goes through this
 
@@ -399,7 +403,7 @@ def html_report(run: RunResult, bundle: dict | None = None) -> str:
     tier_tbl = tbl(["Tier", "Distinct groups", "Endpoints affected"], [[badge(t), g, eps] for t, g, eps in m.tier_table() if g])
     ff = _fix_first(m)
     fix_tbl = tbl(["#", "Tier", "What", "Endpoints", "Owner", "Action"],
-                  [[i + 1, badge(g.tier), e(_clip(g.title, 70)), len(g.affected), e(g.remediation_owner or "—"), e(_clip(g.recommendation or "see detail", 90))]
+                  [[i + 1, badge(g.tier), e(_clip(g.display_title, 70)), len(g.affected), e(g.remediation_owner or "—"), e(_clip(g.recommendation or "see detail", 90))]
                    for i, g in enumerate(ff)]) if ff else "<p class='muted'>No P0-P2 finding groups in this run.</p>"
     cannot = "".join(f"<li>{e(b)}</li>" for b in _cannot_tell(m))
 
@@ -410,8 +414,8 @@ def html_report(run: RunResult, bundle: dict | None = None) -> str:
         more = (f"<p class='muted'>showing 15 of {len(g.occurrences)} - full list in inventory.csv</p>" if len(g.occurrences) > 15 else "")
         lim = f"<p class='muted small'>Caveats: {e('; '.join(g.limitations))}</p>" if g.limitations else ""
         act_blocks.append(
-            f"<article class='group' id='g-{e(str(abs(hash(g.key)) % 10**8))}' data-tier='{e(g.tier)}' data-text=\"{e((g.title + ' ' + ' '.join(g.why)).lower())}\">"
-            f"<h3>{badge(g.tier)} {e(_clip(g.title, 110))}</h3>"
+            f"<article class='group' id='g-{e(str(abs(hash(g.key)) % 10**8))}' data-tier='{e(g.tier)}' data-text=\"{e((g.display_title + ' ' + ' '.join(g.why)).lower())}\">"
+            f"<h3>{badge(g.tier)} {e(_clip(g.display_title, 110))}</h3>"
             f"<p class='why'><b>Why:</b> {e(_clip(' '.join(g.why[:2]), 260))}</p>"
             f"<p class='why'><b>Evidence:</b> {e(', '.join(f'{k} x{n}' for k, n in g.evidence_qualities.most_common()))}"
             f" · <b>Owner:</b> {e(g.remediation_owner or '—')} · <b>Actionability:</b> {e(g.actionability)}</p>"
@@ -425,14 +429,14 @@ def html_report(run: RunResult, bundle: dict | None = None) -> str:
 
     p3 = m.groups_by_tier("P3")
     p3_tbl = tbl(["What", "Endpoints", "Owner", "What would change the priority"],
-                 [[e(_clip(g.title, 80)), len(g.affected), e(g.remediation_owner or "—"),
+                 [[e(_clip(g.display_title, 80)), len(g.affected), e(g.remediation_owner or "—"),
                    e("record the data's retention period and sensitivity (needs context)" if g.needs_context else _clip(g.recommendation or "verify usage", 90))]
                   for g in p3[:80]]) if p3 else "<p class='muted'>No P3 groups.</p>"
     p3_more = f"<p class='muted'>showing 80 of {len(p3)} - full list in inventory.csv</p>" if len(p3) > 80 else ""
 
     p4 = m.groups_by_tier("P4")
     p4_tbl = tbl(["Observed", "Endpoints", "Caveats"],
-                 [[e(_clip(g.title, 90)), len(g.affected), e("; ".join(g.limitations)) if g.limitations else "—"] for g in p4]) if p4 else "<p class='muted'>No positive observations.</p>"
+                 [[e(_clip(g.display_title, 90)), len(g.affected), e("; ".join(g.limitations)) if g.limitations else "—"] for g in p4]) if p4 else "<p class='muted'>No positive observations.</p>"
 
     cause_rows = "".join(f"<tr><td>{e(c['cause'])}</td><td>{c['count']}</td><td>{e(c['meaning'])}</td><td>{e(c['what_to_do'])}</td></tr>" for c in m.causes)
     cause_lists = "".join(f"<li><b>{e(c['cause'])}</b> ({c['count']}): {e(_capped(c['assets'], 10, 'coverage.csv'))}</li>" for c in m.causes)
@@ -466,12 +470,28 @@ def html_report(run: RunResult, bundle: dict | None = None) -> str:
     by_asset: dict[str, list] = {}
     for g in m.groups:
         for oc in g.occurrences:
-            by_asset.setdefault(oc.asset_name, []).append((TIER_ORDER.get(g.tier, 9), g.tier, g.title))
+            by_asset.setdefault(oc.asset_name, []).append((TIER_ORDER.get(g.tier, 9), g.tier, g.display_title))
     byasset_items = "".join(f"<li data-text=\"{e((name + ' ' + ' '.join(t for _, _, t in items)).lower())}\"><b>{e(name)}</b>: "
                             + "; ".join(f"{badge(t)} {e(_clip(ti, 60))}" for _, t, ti in sorted(items)[:8])
                             + (" …" if len(items) > 8 else "") + "</li>"
                             for name, items in sorted(by_asset.items()))
 
+    controls = ("<div class=\"controls noprint\"><input id=\"fq\" type=\"search\" placeholder=\"search groups\" size=\"34\" aria-label=\"Search finding groups\">"
+                + "<span role=\"group\" aria-label=\"Filter by tier\">" + "".join(f"<button class='chip' data-chip='{t}' aria-pressed='false'>{t}</button>" for t in ("P0", "P1", "P2")) + "</span></div>")
+    byasset_controls = "<div class=\"controls noprint\"><input id=\"bq\" type=\"search\" placeholder=\"search assets\" size=\"34\" aria-label=\"Search assets\"></div>"
+    script = ("<script>\n(function(){"
+              "var q=document.getElementById('fq');if(q)q.addEventListener('input',function(){"
+              "var t=q.value.toLowerCase();document.querySelectorAll('#action .group').forEach(function(g){"
+              "g.style.display=(!t||g.getAttribute('data-text').indexOf(t)>=0)?'':'none';});});"
+              "var chips=document.querySelectorAll('.chip');chips.forEach(function(c){c.addEventListener('click',function(){"
+              "var on=c.getAttribute('aria-pressed')==='true';c.setAttribute('aria-pressed',on?'false':'true');"
+              "var want={};chips.forEach(function(x){if(x.getAttribute('aria-pressed')==='true')want[x.getAttribute('data-chip')]=1;});"
+              "document.querySelectorAll('#action .group').forEach(function(g){"
+              "var ok=!Object.keys(want).length||want[g.getAttribute('data-tier')];g.style.display=ok?'':'none';});});});"
+              "var bq=document.getElementById('bq');if(bq)bq.addEventListener('input',function(){"
+              "var t=bq.value.toLowerCase();document.querySelectorAll('#byassetlist li').forEach(function(li){"
+              "li.style.display=(!t||li.getAttribute('data-text').indexOf(t)>=0)?'':'none';});});"
+              "})();\n</script>")
     toc = "".join(f"<a href='#{i}'>{e(t)}</a>" for i, t in [
         ("summary", "1 Summary"), ("action", "2 Action (P0-P2)"), ("planning", "3 Planning (P3)"), ("observations", "4 Observations"),
         ("coverage", "5 Coverage"), ("thirdparty", "6 Third-party"), ("readiness", "7 Readiness"), ("roadmap", "8 Roadmap"),
@@ -491,8 +511,7 @@ def html_report(run: RunResult, bundle: dict | None = None) -> str:
 <h3>Fix first</h3>{fix_tbl}
 <h3>What this report cannot tell you</h3><ul>{cannot}</ul></section>
 <section id="action"><h2>2. Findings that need action (P0-P2)</h2>
-<div class="controls noprint"><input id="fq" type="search" placeholder="search groups" size="34" aria-label="Search finding groups">
-<span role="group" aria-label="Filter by tier">{"".join(f"<button class='chip' data-chip='{t}' aria-pressed='false'>{t}</button>" for t in ("P0", "P1", "P2"))}</span></div>
+{controls if interactive else ""}
 {"".join(act_blocks)}</section>
 <section id="planning"><h2>3. Planning items (P3)</h2><p>One row per group, never per endpoint.</p>{p3_tbl}{p3_more}</section>
 <section id="observations"><h2>4. Observations (P4 - positive/informational)</h2>
@@ -514,24 +533,11 @@ def html_report(run: RunResult, bundle: dict | None = None) -> str:
 <h3>Other output files</h3><p>summary.md · report.md · inventory.csv (one row per occurrence) · coverage.csv · findings.sarif · cbom.cdx.json · findings.siem.jsonl · cmdb.csv · run.json</p></section>
 <section id="byasset"><h2>Appendix B: by asset</h2>
 <p>Each asset owner starts here: what affects this asset, in priority order.</p>
-<div class="controls noprint"><input id="bq" type="search" placeholder="search assets" size="34" aria-label="Search assets"></div>
+{byasset_controls if interactive else ""}
 <ul id="byassetlist">{byasset_items}</ul></section>
 <footer>Generated by {e(TOOL_NAME + ' ' + __version__)}. Read-only assessment; no target was modified.</footer>
-<script>
-(function(){{
-  var q=document.getElementById('fq');if(q)q.addEventListener('input',function(){{
-    var t=q.value.toLowerCase();document.querySelectorAll('#action .group').forEach(function(g){{
-      g.style.display=(!t||g.getAttribute('data-text').indexOf(t)>=0)?'':'none';}});}}); 
-  var chips=document.querySelectorAll('.chip');chips.forEach(function(c){{c.addEventListener('click',function(){{
-    var on=c.getAttribute('aria-pressed')==='true';c.setAttribute('aria-pressed',on?'false':'true');
-    var want={{}};chips.forEach(function(x){{if(x.getAttribute('aria-pressed')==='true')want[x.getAttribute('data-chip')]=1;}});
-    document.querySelectorAll('#action .group').forEach(function(g){{
-      var ok=!Object.keys(want).length||want[g.getAttribute('data-tier')];g.style.display=ok?'':'none';}});}});}});
-  var bq=document.getElementById('bq');if(bq)bq.addEventListener('input',function(){{
-    var t=bq.value.toLowerCase();document.querySelectorAll('#byassetlist li').forEach(function(li){{
-      li.style.display=(!t||li.getAttribute('data-text').indexOf(t)>=0)?'':'none';}});}});
-}})();
-</script></body></html>"""
+{script if interactive else ""}
+</body></html>"""
 def k8s_markdown(k: dict) -> str:
     o = [f"#### Cluster `{k['cluster']}` - overall: **{k['overall_status']}**\n", k["overall_statement"] + "\n"]
     idn = k["identity"]

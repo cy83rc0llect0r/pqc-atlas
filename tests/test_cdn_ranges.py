@@ -463,7 +463,11 @@ def test_active_scan_injects_stored_ranges_assets_filter_and_printable_table(tmp
                    if json.loads(r["rec_json"])["method"] == "net.tls_handshake")
         assert rec["result"] == "success" and "loopcdn edge" in rec["reason"] and "not the origin" in rec["reason"]
         assert ep["cov_status"] == "assessed"
-        assert "quantum-safe" not in html.lower()
+        # 'quantum-safe' may appear ONLY inside an explicit disclaimer sentence, never as a verdict
+        low = html.lower()
+        for mm in __import__("re").finditer("quantum-safe", low):
+            ctx = low[max(0, mm.start() - 60):mm.end() + 10]
+            assert "no asset is labelled ready or quantum-safe" in ctx or "not evidence" in ctx, f"verdict usage: ...{ctx}..."
     finally:
         ws.close()
 

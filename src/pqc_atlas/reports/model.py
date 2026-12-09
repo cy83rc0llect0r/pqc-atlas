@@ -69,10 +69,26 @@ def _cn_of(dn: str) -> str:
 def _norm_title(title: str) -> str:
     """Strip per-asset suffixes and parenthetical detail so the same fact gets the same title:
     'Certificate signature algorithm (RSA/SHA-256) for CN=host' -> 'Certificate signature algorithm';
-    'Cipher suites AES-256-GCM: bulk cipher AES (2 suites...)' -> 'Cipher suites AES-256-GCM: bulk cipher AES'."""
+    'Cipher suites AES-256-GCM: bulk cipher AES (2 suites...)' -> 'Cipher suites AES-256-GCM: bulk cipher AES';
+    'SSH host-key algorithm advertised: rsa-sha2-256' -> 'SSH host-key algorithm advertised'
+    (the stripped value is kept in Group.values, never lost)."""
     t = re.sub(r"\s*for\s+CN=.*$", "", title or "")
     t = re.sub(r"\s*\([^)]*\)\s*$", "", t).strip()
     return t
+
+
+def _title_value(title: str) -> str:
+    """The trailing ': value' variant of a title ('advertised: rsa-sha2-256' -> 'rsa-sha2-256'),
+    when it is short enough to be a value rather than a sentence. Empty when there is none."""
+    t = _norm_title(title)
+    m = re.search(r":\s*([^:]{1,60})$", t)
+    return m.group(1).strip() if m else ""
+
+
+def _base_title(title: str) -> str:
+    v = _title_value(title)
+    t = _norm_title(title)
+    return t[: len(t) - len(v) - 1].strip().rstrip(":").strip() if v else t
 
 
 @dataclass
@@ -103,6 +119,7 @@ class Group:
     limitations: list[str] = field(default_factory=list)
     occurrences: list[Occurrence] = field(default_factory=list)
     finding_ids: set = field(default_factory=set)   # every finding that rolled into this group - nothing is lost
+    values: list[str] = field(default_factory=list)  # stripped ': value' variants (e.g. advertised algorithms), kept visible
 
     @property
     def affected(self) -> list[str]:
@@ -112,6 +129,12 @@ class Group:
                 seen.add(o.asset_name)
                 out.append(o.asset_name)
         return out
+
+    @property
+    def display_title(self) -> str:
+        """Title with the stripped ': value' variants re-attached ('advertised: a, b') - the old
+        merged-value view, now as part of the fact/occurrence model. Values are never dropped."""
+        return self.title + (": " + ", ".join(sorted(self.values)) if self.values else "")
 
 
 @dataclass
@@ -143,7 +166,7 @@ def _fact_key(f, a) -> tuple:
     if f.category in ("certificate", "trust_store"):
         param = str(f.params.get("hash") or f.params.get("key_bits") or f.params.get("curve") or "")
         return ("cert", f.algorithm, f.purpose.split("|")[0], _cert_role(f), str(f.attrs.get("trust_status") or "not_checked"), param)
-    return ("finding", f.category, f.algorithm, f.purpose.split("|")[0], _norm_title(f.title))
+    return ("finding", f.category, f.algorithm, f.purpose.split("|")[0], _base_title(f.title))
 
 
 def _first_or(lst, default=""):
@@ -166,7 +189,7 @@ def build_groups(run: RunResult) -> list[Group]:
         g = groups.get(key)
         if g is None:
             recs = f.recommendations or []
-            title = _norm_title(f.title) or f.title
+            title = _base_title(f.title) or f.title
             if key[0] == "cert":
                 title = f"{title} - {key[3]} certificate"
             g = groups[key] = Group(key=key, tier=(f.priority or {}).get("tier", "P4"),
@@ -185,6 +208,9 @@ def build_groups(run: RunResult) -> list[Group]:
                 g.recommendation = _first_or([x.get("action") for x in (f.recommendations or [])], g.recommendation)
         g.evidence_qualities[f.evidence_quality] += 1
         g.finding_ids.add(f.id)
+        v = _title_value(f.title)
+        if v and v not in g.values:
+            g.values.append(v)
         for lim in sorted({l for e in f.evidence for l in e.limitations}):
             if lim not in g.limitations:
                 g.limitations.append(lim)

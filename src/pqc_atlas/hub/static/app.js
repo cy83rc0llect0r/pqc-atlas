@@ -906,7 +906,7 @@ function connectDialog(k, replacing) {
 
 // ------------------------------------------------------------------------------------------------------------ reports + settings
 async function reportsView() {
-  const G = [["Findings and assets", [["findings.csv", "Findings, with owner, team and status (CSV)"], ["inventory.csv", "Assets with readiness (CSV)"], ["coverage.csv", "Coverage (CSV)"], ["cmdb.csv", "CMDB import (CSV)"]]], ["Data and tooling", [["state.json", "Everything (JSON)"], ["roadmap.json", "Roadmap (JSON)"], ["sarif.json", "SARIF"], ["cbom.json", "CycloneDX CBOM"], ["siem.jsonl", "SIEM events (JSON lines)"], ["report.md", "Report (Markdown)"]]]];
+  const G = [["Findings and assets", [["findings.csv", "Findings, with owner, team and status (CSV)"], ["inventory.csv", "Assets with readiness (CSV)"], ["coverage.csv", "Coverage (CSV)"], ["cmdb.csv", "CMDB import (CSV)"]]], ["Data and tooling", [["state.json", "Everything (JSON)"], ["roadmap.json", "Roadmap (JSON)"], ["sarif.json", "SARIF"], ["cbom.json", "CycloneDX CBOM"], ["siem.jsonl", "SIEM events (JSON lines)"], ["report.md", "Report (Markdown)"], ["summary.md", "One-page summary (Markdown)"]]]];
   const listHolder = h("div", {});
   const refresh = async () => {
     const reps = (await api("/api/llm")).reports || [];

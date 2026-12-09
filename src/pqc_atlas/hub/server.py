@@ -217,6 +217,7 @@ class App:
         table = {"inventory.csv": ("text/csv", exports.inventory_csv), "coverage.csv": ("text/csv", exports.coverage_csv), "cmdb.csv": ("text/csv", exports.cmdb_csv),
                  "state.json": ("application/json", exports.to_json), "sarif.json": ("application/json", exports.sarif), "cbom.json": ("application/json", exports.cbom),
                  "siem.jsonl": ("application/x-ndjson", exports.siem_jsonl), "report.html": ("text/html", render.html_report), "report.md": ("text/markdown", render.markdown),
+                 "summary.md": ("text/markdown", render.summary_markdown),
                  "roadmap.json": ("application/json", lambda r: json.dumps(core.roadmap(r), indent=1, default=str))}
         if name not in table:
             raise ApiError(404, "unknown export")

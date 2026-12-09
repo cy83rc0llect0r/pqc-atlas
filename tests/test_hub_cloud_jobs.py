@@ -405,15 +405,15 @@ def test_cancel_leaves_no_pending_steps(ws):
     assert j.status == "cancelled" and [s["status"] for s in j.steps] == ["done", "cancelled", "cancelled"]
 
 
-def test_printable_report_is_script_free_escaped_and_merges_values(ws):
+def test_printable_report_is_script_free_escaped_and_groups_facts(ws):
+    """The printable is the redesigned report.html in STATIC mode: script-free (the hub CSP blocks
+    inline scripts) and escaped. The old per-row value merging was replaced by fact/occurrence
+    grouping in reports/model.py (regression-tested in test_reports_redesign.py)."""
     from pqc_atlas.hub import printable as P
     assert "<script" not in P.md_html("# T\n\n<script>alert(1)</script> **b**\n\n- x\n") and "&lt;script&gt;" in P.md_html("<script>x</script>")
-    rows = P.merge([{"id": "1", "title": "SSH host-key algorithm advertised: rsa-sha2-512", "priority": "P3", "status": "open"},
-                    {"id": "2", "title": "SSH host-key algorithm advertised: rsa-sha2-256", "priority": "P3", "status": "open"},
-                    {"id": "3", "title": "Server accepts TLSv1.2", "priority": "P4", "status": "open"}])
-    assert len(rows) == 2 and rows[0]["title"] == "SSH host-key algorithm advertised: rsa-sha2-512, rsa-sha2-256" and rows[0]["count"] == 2
     page = P.html_report(ws)
-    assert "<script" not in page and "Findings by asset" in page
+    assert "<script" not in page, "the hub printable must be script-free (CSP)"
+    assert "Findings that need action" in page and "Appendix B: by asset" in page
 
 
 def test_hub_modules_import_on_supported_python():
@@ -425,9 +425,9 @@ def test_hub_modules_import_on_supported_python():
 
 
 def test_printable_report_renders_merged_value_count_from_a_real_run(ws):
-    """Two findings under one asset that merge must render the "(N values)" span.
-    Nothing asserted this HTML before; the span is built outside the row template
-    because the template cannot hold a nested f-string on Python 3.11."""
+    """Two findings of the SAME fact under one asset merge into ONE occurrence with both methods kept
+    (the new grouping semantics; the old '(N values)' span is gone). Different algorithms stay
+    separate groups - a worse case is never hidden inside a milder one."""
     from pqc_atlas import risk
     from pqc_atlas.hub import printable as P
     from pqc_atlas.model import Evidence, Finding, make_asset
@@ -446,10 +446,13 @@ def test_printable_report_renders_merged_value_count_from_a_real_run(ws):
     r.statuses = {ep.id: {"status": "assessed"}}
     S.ingest_run(ws, r, "src-manual", "scan", "t")
 
-    items = S.list_findings(ws, limit=2000)["items"]
-    assert any(x.get("count") == 2 for x in P.merge(items)), "findings did not merge - test setup is wrong"
+    from pqc_atlas.reports import model as RM
+    m = RM.build_model(S.current_run(ws, include_closed=True))
+    same = [g for g in m.groups if g.title.startswith("SSH host-key algorithm advertised")]
+    # same normalized title + same algorithm + same purpose = ONE fact, both findings inside it
+    assert len(same) == 1 and len(same[0].finding_ids) == 2 and len(same[0].occurrences) == 1
     page = P.html_report(ws)
-    assert '<span class=n>(2 values)</span>' in page
+    assert "SSH host-key algorithm advertised" in page
     assert "<script" not in page
 
 
