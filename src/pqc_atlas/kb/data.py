@@ -35,11 +35,11 @@ ALGORITHMS: dict[str, dict] = {}
 
 
 def _a(id_, family, purpose, kind, quantum, classical, std_name="", std_status="none", pqc=False,
-       hybrid=False, qlevel=None, notes="", refs=(), migration="", maturity="mature"):
+       hybrid=False, qlevel=None, notes="", refs=(), migration="", maturity="mature", label=""):
     ALGORITHMS[id_] = dict(
         id=id_, family=family, purpose=purpose, kind=kind, quantum=quantum, classical=classical,
         std_name=std_name, std_status=std_status, pqc=pqc, hybrid=hybrid, nist_pq_category=qlevel,
-        notes=notes, refs=list(refs), migration=migration, maturity=maturity,
+        notes=notes, refs=list(refs), migration=migration, maturity=maturity, label=label,
     )
 
 
@@ -131,7 +131,7 @@ _a("HYBRID-UNSPECIFIED", "Hybrid-KEM", "key_establishment", "hybrid", "none_know
 _a("AES", "AES", "encryption", "symmetric", "grover", "acceptable", "FIPS 197", "standardized",
    notes="Quantum: Grover's algorithm reduces effective key strength roughly by half (AES-128 -> ~64-bit idealised search; AES-256 retains wide margin). AES-128 is still NIST category 1; AES-256 recommended for long-lived data (CNSA 2.0). Not 'PQC' and not a replacement target.", refs=["CNSA2"])
 _a("ChaCha20-Poly1305", "ChaCha", "encryption", "symmetric", "grover", "acceptable", "RFC 8439", "standardized", notes="256-bit key; adequate Grover margin.")
-_a("3DES", "DES", "encryption", "symmetric", "grover", "deprecated", "SP 800-131A (disallowed for encryption after 2023)", "deprecated", notes="64-bit block (Sweet32); deprecated for classical reasons independent of quantum.", migration="AES-256-GCM.")
+_a("3DES", "DES", "encryption", "symmetric", "grover", "deprecated", "SP 800-131A (disallowed for encryption after 2023)", "deprecated", notes="64-bit block (Sweet32); deprecated for classical reasons independent of quantum.", migration="Disable 3DES cipher suites; prefer AES-GCM suites.")
 _a("DES", "DES", "encryption", "symmetric", "grover", "broken", "withdrawn", "withdrawn", notes="56-bit key; classically broken.", migration="AES-256-GCM.")
 _a("RC4", "RC4", "encryption", "symmetric", "grover", "broken", "prohibited (RFC 7465)", "prohibited", notes="Classically broken.", migration="AES-GCM / ChaCha20-Poly1305.")
 _a("RC2", "RC2", "encryption", "symmetric", "grover", "broken", "none", "withdrawn", notes="Weak legacy cipher.", migration="AES-256-GCM.")
@@ -173,10 +173,23 @@ _a("RNG-WEAK", "RNG", "rng", "rng", "n/a", "broken", notes="Non-cryptographic RN
 for _pv, _cl in (("SSLv2", "broken"), ("SSLv3", "broken"), ("TLSv1.0", "deprecated"), ("TLSv1.1", "deprecated"),
                  ("TLSv1.2", "acceptable"), ("TLSv1.3", "acceptable")):
     _a(_pv, "TLS", "protocol", "protocol", "n/a", _cl, "RFC 8446 / RFC 8996" if _pv.startswith("TLS") else "prohibited (RFC 6176/7568)",
-       "standardized" if _cl == "acceptable" else "deprecated", notes="Protocol version. Says nothing about key-exchange quantum safety.")
+       "standardized" if _cl == "acceptable" else "deprecated", notes="Protocol version. Says nothing about key-exchange quantum safety.",
+       migration=("Set the minimum TLS version to 1.2 (prefer 1.3); disable TLS 1.0 and TLS 1.1.") if _cl in ("broken", "deprecated") else "")
 
 _a("TLS-VERIFY-DISABLED", "TLS", "protocol", "protocol", "n/a", "deprecated", "n/a", "none",
    notes="Certificate / hostname / token-signature verification disabled: authentication is not enforced.", migration="Enable verification; pin or trust the correct CA.")
+
+_a("CERT-HOSTNAME-MISMATCH", "TLS", "protocol", "protocol", "n/a", "deprecated", "n/a", "none",
+   label="a certificate that does not cover the requested hostname",
+   notes="The presented leaf certificate does not cover the scanned hostname: a client that verifies names (every browser) fails the handshake. "
+         "The endpoint is misconfigured, or the scan reached a default vhost or CDN edge, or the target is out of scope.",
+   migration="Check DNS/CDN configuration and confirm the target is in scope; serve a certificate that covers the scanned hostname.")
+
+_a("CERT-DEFAULT-FAKE", "TLS", "protocol", "protocol", "n/a", "deprecated", "n/a", "none",
+   label="a default/self-signed placeholder certificate",
+   notes="A self-signed or default placeholder certificate (for example an ingress controller's fake certificate) is served: "
+         "clients get certificate errors and the endpoint's identity is not authenticated.",
+   migration="Serve a proper TLS certificate or secret for this endpoint.")
 
 _a("WEAK-CIPHER-POLICY", "TLS", "protocol", "protocol", "n/a", "acceptable", "n/a", "none",
    notes="A configuration setting that widens the accepted cipher suites/protocol versions to include weak ones (the exact set is device/firmware dependent).",

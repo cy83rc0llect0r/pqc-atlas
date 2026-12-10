@@ -140,7 +140,7 @@ def _private_targets(hosts: list, cidrs: list) -> list[str]:
     return out
 
 
-def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, rate: int = 10, excluded: list | None = None, label: str = "", groups: list | None = None, on_target=None) -> dict:
+def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, rate: int = 10, excluded: list | None = None, label: str = "", groups: list | None = None, on_target=None, group: dict | None = None) -> dict:
     tg = []
     proto = "auto"
     tg += [{"cidr": c, "ports": ports, "protocol": proto} for c in cidrs]
@@ -159,6 +159,13 @@ def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, r
                           "targets": {"network": tg}, **({"cdn_ranges": snaps} if snaps else {})}, Path(ws.dir))
     sc.progress = on_target                              # per-endpoint live progress (called from the probe, also on failure)
     run = run_scan(sc, str(Path(ws.dir) / "audit.jsonl"))
+    if group:
+        # per-group run: the scope records the group snapshot and the EXACT asset ids this run
+        # covers, so reports render from the snapshot and can state membership changes honestly
+        from . import groups as G
+        run.scope["groups"] = [{"id": group["id"], "name": group["name"]}]
+        run.scope["group_asset_ids"] = G.group_asset_ids(ws, group["id"])
+        run.scope_name = f"group:{group['name']}"
     src = "src-active-scan"
     if not ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
         ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "scan", "Authorised active scan", now_iso()))
@@ -247,9 +254,27 @@ class Jobs:
             pass
 
     def start(self, req: dict) -> Job:
+        # group-scoped assessment: the user ticks groups (never a default); each group runs as its
+        # own per-group run (own run id/timing/results) started from this one action, with per-group
+        # progress. Only the selected groups' assets are probed; other groups' assets are untouched.
+        group_names = req.get("groups") or []
+        if group_names:
+            return self._start_groups(req, group_names)
         ids = req.get("asset_ids") or []
         items = [S.asset_detail_min(self.ws, i) for i in ids] if ids else []
         net = [a for a in items if a and a["type"] in SCANNABLE]
+        # when every selected asset belongs to ONE group, the run is stamped with that group, so
+        # the Groups page and per-group reports see it (the user's select-a-group's-assets workflow)
+        sel_group = None
+        if net:
+            gids = {r["group_id"] for r in self.ws.q(
+                f"SELECT group_id FROM assets WHERE id IN ({','.join('?' * len(net))})", [a["id"] for a in net])}
+            if len(gids) == 1 and next(iter(gids)):
+                from . import groups as _G
+                try:
+                    sel_group = _G.get_group(self.ws, next(iter(gids)))
+                except _G.GroupError:
+                    sel_group = None
         conns = [(c, None) for c in (req.get("connectors") or []) if c in CN.REGISTRY]
         for cid in req.get("credential_ids") or []:                       # a specific stored connection (e.g. one of several clusters)
             r = self.ws.one("SELECT kind FROM credentials WHERE id=?", (cid,))
@@ -259,15 +284,85 @@ class Jobs:
             raise ValueError("Nothing to assess: select assets that can be probed, or choose a connection to refresh")
         job = Job("Assessment")
         self.jobs[job.id] = job
-        threading.Thread(target=self._run, args=(job, req, net, conns), daemon=True).start()
+        threading.Thread(target=self._run, args=(job, req, net, conns, sel_group), daemon=True).start()
         return job
 
-    def start_bulk_add(self, items: list) -> Job:
+    def _start_groups(self, req: dict, group_names: list) -> Job:
+        """One job, one step per group; each step probes ONLY that group's assets and ingests its
+        own run stamped with the group (scope snapshot + group ids). A failed group does not cancel
+        the others. A second assessment of a group that is already running is rejected."""
+        from . import groups as G
+        resolved = []
+        for name in group_names:
+            g = G.resolve_group(self.ws, str(name))
+            running = [j for j in self.jobs.values() if j.status == "running" and g["id"] in (j.req_groups or [])]
+            if running:
+                raise ValueError(f"an assessment of group '{g['name']}' is already running; wait for it to finish or cancel it")
+            resolved.append(g)
+        if not resolved:
+            raise ValueError("no groups selected: tick at least one group (including 'Ungrouped')")
+        job = Job("Group assessment")
+        job.req_groups = [g["id"] for g in resolved]
+        self.jobs[job.id] = job
+        threading.Thread(target=self._run_groups, args=(job, req, resolved), daemon=True).start()
+        return job
+
+    def _run_groups(self, job: Job, req: dict, groups: list):
+        from . import groups as G
+        try:
+            for g in groups:
+                st = job.step(f"Assess group '{g['name']}' ({g['asset_count']} asset(s))")
+                try:
+                    ids = G.group_asset_ids(self.ws, g["id"])
+                    items = [S.asset_detail_min(self.ws, i) for i in ids]
+                    net = [a for a in items if a and a["type"] in SCANNABLE]
+                    if not net:
+                        st["status"], st["detail"] = "skipped", "this group has no probeable assets"
+                        continue
+                    self._group_scan(job, st, req, g, net)
+                    st["status"], st["detail"] = "done", f"{len(net)} asset(s) assessed"
+                except Cancelled:
+                    raise
+                except Exception as e:  # noqa: BLE001  one failed group never cancels the others
+                    st["status"], st["detail"] = "failed", str(e)[:400]
+            job.status = "done"
+            job.note("Finished. Anything marked skipped or failed remains a gap in Coverage.")
+        except Cancelled:
+            job.status = "cancelled"
+            for st in job.steps:
+                if st["status"] in ("pending", "running"):
+                    st["status"], st["detail"] = "cancelled", st["detail"] or "Stopped by you"
+        except Exception as e:  # noqa: BLE001
+            job.status = "failed"
+            job.note(f"Unexpected error: {type(e).__name__}")
+        finally:
+            job.finished = now_iso()
+            job.prompt = None
+            job.progress = None
+            self._remember(job)
+
+    def _group_scan(self, job: Job, st: dict, req: dict, g: dict, net: list):
+        """Probe ONLY this group's assets and ingest a per-group run stamped with the group scope
+        (group id+name snapshot and the exact asset ids covered)."""
+        from . import groups as G
+        st["status"] = "running"
+        t = scan_targets(net, [int(p) for p in (req.get("ports") or [])])
+        by = self._authorize(job, f"This sends TLS/SSH handshakes to the {g['name']} group's targets (no logins, no application data).",
+                             req.get("auth") or {k: req.get(k) for k in ("authorized_by", "confirm_authorized")}, t)
+        if not by:
+            st["status"], st["detail"] = "skipped", "Not authorised: this group stays not assessed"
+            return
+        cidr_ports = sorted(set(t["ports"])) or ([443] if t["cidrs"] else [])
+        # reuse the batch machinery with a group-stamping ingest hook
+        self._scan_batches(job, st, by, t["groups"], t["cidrs"], cidr_ports, int(req.get("rate") or 10), req.get("excluded"),
+                            f"group {g['name']}", group=g)
+
+    def start_bulk_add(self, items: list, group: str = "") -> Job:
         """A pasted list (of any size) becomes a background run: assets land in batches with live progress, instead of
         one long request with nothing updating - even for a handful of hosts the progress is visible."""
         job = Job(f"Add {plural(len(items), 'asset')}")
         self.jobs[job.id] = job
-        threading.Thread(target=self._bulk_add, args=(job, items), daemon=True).start()
+        threading.Thread(target=self._bulk_add, args=(job, items, group), daemon=True).start()
         return job
 
     def start_bg(self, title: str, fn, label: str = "") -> Job:
@@ -309,7 +404,7 @@ class Jobs:
         threading.Thread(target=runner, daemon=True).start()
         return job
 
-    def _bulk_add(self, job: Job, items: list):
+    def _bulk_add(self, job: Job, items: list, group: str = ""):
         st = job.step(f"Add {plural(len(items), 'asset')}")
         try:
             st["status"] = "running"
@@ -318,10 +413,16 @@ class Jobs:
                 self.ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "manual", "Manual entry", now_iso()))
             total, new, known = len(items), 0, 0
             size = max(1, min(DECLARE_BATCH, -(-total // 20)))         # ~20 progress steps however big the list is
+            from . import groups as _G
             for i in range(0, total, size):
                 job.throw_if_cancelled()
                 r = I._declare(self.ws, items[i:i + size], src, "pasted list")
                 new += r["declared"]
+                if group:
+                    try:
+                        _G.assign_assets(self.ws, r["ids"], group)
+                    except _G.GroupError as e:
+                        job.note(f"group not applied: {e}")
                 known += r["already_known"]
                 done = min(i + size, total)
                 job.progress = {"done": done, "total": total, "unit": "assets"}
@@ -345,10 +446,10 @@ class Jobs:
             self._remember(job)
 
     # ---------------------------------------------------------------------------------------------- steps
-    def _run(self, job: Job, req: dict, net: list, conns: list):
+    def _run(self, job: Job, req: dict, net: list, conns: list, sel_group: dict | None = None):
         try:
             if net:
-                self._network(job, net, req)
+                self._network(job, net, req, sel_group)
                 if req.get("ssh"):
                     self._ssh(job, net, req)
             for kind, cid in conns:
@@ -391,7 +492,7 @@ class Jobs:
             return None
         return a["values"]["authorized_by"].strip()
 
-    def _network(self, job: Job, net: list, req: dict):
+    def _network(self, job: Job, net: list, req: dict, group: dict | None = None):
         st = job.step(f"Probe {plural(len(net), 'asset')} over the network")
         extra = [int(p) for p in (req.get("ports") or [])]
         t = scan_targets(net, extra)
@@ -403,9 +504,9 @@ class Jobs:
             st["status"], st["detail"] = "skipped", "Not authorised: these assets stay not assessed"
             return
         cidr_ports = sorted(set(t["ports"]) | set(extra)) or ([443] if t["cidrs"] else [])
-        self._scan_batches(job, st, by, t["groups"], t["cidrs"], cidr_ports, int(req.get("rate") or 10), req.get("excluded"), "assessment")
+        self._scan_batches(job, st, by, t["groups"], t["cidrs"], cidr_ports, int(req.get("rate") or 10), req.get("excluded"), "assessment", group=group)
 
-    def _scan_batches(self, job: Job, st: dict, by: str, groups: list, cidrs: list, cidr_ports: list, rate: int, excluded, label: str):
+    def _scan_batches(self, job: Job, st: dict, by: str, groups: list, cidrs: list, cidr_ports: list, rate: int, excluded, label: str, group: dict | None = None):
         """Run the authorised scan in batches and ingest each batch as it finishes, so findings and coverage update
         after every batch, and Cancel stops between batches keeping what was already ingested. The batch size adapts
         so even a 2-target scan shows per-target progress, while a 90000-target run stays bounded. Each batch's
@@ -445,7 +546,7 @@ class Jobs:
         st["status"] = "running"
         if len(unit_groups) <= 1 and len(cidrs) <= 1:                  # one batch total: one run, one ingest (as before)
             try:
-                r = active_scan(self.ws, by, [h for g in groups for h in g["hosts"]], cidrs, cidr_ports or [443], rate, excluded, label, groups, on_target=on_target)
+                r = active_scan(self.ws, by, [h for g in groups for h in g["hosts"]], cidrs, cidr_ports or [443], rate, excluded, label, groups, on_target=on_target, group=group)
                 st["status"], st["detail"] = "done", summary_line(r)
             except (ScopeError, ValueError) as e:
                 st["status"], st["detail"] = "failed", str(e)
@@ -462,10 +563,10 @@ class Jobs:
         throttled = 0
 
         def one_batch(gs):
-            return active_scan(self.ws, by, [h for g in gs for h in g["hosts"]], [], [], rate_each, excluded, label, gs, on_target=on_target)
+            return active_scan(self.ws, by, [h for g in gs for h in g["hosts"]], [], [], rate_each, excluded, label, gs, on_target=on_target, group=group)
 
         def one_cidr(c):
-            return active_scan(self.ws, by, [], [c], cidr_ports or [443], rate_each, excluded, label)
+            return active_scan(self.ws, by, [], [c], cidr_ports or [443], rate_each, excluded, label, group=group)
 
         units = [(one_batch, gs, sum(len(g["hosts"]) * len(g["ports"]) for g in gs), False) for gs in unit_groups] + [(one_cidr, c, 1, True) for c in cidrs]
         confirmed = 0                                              # units accounted for by COMPLETED batches (a range = 1)

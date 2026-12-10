@@ -19,7 +19,7 @@ from ..kb import data as D
 from ..model import Observation, make_asset
 from . import tlswire as W
 from .base import Ctx, classify_ip_exposure
-from .certs import cert_observations
+from .certs import _readable_cert_name, cert_covers, cert_observations
 
 DEFAULT_PORT_PROTO = {22: "ssh", 25: "smtp-starttls", 587: "smtp-starttls", 143: "imap-starttls", 110: "pop3-starttls",
                       389: "ldap-starttls",
@@ -360,6 +360,7 @@ def probe_tls(ctx: Ctx, ep, host: str, port: int, proto: str, snis: list[str] | 
     sni = use[0] if use else _sni(host)
     R: dict = {"versions": {}, "groups_supported": [], "negotiated": None, "tls12": None, "suites12": [], "suites13": [],
                "certs": [], "cert_source": None, "errors": [], "probes": 0, "sni_names": use, "sni_certs": [], "sni_capped": capped}
+    R["sni_used"] = sni          # tls_observations needs it for the leaf-covers-hostname check
 
     def run(hello, label):
         R["probes"] += 1
@@ -553,12 +554,36 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
     # certificate chain
     chain = R.get("certs") or []
     ver = R.get("trust_verify")
+    # C9: does the presented LEAF certificate cover the scanned hostname? (only when a name was sent
+    # as SNI - an IP scan claims no name, so there is nothing to mismatch). Read-only name match.
+    leaf_mismatch = None
+    _sni_used = R.get("sni_used")
+    if chain and _sni_used:
+        from . import x509 as _x509
+        try:
+            leaf = _x509.parse_certificate(chain[0])
+            if not leaf.is_ca and not cert_covers(leaf, _sni_used):
+                leaf_mismatch = leaf
+        except _x509.DERError:
+            pass
     for i, der in enumerate(chain[:10]):
+        extra = {"chain_position": i, "chain_source": R.get("cert_source"), "trust_tags": [] if i == 0 else [],
+                 **_chain_trust_attrs(ver, der)}
+        if i == 0 and leaf_mismatch is not None:
+            extra["covers_hostname"] = False
         cert_observations(ctx, ep, der, f"{loc}#cert{i}", M, kind="confirmed_observed", usage="observed_in_use",
-                          extra_attrs={"chain_position": i, "chain_source": R.get("cert_source"), "trust_tags": [] if i == 0 else [],
-                                       **_chain_trust_attrs(ver, der)},
+                          extra_attrs=extra,
                           limitations=["certificate as presented by the server; trust-path validation not performed" if not (ver or {}).get("verified")
                                       else "trust path validated against the " + (ver.get("source") or "platform") + " trust store"])
+    if leaf_mismatch is not None:
+        names = [_readable_cert_name(leaf_mismatch.subject, leaf_mismatch.serial)] + list(leaf_mismatch.san_dns[:5])
+        ctx.emit(Observation(asset_id=ep.id, category="config", algorithm="CERT-HOSTNAME-MISMATCH", method=M, evidence_kind="confirmed_observed",
+                             location=loc, usage_state="observed_in_use", api="tls.leaf_name_mismatch",
+                             title="Presented certificate does not cover the scanned hostname",
+                             detail={"scanned_hostname": _sni_used, "certificate_names": names, "subject": leaf_mismatch.subject},
+                             attrs={"scanned_hostname": _sni_used, "cert_names": names, "covers_hostname": False,
+                                    "serial": leaf_mismatch.serial[:16], "subject": leaf_mismatch.subject},
+                             limitations=["the certificate was presented for this hostname during our handshake; a name-matching client would reject it"]))
     # certificates fetched per hostname (same address, SNI selects the certificate actually served)
     for sc in R.get("sni_certs", []):
         sver = sc.get("trust_verify")
@@ -645,7 +670,8 @@ def _emit_suite_families(ctx, ep, fams: dict, loc, method):
                                  usage_state=usage, role="key_establishment", api="tls.suites.rsa_kex",
                                  title=f"Static RSA key transport: {len(suites)} suite(s) without forward secrecy ({', '.join(suites)})",
                                  detail={"suites": suites},
-                                 attrs={"protocol": "tls", "classical_flags": [("medium", "static RSA key transport: no forward secrecy; recorded sessions are exposed if the key ever leaks")],
+                                 attrs={"protocol": "tls", "static_rsa_key_transport": True,
+                                        "classical_flags": [("medium", "static RSA key transport: no forward secrecy; recorded sessions are exposed if the key ever leaks")],
                                         "passive_collection_possible": True}))
         elif kind == "mac":
             mac = key[1]

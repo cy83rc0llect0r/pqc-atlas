@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS assets(
   id TEXT PRIMARY KEY, type TEXT, name TEXT, core_type TEXT, core_json TEXT, attrs_json TEXT DEFAULT '{}',
   class_state TEXT DEFAULT 'confirmed', class_reason TEXT DEFAULT '', parent_id TEXT, source_ids_json TEXT DEFAULT '[]',
   first_seen TEXT, last_seen TEXT, last_assessed TEXT, cov_status TEXT DEFAULT 'unknown', cov_json TEXT DEFAULT '{}',
-  owner TEXT DEFAULT '', team TEXT DEFAULT '', criticality TEXT DEFAULT '', exposure TEXT DEFAULT 'unknown', tags_json TEXT DEFAULT '[]', declared INTEGER DEFAULT 0, archived INTEGER DEFAULT 0);
+  owner TEXT DEFAULT '', team TEXT DEFAULT '', criticality TEXT DEFAULT '', exposure TEXT DEFAULT 'unknown', tags_json TEXT DEFAULT '[]', declared INTEGER DEFAULT 0, archived INTEGER DEFAULT 0, group_id TEXT);
 CREATE INDEX IF NOT EXISTS ix_assets_type ON assets(type);
 CREATE INDEX IF NOT EXISTS ix_assets_parent ON assets(parent_id);
 CREATE TABLE IF NOT EXISTS relationships(id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT, dst TEXT, kind TEXT, state TEXT DEFAULT 'inferred', source_id TEXT, created TEXT, UNIQUE(src,dst,kind));
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, entity T
 CREATE INDEX IF NOT EXISTS ix_events_entity ON events(entity, entity_id);
 CREATE TABLE IF NOT EXISTS metrics(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, run_id TEXT, label TEXT, json TEXT);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS asset_groups(id TEXT PRIMARY KEY, name TEXT, name_key TEXT UNIQUE, description TEXT DEFAULT '', created TEXT);
 """
 
 FINDING_STATUSES = ("open", "triaged", "in_progress", "mitigated", "resolved", "accepted_risk", "false_positive")
@@ -65,6 +66,17 @@ class Workspace:
         self.db.execute("PRAGMA synchronous=NORMAL")
         with self._lock:
             self.db.executescript(SCHEMA)
+            # migration (idempotent, version-marked): asset groups. Existing assets keep group_id
+            # NULL = the built-in "Ungrouped" group; existing runs keep group_ids '' = Ungrouped.
+            # Nothing is lost and behaviour is unchanged until a group is created.
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(assets)")}
+            if "group_id" not in cols:
+                self.db.execute("ALTER TABLE assets ADD COLUMN group_id TEXT")
+            rcols = {r["name"] for r in self.db.execute("PRAGMA table_info(runs)")}
+            if "group_ids" not in rcols:
+                self.db.execute("ALTER TABLE runs ADD COLUMN group_ids TEXT DEFAULT ''")
+            self.db.execute("CREATE INDEX IF NOT EXISTS ix_assets_group ON assets(group_id)")
+            self.db.execute("INSERT OR REPLACE INTO settings(k, v) VALUES('schema_asset_groups', '1')")
         self.seed_taxonomy()
 
     # -- low level ---------------------------------------------------------------------------------------------------

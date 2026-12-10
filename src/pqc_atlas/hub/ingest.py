@@ -129,6 +129,7 @@ def _merge_ports(attrs_json: str, new) -> str:
 def _declare(ws: Workspace, items: list[dict], source_id: str, label: str) -> dict:
     """items: {name, wtype, attrs}. Stored as DECLARED, not assessed: nothing about them has been observed."""
     n_new = n_exist = 0
+    ids: list = []
     now = now_iso()
     for it in items:
         wt = it["wtype"]
@@ -144,7 +145,8 @@ def _declare(ws: Workspace, items: list[dict], source_id: str, label: str) -> di
                        status={"status": "not_assessed", "reason": "declared by import: nothing about this asset has been observed or probed"}, class_state=it.get("class_state", "inferred"),
                        class_reason=it.get("reason", ""), now=now)
         n_exist, n_new = (n_exist + 1, n_new) if existed else (n_exist, n_new + 1)
-    return {"declared": n_new, "already_known": n_exist}
+        ids.append(a.id)
+    return {"declared": n_new, "already_known": n_exist, "ids": ids}
 
 
 def items_from_hostlist(text: str) -> list[dict]:

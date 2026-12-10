@@ -109,7 +109,7 @@ async function retryLLM(label) {
     if (j.status !== "done") throw new Error((j.steps[0] && j.steps[0].detail) || "the run failed");
     const rep = j.result && j.result.report;
     modal(h("h2", {}, "Report written"), h("p", {}, `Written by ${rep.model}. It is kept under Reports.`),
-      h("div", { class: "fix" }, h("button", { class: "pri", onclick: closeModal }, "Close"), " ", h("button", { onclick: () => { closeModal(); go("#/export"); } }, "Open in Reports")));
+      h("div", { class: "fix" }, h("button", { class: "pri", onclick: closeModal }, "Close"), " ", h("button", { onclick: () => { closeModal(); go("#/reports"); } }, "Open in Reports")));
     return { report: rep };
   } catch (e) {
     modal(h("h2", {}, "Could not write the report"), h("div", { class: "note err" }, String(e.message || e)),
@@ -119,16 +119,20 @@ async function retryLLM(label) {
   }
 }
 
-const NAV = [["", "Overview"], ["inventory", "Assets"], ["findings", "Findings"], ["coverage", "Coverage"], ["migration", "Roadmap"], ["connections", "Connections"], ["activity", "Activity"], ["export", "Reports"], ["settings", "Settings"]];
+const NAV = [["", "Overview"], ["assets", "Assets"], ["groups", "Groups"], ["findings", "Findings"], ["coverage", "Coverage"], ["roadmap", "Roadmap"], ["connections", "Connections"], ["activity", "Activity"], ["reports", "Reports"], ["settings", "Settings"]];
 // Sidebar icons: inline stroke SVGs (feather-style, 24x24 viewBox). Built with createElementNS only — no HTML-string APIs, CSP-safe.
 const ICONS = {
   "": "M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z|M9 22V12h6v10",
+  assets: "M12 2 2 7l10 5 10-5-10-5z|M2 17l10 5 10-5|M2 12l10 5 10-5",
   inventory: "M12 2 2 7l10 5 10-5-10-5z|M2 17l10 5 10-5|M2 12l10 5 10-5",
   findings: "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z|M12 9v4|M12 17h.01",
   coverage: "M22 11.08V12a10 10 0 1 1-5.93-9.14|M22 4 12 14.01l-3-3",
+  groups: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2|M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8|M23 21v-2a4 4 0 0 0-3-3.87|M16 3.13a4 4 0 0 1 0 7.75",
+  roadmap: "M4 20h16|M4 20V4|M8 16h4v-4h4V8h4",
   migration: "M4 20h16|M4 20V4|M8 16h4v-4h4V8h4",
   connections: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71|M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
   activity: "M22 12h-4l-3 9L9 3l-3 9H2",
+  reports: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4|M7 10l5 5 5-5|M12 15V3",
   export: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4|M7 10l5 5 5-5|M12 15V3",
   settings: "M4 21v-7|M4 10V3|M12 21v-9|M12 8V3|M20 21v-5|M20 12V3|M1 14h6|M9 8h6|M17 16h6"
 };
@@ -145,13 +149,13 @@ function svgIcon(name) {
   });
   return s;
 }
-const PARENT = { asset: "inventory", add: "inventory", job: "inventory" };
+const PARENT = { asset: "assets", add: "assets", job: "assets" };
 async function route() {
   const [, a, b] = (location.hash || "#/").split("/");
   const k = (a || "").split("?")[0];
   $("#links").replaceChildren(...NAV.map(([r, l]) => h("a", { href: "#/" + r, class: (PARENT[k] || k) === r ? "on" : "" }, svgIcon(r), l)));
   closeModal();
-  const V = { "": overview, add: addView, login: loginView, inventory: inventoryView, findings: findingsView, coverage: coverageView, migration: roadmapView, connections: connectionsView, export: reportsView, activity: activityView, settings: settingsView, asset: () => assetView(decodeURIComponent(b || "")), job: () => jobView(b) };
+  const V = { "": overview, add: addView, login: loginView, assets: inventoryView, inventory: inventoryView, groups: groupsView, findings: findingsView, coverage: coverageView, roadmap: roadmapView, migration: roadmapView, connections: connectionsView, reports: reportsView, export: reportsView, activity: activityView, settings: settingsView, asset: () => assetView(decodeURIComponent(b || "")), job: () => jobView(b) };
   await guard(() => (V[k] || overview)());
 }
 // One Server-Sent-Events stream for all job state: the server pushes the full snapshot the moment anything changes
@@ -233,10 +237,12 @@ function remedy(method) {
 }
 
 // ------------------------------------------------------------------------------------------------------------ assess dialog + jobs
-async function assessDialog(items) {
+async function assessDialog(items, group) {
+  // group mode: ONE click on a group assesses it - the dialog is IDENTICAL to the asset one
+  // (auth, ports, rate, SSH, plain-language report, connected sources); the body sends groups.
   const conns = (await api("/api/connectors")).connectors.filter((c) => c.live && c.category === "cdn");
   const creds = (await api("/api/credentials")).credentials;
-  const net = items.filter((a) => SCANNABLE.has(a.type));
+  const net = group ? [{ id: "group", name: group.name, type: "network_endpoint", ports: "" }] : items.filter((a) => SCANNABLE.has(a.type));
   const by = h("input", { type: "text", placeholder: "Ticket ID or approver name", value: lastAuth }), ok = h("input", { type: "checkbox" });
   const ports = h("input", { type: "text", placeholder: "For example 443, 22. Leave empty to use 443." });
   const rate = h("input", { type: "number", min: 1, max: 50, value: "10", title: "Handshakes per second, written to the audit log" });
@@ -250,14 +256,17 @@ async function assessDialog(items) {
   by.addEventListener("input", gate); ok.addEventListener("change", gate); gate();
   start.addEventListener("click", () => guard(async () => {
     lastAuth = by.value.trim();
-    const body = { asset_ids: items.map((a) => a.id), authorized_by: lastAuth, confirm_authorized: ok.checked, ssh: ssh.checked, llm_report: llm.checked, ports: ports.value.split(/[\s,]+/).map(Number).filter(Boolean), rate: Math.max(1, Math.min(50, Number(rate.value) || 10)), connectors: [], credential_ids: [] };
+    const body = group ? { groups: [group.name] } : { asset_ids: items.map((a) => a.id) };
+    Object.assign(body, { authorized_by: lastAuth, confirm_authorized: ok.checked, ssh: ssh.checked, llm_report: llm.checked, ports: ports.value.split(/[\s,]+/).map(Number).filter(Boolean), rate: Math.max(1, Math.min(50, Number(rate.value) || 10)), connectors: [], credential_ids: [] });
     rows.filter((r) => r.box.checked).forEach((r) => { (r.body.connectors || []).forEach((k) => body.connectors.push(k)); (r.body.credential_ids || []).forEach((k) => body.credential_ids.push(k)); });
     const j = await api("/api/jobs", { method: "POST", json: body });
     go("#/job/" + j.id);
   }));
-  modal(h("h2", {}, "Assess"),
-    net.length ? h("div", {}, h("p", {}, `Probe ${net.length} asset${net.length > 1 ? "s" : ""} over the network. This sends TLS and SSH handshakes only, with no logins and no application data.`),
-      h("p", { class: "small muted" }, net.slice(0, 6).map((a) => a.name + (a.ports ? " (port " + a.ports + ")" : "")).join(", ") + (net.length > 6 ? ` and ${net.length - 6} more` : "")),
+  modal(h("h2", {}, group ? `Assess group '${group.name}'` : "Assess"),
+    net.length ? h("div", {}, h("p", {}, group
+        ? `Probe the ${group.asset_count} asset${group.asset_count === 1 ? "" : "s"} of group '${group.name}' over the network. Other groups are never touched: no probe, no DNS lookup, no stored-data change. This produces the group's own run.`
+        : `Probe ${net.length} asset${net.length > 1 ? "s" : ""} over the network. This sends TLS and SSH handshakes only, with no logins and no application data.`),
+      group ? null : h("p", { class: "small muted" }, net.slice(0, 6).map((a) => a.name + (a.ports ? " (port " + a.ports + ")" : "")).join(", ") + (net.length > 6 ? ` and ${net.length - 6} more` : "")),
       h("label", {}, "Authorisation reference ", h("small", {}, "(required, written to the audit log)")), by,
       noPorts.length ? [h("label", {}, `Ports for ${noPorts.length === net.length ? "these assets" : noPorts.slice(0, 3).map((a) => a.name).join(", ") + (noPorts.length > 3 ? " and others" : "")}`, h("small", {}, " (they have none saved; empty uses 443)")), ports] : h("p", { class: "help" }, "Each asset is probed only on the ports saved on it."),
       h("label", {}, "Handshakes per second ", h("small", {}, "(the rate you authorise; a higher rate is a faster run - reachable targets need ~20-30 handshakes each, so the rate, not the thread count, sets the speed)")), rate,
@@ -321,7 +330,7 @@ async function jobView(id) {
       ].filter(Boolean));
     rest.replaceChildren(...[
       j.report ? h("div", { class: "card" }, h("h2", {}, "Plain-language report"), h("p", { class: "help" }, `Written by ${j.report.model} (${j.report.provider}). Sent: ${j.report.sent}. It rewrites the findings; it is not an assessment.`), md(j.report.text), h("p", {}, h("button", { onclick: () => navigator.clipboard.writeText(j.report.text).then(() => toast("Copied")) }, "Copy"), " ", h("button", { onclick: async () => { if (await retryLLM("Rewriting the report")) fetchOnce(); } }, "Write a better one"))) : null,
-      !active ? h("div", { class: "card" }, h("p", {}, j.status === "done" ? "Finished. Anything skipped or failed stays visible as a gap." : "Stopped."), h("a", { href: "#/inventory" }, "Assets"), " · ", h("a", { href: "#/findings" }, "Findings"), " · ", h("a", { href: "#/coverage" }, "Coverage")) : null].filter(Boolean));
+      !active ? h("div", { class: "card" }, h("p", {}, j.status === "done" ? "Finished. Anything skipped or failed stays visible as a gap." : "Stopped."), h("a", { href: "#/assets" }, "Assets"), " · ", h("a", { href: "#/findings" }, "Findings"), " · ", h("a", { href: "#/coverage" }, "Coverage")) : null].filter(Boolean));
     logCard.style.display = j.log.length ? "" : "none";   // in place: open state and selection are untouched
     logPre.textContent = j.log.join("\n");
   };
@@ -406,7 +415,7 @@ async function overview() {
     const next = [];
     if (!d.assets_total) next.push(["Add your first assets", "Upload files, paste a list, or connect a source.", h("button", { class: "pri", onclick: () => go("#/add") }, "Add assets")]);
     const gapN = notAss + (cov.partially_assessed || 0);
-    if (gapN) next.push([`${gapN} asset${gapN > 1 ? "s are" : " is"} not fully checked`, "Open them to see what is missing and how to close it.", h("button", { onclick: () => go("#/inventory?coverage=gaps") }, "Review")]);
+    if (gapN) next.push([`${gapN} asset${gapN > 1 ? "s are" : " is"} not fully checked`, "Open them to see what is missing and how to close it.", h("button", { onclick: () => go("#/assets?coverage=gaps") }, "Review")]);
     if (!conns.length) next.push(["Connect a CDN account", "Read-only keys, stored encrypted, to see what you can't probe from outside.", h("button", { onclick: () => go("#/connections") }, "Connect")]);
     if ((d.open_by_priority.P1 || 0) + (d.open_by_priority.P0 || 0)) next.push([`${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0)} high-priority finding${(d.open_by_priority.P0 || 0) + (d.open_by_priority.P1 || 0) > 1 ? "s" : ""}`, "Start with these.", h("button", { onclick: () => go("#/findings?priority=P0,P1") }, "Open")]);
     if (d.hndl_unknown_needs_context) next.push([`${d.hndl_unknown_needs_context} finding${d.hndl_unknown_needs_context > 1 ? "s need" : " needs"} data context`, "Confidentiality lifetime is unknown, so the priority is deliberately held at P3. Record retention and sensitivity to refine it.", h("button", { onclick: () => go("#/findings?track=quantum_migration") }, "Review")]);
@@ -427,6 +436,7 @@ let lastAuth = "";
 let addTab = "ip";
 async function addView() {
   const props = await api("/api/proposals");
+  try { window.__groupsCache = (await api("/api/groups")).groups; } catch (e) { window.__groupsCache = []; }
   const body = h("div", {}), tabs = h("div", { class: "tabs" });
   const T = [["ip", "IP and port", () => hostsTab("ip")], ["domain", "Domain", () => hostsTab("domain")], ["ssh", "SSH", () => hostsTab("ssh")], ["cdn", "CDN", cdnTab]];
   const draw = () => { tabs.replaceChildren(...T.map(([k, l]) => h("button", { class: addTab === k ? "on" : "", onclick: () => { addTab = k; draw(); } }, l))); body.replaceChildren(T.find((t) => t[0] === addTab)[2]()); };
@@ -439,6 +449,9 @@ async function addView() {
 function hostsTab(kind) {
   const L = { ip: ["IP addresses", "One per line. Ranges (10.0.0.0/24), host:port (172.16.0.5:8000) and URLs (https://172.16.0.5:8000/x) work too.", "192.0.2.10\n192.0.2.11:8443\n198.51.100.0/24"], domain: ["Domains", "One per line, for example example.com.", "example.com\napi.example.com"], ssh: ["SSH servers", "One host name or IP per line.", "192.0.2.10\nserver.example.com"] }[kind];
   const ta = h("textarea", { rows: 6, placeholder: L[2] }), ports = h("input", { type: "text", placeholder: kind === "ssh" ? "22" : "443, 8443", value: kind === "ssh" ? "22" : "" }), out = h("div", {});
+  const groups = (window.__groupsCache || []);
+  const grp = h("input", { type: "text", list: "gl", placeholder: "Group (leave empty for Ungrouped)" });
+  const grpList = h("datalist", { id: "gl" }, groups.map((g) => h("option", { value: g.name })));
   const sub = kind === "domain" ? h("input", { type: "checkbox" }) : null;
   const go1 = () => guard(async () => {
     const pp = ports.value.replace(/\s+/g, "");
@@ -462,14 +475,16 @@ function hostsTab(kind) {
     names = [...new Set(names)];
     if (!names.length) return toast("Enter at least one value", true);
     const text = names.map((n) => (pp && !/:\d/.test(n) && !/^https?:\/\//i.test(n) ? `${n}:${pp}` : n)).join("\n");   // URLs and explicit ports are left alone: the backend reads the port from the text
-    const r = await api("/api/assets/bulk-text", { method: "POST", json: { text } });
+    const r = await api("/api/assets/bulk-text", { method: "POST", json: { text, group: grp.value.trim() } });
     ta.value = "";
-    watchJobInline(r.job_id, out, (done) => out.replaceChildren(h("div", { class: "note ok" }, done + ".", " ", h("button", { onclick: () => go("#/inventory") }, "Go to Assets"),
+    watchJobInline(r.job_id, out, (done) => out.replaceChildren(h("div", { class: "note ok" }, done + ".", " ", h("button", { onclick: () => go("#/assets") }, "Go to Assets"),
       " ", kind === "ssh" ? h("span", { class: "help" }, "Choose Assess there, with SSH ticked, to log in.") : h("span", { class: "help" }, "Choose Assess there to probe them."))));
     if (notes.length) out.append(h("div", { class: "note" }, notes.join(" · "), sub ? h("div", { class: "help" }, "Subdomains come from public certificate logs, so only names that ever had a logged certificate appear. The list is never complete.") : null));
   });
   return h("div", { class: "card" }, h("label", {}, L[0], h("br"), h("small", {}, L[1])), ta,
     h("label", {}, kind === "ssh" ? "SSH port" : "Ports ", h("small", {}, kind === "ssh" ? " (default 22)" : " (optional: with none, 443 is used when you assess)")), ports,
+    grpList,
+    h("label", {}, "Group ", h("small", {}, " (choose or type a new name; empty = Ungrouped)")), grp,
     sub ? h("label", { class: "inl" }, sub, h("span", {}, "Also add subdomains", h("div", { class: "help" }, "Looked up from public certificate logs. Nothing is sent to your domain."))) : null,
     kind === "ssh" ? h("p", { class: "help" }, "The login (username and password or key) is asked for when you assess, and is never stored unless you choose to.") : null,
     h("p", {}, h("button", { class: "pri", onclick: go1 }, "Add")), out);
@@ -504,7 +519,7 @@ function proposalCard(p) {
     const j = await waitJob(r.job_id);
     if (j.status !== "done") return box.replaceChildren(head, h("div", { class: "note err" }, (j.steps[0] && j.steps[0].detail) || "The import failed; open the run for the reason."));
     const res = (j.result && j.result.result) || {}, n = res.assets ?? res.declared;
-    box.replaceChildren(h("b", {}, p.artifact.filename), h("div", { class: "note ok" }, res.note || `Imported${n != null ? ": " + n + " asset" + (n === 1 ? "" : "s") : ""}${res.findings != null ? ", " + res.findings + " finding" + (res.findings === 1 ? "" : "s") : ""}.`), h("a", { href: "#/inventory" }, "View assets"), " · ", h("a", { href: "#/findings" }, "View findings"));
+    box.replaceChildren(h("b", {}, p.artifact.filename), h("div", { class: "note ok" }, res.note || `Imported${n != null ? ": " + n + " asset" + (n === 1 ? "" : "s") : ""}${res.findings != null ? ", " + res.findings + " finding" + (res.findings === 1 ? "" : "s") : ""}.`), h("a", { href: "#/assets" }, "View assets"), " · ", h("a", { href: "#/findings" }, "View findings"));
   });
   const head = h("div", {}, h("b", {}, p.artifact.filename), " ", h("span", { class: "muted small" }, `${(p.artifact.size / 1024).toFixed(1)} KB`));
   if (p.needs_confirmation) {
@@ -542,7 +557,7 @@ function watchJobInline(id, out, after) {
 function pasteTab() {
   const ta = h("textarea", { rows: 9, placeholder: "example.com\nwww.example.com\n192.0.2.10\n192.0.2.0/24\nhttps://api.example.com/v1\nexample.com:443,8443" }), out = h("div", {});
   return h("div", { class: "card" }, h("label", {}, "One host, domain, IP, range or URL per line", h("br"), h("small", {}, "The type is worked out from each value. Add ports after a colon (example.com:443,8443): the same host with several ports stays one asset.")), ta,
-    h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/assets/bulk-text", { method: "POST", json: { text: ta.value } }); ta.value = ""; watchJobInline(r.job_id, out, (done) => out.replaceChildren(h("div", { class: "note ok" }, done + ".", " ", h("button", { onclick: () => go("#/inventory") }, "Go to Assets")))); }) }, "Add")), out);
+    h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { const r = await api("/api/assets/bulk-text", { method: "POST", json: { text: ta.value } }); ta.value = ""; watchJobInline(r.job_id, out, (done) => out.replaceChildren(h("div", { class: "note ok" }, done + ".", " ", h("button", { onclick: () => go("#/assets") }, "Go to Assets")))); }) }, "Add")), out);
 }
 function oneTab() {
   const f = { name: h("input", { type: "text" }), type: h("select", {}, h("option", { value: "" }, "Work it out from the name")), owner: h("input", { type: "text" }), team: h("input", { type: "text" }), crit: h("select", {}, ["", "low", "medium", "high", "critical"].map((x) => h("option", { value: x }, x ? cap(x) : "Not set"))), ports: h("input", { type: "text", placeholder: "443, 8443" }) };
@@ -564,7 +579,9 @@ async function inventoryView() {
   const pre = Object.fromEntries(new URLSearchParams((location.hash.split("?")[1] || "")));
   const types = (await api("/api/types")).types.filter((t) => t.assets);
   const cdnProviders = (await api("/api/cdn-ranges")).providers || [];   // the filter select; empty when no ranges are stored
+  const groups = (await api("/api/groups")).groups;
   const f = { q: h("input", { type: "text", placeholder: "Search assets" }), type: h("select", {}, h("option", { value: "" }, "All types"), types.map((t) => h("option", { value: t.id }, `${t.label} (${t.assets})`))),
+              grp: h("select", {}, h("option", { value: "" }, "Any group"), groups.map((g) => h("option", { value: g.name, selected: pre.group === g.name }, `${g.name} (${g.asset_count})`))),
               cov: h("select", {}, h("option", { value: "" }, "Any coverage"), h("option", { value: "gaps", selected: pre.coverage === "gaps" }, "Not fully checked"), COV.map((c) => h("option", { value: c, selected: pre.coverage === c }, cap(c)))),
               cdn: h("select", {}, h("option", { value: "" }, "Any CDN"), cdnProviders.map((p) => h("option", { value: p, selected: pre.cdn === p }, "behind " + p))) };
   const holder = h("div", {}), selbar = h("div", {}), picked = new Map(); let last = []; let offset = 0;
@@ -580,13 +597,18 @@ async function inventoryView() {
     } while (batch.length === 2000);
     drawSel(); load();
   }) });
-  const drawSel = () => selbar.replaceChildren(picked.size ? h("div", { class: "sel" }, h("b", {}, `${picked.size} selected`), h("button", { class: "pri", onclick: () => assessDialog([...picked.values()]) }, "Assess…"),
-    h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${picked.size} asset${picked.size > 1 ? "s" : ""}, their ports and findings? This cannot be undone.`)) return; const r = await api("/api/assets/bulk-delete", { method: "POST", json: { ids: [...picked.keys()] } }); const j = await waitJob(r.job_id); if (j.status !== "done") return toast("Delete failed: open the run for the reason", true); toast((j.result && j.result.deleted) + " deleted"); picked.clear(); load(); }) }, "Delete…"), h("button", { onclick: () => { picked.clear(); load(); } }, "Clear")) : "");
+  const moveTo = h("input", { type: "text", list: "gl2", placeholder: "Move to group (empty = Ungrouped)", style: "width:220px;margin:0 .5rem 0 0" });
+  const gl2 = h("datalist", { id: "gl2" }, groups.map((g) => h("option", { value: g.name })));
+  const drawSel = () => selbar.replaceChildren(...(picked.size ? [gl2, h("div", { class: "sel" }, h("b", {}, `${picked.size} selected`), moveTo,
+    h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/groups/assign", { method: "POST", json: { asset_ids: [...picked.keys()], group: moveTo.value.trim() } }); toast("Moved to group"); picked.clear(); load(); }) }, "Move to group"),
+    h("button", { class: "pri", onclick: () => assessDialog([...picked.values()]) }, "Assess…"),
+    h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${picked.size} asset${picked.size > 1 ? "s" : ""}, their ports and findings? This cannot be undone.`)) return; const r = await api("/api/assets/bulk-delete", { method: "POST", json: { ids: [...picked.keys()] } }); const j = await waitJob(r.job_id); if (j.status !== "done") return toast("Delete failed: open the run for the reason", true); toast((j.result && j.result.deleted) + " deleted"); picked.clear(); load(); }) }, "Delete…"),
+    h("button", { onclick: () => { picked.clear(); load(); } }, "Clear"))] : []));
   const load = () => guard(async () => {
-    const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, cdn: f.cdn.value, children: kids.checked ? "1" : "", limit: 10, offset })); last = d.items;
-    holder.replaceChildren(table([selAll, "Name", "Type", "Coverage", "Open findings", "Owner", ""], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }),
+    const d = await api("/api/assets?" + qs({ q: f.q.value, type: f.type.value, coverage: f.cov.value, cdn: f.cdn.value, group: f.grp.value, children: kids.checked ? "1" : "", limit: 10, offset })); last = d.items;
+    holder.replaceChildren(table([selAll, "Name", "Type", "Group", "Coverage", "Open findings", "Owner", ""], d.items.map((a) => ({ id: a.id, cells: [h("input", { type: "checkbox", checked: picked.has(a.id), onclick: (e) => { e.stopPropagation(); e.target.checked ? picked.set(a.id, a) : picked.delete(a.id); drawSel(); } }),
       h("span", {}, a.name, a.ports ? h("small", { class: "muted" }, " : " + a.ports) : null, a.children ? h("small", { class: "muted" }, ` · ${a.children} service${a.children > 1 ? "s" : ""}`) : null,
-        (a.cdn || []).map((p) => badge("cdn", "behind " + p))), cap(a.type), badge(a.coverage), a.open_findings || "—", a.owner || "—",
+        (a.cdn || []).map((p) => badge("cdn", "behind " + p))), cap(a.type), a.group_name || "Ungrouped", badge(a.coverage), a.open_findings || "—", a.owner || "—",
       h("span", { class: "noprint" }, SCANNABLE.has(a.type) ? h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); assessDialog([a]); } },
         a.coverage === "assessed" ? "Re-assess" : "Assess…") : null)] })), (r) => go("#/asset/" + enc(r.id))),
       pager(d.total, offset, 10, (o) => { offset = o; load(); }));
@@ -594,9 +616,9 @@ async function inventoryView() {
     selAll.indeterminate = !selAll.checked && last.some((a) => picked.has(a.id));
     drawSel();
   });
-  [f.q].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.type, f.cov, f.cdn, kids].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
+  [f.q].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.type, f.cov, f.cdn, f.grp, kids].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
   page("Assets", "Everything discovered or declared, with how much of it was actually checked.", addBtn(),
-    h("div", { class: "bar" }, f.q, f.type, f.cov, f.cdn, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" })),
+    h("div", { class: "bar" }, f.q, f.type, f.cov, f.cdn, f.grp, h("label", { class: "inl", style: "margin:0" }, kids, "Show ports and sub-items"), h("span", { class: "sp" })),
     selbar, holder);
   keepLive(load);                 // the table refreshes as batches land; filters, page and selection are kept
   load();
@@ -635,8 +657,8 @@ async function assetView(id) {
   const a0 = await api("/api/assets/" + enc(id));
   buildForm(a0);
   buildDyn(a0);
-  page(a0.name, `${cap(a0.type)} · ${a0.class_state === "confirmed" ? "type confirmed" : "type inferred"}${a0.class_reason ? " (" + a0.class_reason + ")" : ""}`, h("div", { class: "fix" }, SCANNABLE.has(a0.type) ? h("button", { class: "pri", onclick: () => assessDialog([a0]) }, "Assess…") : null, h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${a0.name}${a0.children?.length ? " and its " + a0.children.length + " sub-items" : ""}, with their findings? This cannot be undone.`) ) return; await api("/api/assets/" + enc(id), { method: "DELETE" }); toast("Deleted"); go("#/inventory"); }) }, "Delete")),
-    h("p", {}, h("a", { href: "#/inventory" }, "← Assets")), dyn,
+  page(a0.name, `${cap(a0.type)} · ${a0.class_state === "confirmed" ? "type confirmed" : "type inferred"}${a0.class_reason ? " (" + a0.class_reason + ")" : ""}`, h("div", { class: "fix" }, SCANNABLE.has(a0.type) ? h("button", { class: "pri", onclick: () => assessDialog([a0]) }, "Assess…") : null, h("button", { class: "dng", onclick: () => guard(async () => { if (!confirm(`Delete ${a0.name}${a0.children?.length ? " and its " + a0.children.length + " sub-items" : ""}, with their findings? This cannot be undone.`) ) return; await api("/api/assets/" + enc(id), { method: "DELETE" }); toast("Deleted"); go("#/assets"); }) }, "Delete")),
+    h("p", {}, h("a", { href: "#/assets" }, "← Assets")), dyn,
     trackedDetails("asset:" + id, "form", false, h("summary", {}, "Details and ownership"), form));
   keepLive(() => guard(async () => buildDyn(await api("/api/assets/" + enc(id)))));   // data cards update; the form never rebuilds
 }
@@ -646,7 +668,8 @@ const STATUSES = ["open", "triaged", "in_progress", "mitigated", "resolved", "ac
 async function findingsView() {
   const pre = Object.fromEntries(new URLSearchParams((location.hash.split("?")[1] || "")));
   const owners = await api("/api/owners");
-  const f = { q: h("input", { type: "text", placeholder: "Search findings" }), st: h("select", {}, h("option", { value: "" }, "Active"), STATUSES.map((s) => h("option", { value: s }, cap(s)))), pr: h("select", {}, h("option", { value: pre.priority || "" }, pre.priority ? "Priority " + pre.priority.replace(",", " and ") : "Any priority"), ["P0", "P1", "P2", "P3", "P4"].map((s) => h("option", { value: s }, s))), tr: h("select", {}, h("option", { value: "" }, "Any track"), ["classical_hygiene", "quantum_migration", "visibility_gap", "informational", "needs_investigation"].map((s) => h("option", { value: s }, cap(s)))), ac: h("select", {}, h("option", { value: "" }, "Any actionability"), ["yes_config_change", "yes_replace_or_reissue", "no_third_party", "none_yet_no_deployable_standard", "unknown"].map((s) => h("option", { value: s }, s.replace(/_/g, " ")))), ow: h("input", { type: "text", placeholder: "Owner", list: "ol" }), tm: h("input", { type: "text", placeholder: "Team", list: "tl" }) };
+  const groups = (await api("/api/groups")).groups;
+  const f = { q: h("input", { type: "text", placeholder: "Search findings" }), st: h("select", {}, h("option", { value: "" }, "Active"), STATUSES.map((s) => h("option", { value: s }, cap(s)))), pr: h("select", {}, h("option", { value: pre.priority || "" }, pre.priority ? "Priority " + pre.priority.replace(",", " and ") : "Any priority"), ["P0", "P1", "P2", "P3", "P4"].map((s) => h("option", { value: s }, s))), tr: h("select", {}, h("option", { value: "" }, "Any track"), ["classical_hygiene", "quantum_migration", "visibility_gap", "informational", "needs_investigation"].map((s) => h("option", { value: s }, cap(s)))), ac: h("select", {}, h("option", { value: "" }, "Any actionability"), ["yes_config_change", "yes_replace_or_reissue", "no_third_party", "none_yet_no_deployable_standard", "unknown"].map((s) => h("option", { value: s }, s.replace(/_/g, " ")))), gr: h("select", {}, h("option", { value: "" }, "Any group"), groups.map((g) => h("option", { value: g.name }, g.name))), ow: h("input", { type: "text", placeholder: "Owner", list: "ol" }), tm: h("input", { type: "text", placeholder: "Team", list: "tl" }) };
   const sel = new Set(), holder = h("div", {}), selbar = h("div", {}); let offset = 0;
   const assets = (await api("/api/assets?limit=2000")).items, byName = new Map(assets.map((a) => [a.name, a.id]));
   let assetId = pre.asset || "";
@@ -666,7 +689,7 @@ async function findingsView() {
   // filtered list instead (otherwise their matching findings would be invisible)
   const hasFilter = () => !!(f.q.value.trim() || f.st.value || f.pr.value || f.tr.value || f.ac.value || f.ow.value.trim() || f.tm.value.trim() || assetId);
   const load = () => guard(async () => {
-    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, actionability: f.ac.value, owner: f.ow.value, team: f.tm.value, limit: 10, offset, observations: posObs.checked ? "1" : "0", ...(assetId || hasFilter() ? {} : { nocdn: "1" }) }));
+    const d = await api("/api/findings?" + qs({ asset: assetId, q: f.q.value, status: f.st.value, priority: f.pr.value, track: f.tr.value, actionability: f.ac.value, group: f.gr.value, owner: f.ow.value, team: f.tm.value, limit: 10, offset, observations: posObs.checked ? "1" : "0", ...(assetId || hasFilter() ? {} : { nocdn: "1" }) }));
     const groups = new Map(); d.items.forEach((x) => { const g = groups.get(x.group_id) || { name: x.group_name, items: [] }; g.items.push(x); groups.set(x.group_id, g); });
     const rank = (g) => Math.min(...g.items.map((x) => String(x.priority).charCodeAt(1) || 9));
     const sorted = [...groups.entries()].sort((a, b) => rank(a[1]) - rank(b[1]) || a[1].name.localeCompare(b[1].name));
@@ -683,7 +706,18 @@ async function findingsView() {
     // loads that endpoint's own findings - a fronted domain's findings live HERE, not as a separate group.
     // Rendered ONLY when no filter is active: with a filter, fronted endpoints are in the main list above.
     const kids = [];
-    if (!hasFilter()) cdnAttr.forEach((r) => {
+    // the group's asset names (cached per group): the CDN section shows only THIS group's
+    // fronted endpoints - never another group's CDN entries
+    let cdnShown = cdnAttr;
+    if (f.gr.value) {
+      if (!epCache.has("group:" + f.gr.value)) {
+        const ga = await api("/api/assets?" + qs({ group: f.gr.value, children: "1", limit: 2000 }));
+        epCache.set("group:" + f.gr.value, new Set(ga.items.map((x) => x.name)));
+      }
+      const gnames = epCache.get("group:" + f.gr.value);
+      cdnShown = cdnAttr.map((r) => ({ ...r, endpoints: r.endpoints.filter((ep) => gnames.has(ep.name)) })).filter((r) => r.endpoints.length);
+    }
+    if (!hasFilter() || f.gr.value) cdnShown.forEach((r) => {
       const epDetails = r.endpoints.map((ep) => {
         const body = h("div", {});
         const det = h("details", { class: "sub", ontoggle: () => guard(async () => {
@@ -725,11 +759,11 @@ async function findingsView() {
     drawer.replaceChildren(h("button", { class: "x", "aria-label": "Close", onclick: closeF }, "×"), ...(others ? [others] : []), findingPanel(await api("/api/findings/" + id), load, drawer)); load(); });
   const onKey = (e) => { if (e.key === "Escape" && openId) closeF(); };
   document.removeEventListener("keydown", window.__fk); window.__fk = onKey; document.addEventListener("keydown", onKey);
-  [f.q, f.ow, f.tm].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.st, f.pr, f.tr, f.ac, posObs].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
-  page("Findings", "Each finding is tied to an asset, its evidence, when it was observed, how it was found and how sure we are.", null,
+  [f.q, f.ow, f.tm].forEach((e) => e.addEventListener("input", () => { offset = 0; load(); })); [f.st, f.pr, f.tr, f.ac, f.gr, posObs].forEach((e) => e.addEventListener("change", () => { offset = 0; load(); }));
+  page("Findings", "Each finding is tied to an asset, its evidence, when it was observed, how it was found and how sure we are. Priorities here are the scan-time values; generated reports recompute them with the rules in force at generation time.", null,
     h("datalist", { id: "al" }, assets.map((a) => h("option", { value: a.name }))), h("datalist", { id: "ol" }, owners.owners.map((o) => h("option", { value: o }))), h("datalist", { id: "tl" }, owners.teams.map((o) => h("option", { value: o }))),
     h("p", { class: "help", style: "margin:0 0 10px" }, "Priorities (docs/RISK_METHODOLOGY.md): ", badge("P0", "P0"), " critical classical weakness, externally exposed · ", badge("P1", "P1"), " high severity, or quantum-vulnerable key exchange with long confidentiality lifetime · ", badge("P2", "P2"), " long-lived quantum-vulnerable signatures/trust anchors, medium external exposure · ", badge("P3", "P3"), " lower severity, non-standard PQC, unresolved algorithms · ", badge("P4", "P4"), " informational — includes positive observations, no action expected"),
-    h("div", { class: "bar" }, f.q, f.as, f.st, f.pr, h("label", { class: "inl", style: "margin:0" }, posObs, "Show positive observations"), h("details", { style: "border:0;margin:0;background:none" }, h("summary", { style: "padding:7px 4px" }, "More filters"), h("div", { style: "display:flex;gap:8px;padding:6px 0" }, f.tr, f.ac, f.ow, f.tm))), selbar,
+    h("div", { class: "bar" }, f.q, f.as, f.st, f.pr, h("label", { class: "inl", style: "margin:0" }, posObs, "Show positive observations"), h("details", { style: "border:0;margin:0;background:none" }, h("summary", { style: "padding:7px 4px" }, "More filters"), h("div", { style: "display:flex;gap:8px;padding:6px 0" }, f.tr, f.ac, f.gr, f.ow, f.tm))), selbar,
     holder, drawer);
   keepLive(load);                  // new findings land per batch; open groups, drawer and filters are kept
   load();
@@ -759,6 +793,9 @@ function findingPanel(d, reload, host) {
 // ------------------------------------------------------------------------------------------------------------ coverage
 async function coverageView() {
   let offset = 0;
+  const groups = (await api("/api/groups")).groups;
+  const gr = h("select", {}, h("option", { value: "" }, "All groups"), groups.map((g) => h("option", { value: g.name }, g.name)));
+  gr.addEventListener("change", () => { offset = 0; guard(async () => load(await api("/api/coverage?" + qs({ offset, limit: 10, group: gr.value })))); });
   const first = await api("/api/coverage?" + qs({ offset, limit: 10 }));
   const holder = h("div", {});
   const gapRow = (g) => {
@@ -784,17 +821,21 @@ async function coverageView() {
   };
   load(first);
   page("Coverage", first.confidence_note, null,
+    h("div", { class: "bar" }, gr),
     h("div", { class: "tiles" }, Object.entries(first.summary || {}).slice(0, 4).map(([k, v]) => h("div", { class: "tile" }, h("b", {}, v), h("span", {}, cap(k))))),
     h("div", { class: "card" }, h("h2", {}, "Assets that are not fully checked"), holder),
     h("details", {}, h("summary", {}, "What this tool cannot see at all"), h("div", {}, h("p", { class: "help" }, "These are limits of the approach, not of a particular asset. Anything here that matters to you needs another tool alongside this one."), list(first.blind_spots.map((b) => b.description)))));
-  keepLive(() => guard(async () => { const c = await api("/api/coverage?" + qs({ offset, limit: 10 })); load(c); }));   // guard needs the FUNCTION: passing the already-invoked IIFE's promise threw 'fn is not a function' on every revision bump
+  keepLive(() => guard(async () => { const c = await api("/api/coverage?" + qs({ offset, limit: 10, group: gr.value })); load(c); }));   // guard needs the FUNCTION: passing the already-invoked IIFE's promise threw 'fn is not a function' on every revision bump
 }
 
 // ------------------------------------------------------------------------------------------------------------ roadmap
 async function roadmapView() {
   const holder = h("div", {});
+  const groups = (await api("/api/groups")).groups;
+  const gr = h("select", {}, h("option", { value: "" }, "All groups"), groups.map((g) => h("option", { value: g.name }, g.name)));
+  gr.addEventListener("change", () => guard(refresh));
   const refresh = async () => {
-    const [m, s] = await Promise.all([api("/api/migration"), api("/api/summary")]);
+    const [m, s] = await Promise.all([api("/api/migration?" + qs({ group: gr.value })), api("/api/summary")]);
     const PLAIN = { 0: "Fix weak classical settings first (old protocols, short keys, broken hashes). These are risky today, with or without quantum computers.", 1: "Close the blind spots: assets that could not be checked, so nothing can be said about them yet.",
       2: "Protect data that must stay secret for years: move key exchange to hybrid post-quantum methods, starting with the longest-lived data.", 3: "Plan signature and certificate changes (these take the longest to roll out).",
       4: "Items blocked by a vendor, a code change or a stack upgrade: raise them with the owners early.", 5: "Items nobody could identify yet: investigate what they are.", 6: "Keep checking: run assessments regularly and watch for regressions." };
@@ -809,7 +850,7 @@ async function roadmapView() {
       pts.length >= 2 ? h("div", { class: "card" }, h("h2", {}, "Open findings over time"), spark(pts)) : null,
       h("details", {}, h("summary", {}, "How to read this roadmap"), h("div", {}, h("p", {}, m.statement), h("h3", {}, "What it will never tell you to do"), list(m.never))));
   };
-  page("Roadmap", "A suggested order for moving to post-quantum cryptography, built from your own findings. Each step shows how many findings belong to it and how many are done.", null, holder);
+  page("Roadmap", "A suggested order for moving to post-quantum cryptography, built from your own findings. Each step shows how many findings belong to it and how many are done.", null, h("div", { class: "bar" }, gr), holder);
   keepLive(() => guard(refresh));       // phases fill in while the run that feeds them is still going; open phases stay open
   await refresh();
 }
@@ -904,47 +945,66 @@ function connectDialog(k, replacing) {
     }) }, "Save and fetch"))));
 }
 
-// ------------------------------------------------------------------------------------------------------------ reports + settings
-async function reportsView() {
-  const G = [["Findings and assets", [["findings.csv", "Findings, with owner, team and status (CSV)"], ["inventory.csv", "Assets with readiness (CSV)"], ["coverage.csv", "Coverage (CSV)"], ["cmdb.csv", "CMDB import (CSV)"]]], ["Data and tooling", [["state.json", "Everything (JSON)"], ["roadmap.json", "Roadmap (JSON)"], ["sarif.json", "SARIF"], ["cbom.json", "CycloneDX CBOM"], ["siem.jsonl", "SIEM events (JSON lines)"], ["report.md", "Report (Markdown)"], ["summary.md", "One-page summary (Markdown)"]]]];
-  const listHolder = h("div", {});
+// ------------------------------------------------------------------------------------------------------------ groups
+async function groupsView() {
+  const holder = h("div", {});
   const refresh = async () => {
-    const reps = (await api("/api/llm")).reports || [];
-    const byDay = new Map(); reps.forEach((r) => { const d = (r.generated || "").slice(0, 10); byDay.set(d, [...(byDay.get(d) || []), r]); });
-    fill(listHolder,
-      reps.length ? [...byDay.entries()].map(([day, list]) => h("div", {}, h("h3", {}, day), list.map((r) => trackedDetails("report", r.generated, false,
-        h("summary", {}, h("b", {}, `${(r.generated || "").slice(11, 16)} · ${r.scope || "All assets"}`), h("span", { class: "muted", style: "font-weight:400" }, `  ·  written by ${r.model}`)),
-        h("div", {}, md(r.text), h("p", { class: "help" }, `Sent: ${r.sent}. It rewrites the findings; it is not an assessment.`),
-          h("div", { class: "fix" }, h("button", { onclick: () => navigator.clipboard.writeText(r.text).then(() => toast("Copied")) }, "Copy"), " ",
-            h("button", { onclick: async () => { if (await retryLLM("Rewriting the report")) await refresh(); } }, "Write a better one"))))))) : h("p", { class: "muted" }, "None yet. Tick \"Write a plain-language report\" when you assess, or write one now for all assets. Set up the provider in Settings."),
-      h("div", { class: "fix", style: "margin-top:8px" }, h("button", { onclick: async () => { if (await retryLLM("Writing a report for all assets")) await refresh(); } }, "Write a report now")));
+    const gs = (await api("/api/groups")).groups;
+    fill(holder,
+      h("div", { class: "card" }, h("h2", {}, "Groups"),
+        h("p", { class: "muted" }, "Each asset belongs to one group. 'Ungrouped' is built in and cannot be renamed or deleted. Assess a group from the dialog; reports are generated per group."),
+        table(["Group", "Assets", "Last assessed", "Status", ""], gs.map((g) => ({ id: g.id, cells: [
+          h("span", {}, h("b", {}, g.name), g.builtin ? h("span", { class: "muted small" }, " (built in)") : null),
+          g.asset_count || "—", g.last_assessed ? fmtT(g.last_assessed) : "never assessed", g.assessed ? badge("assessed") : badge("not assessed"),
+          h("span", { class: "noprint" },
+            h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); assessDialog([], g); } }, "Assess group"),
+            g.builtin ? null : h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); guard(async () => { if (!confirm(`Delete group '${g.name}'? Its ${g.asset_count} asset(s) move to 'Ungrouped'. Assets are never deleted.`)) return; await api("/api/groups/" + enc(g.id), { method: "DELETE", json: {} }); toast("Deleted"); groupsView(); }); } }, "Delete"),
+            g.builtin ? null : h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); guard(async () => { const nn = prompt("New group name", g.name); if (!nn) return; await api("/api/groups/" + enc(g.id), { method: "PATCH", json: { name: nn } }); toast("Renamed"); groupsView(); }); } }, "Rename")) ] })), (r) => go("#/assets?group=" + enc(gs.find((x) => x.id === r.id)?.name || r.id)))));
   };
-  page("Reports", "Built from the current state. Secrets are never included. A report written by a running assessment appears here on its own.", null,
-    G.map(([t, l]) => h("div", { class: "card" }, h("h2", {}, t), l.map(([f, n]) => h("div", { class: "step" }, h("div", {}, n), h("a", { href: "/api/export/" + f, download: f }, "Download"))))),
-    h("div", { class: "card" }, h("h2", {}, "Plain-language reports"), listHolder),
-    h("div", { class: "card" }, h("h2", {}, "Printable report"), h("p", { class: "muted" }, "Opens a complete HTML report. To get a PDF, use your browser's Print and choose Save as PDF."), h("a", { href: "/api/export/report.html", target: "_blank", rel: "noopener" }, h("button", {}, "Open report")), " ",
-    h("a", { href: "/api/export/report.pdf", download: "report.pdf" }, h("button", {}, "Download PDF")), h("p", { class: "help" }, "The PDF is rendered on the server by a headless browser; if the server has none, use Print and Save as PDF on the opened report.")));
-  keepLive(() => guard(refresh));   // a report written by a running job appears here; open reports stay open
+  page("Groups", "Named collections of assets. Assessment and reports work per group; other groups are never touched by a run.",
+    h("button", { class: "pri", onclick: () => {
+      const nm = h("input", { type: "text", placeholder: "Group name (letters, digits, spaces, . _ -)" });
+      const ds = h("input", { type: "text", placeholder: "Optional description" });
+      const go2 = h("button", { class: "pri" }, "Create");
+      go2.addEventListener("click", () => guard(async () => { await api("/api/groups", { method: "POST", json: { name: nm.value, description: ds.value } }); toast("Group created"); location.hash = "#/groups"; }));
+      modal(h("h2", {}, "Create a group"), h("label", {}, "Name"), nm, h("label", {}, "Description"), ds, h("p", {}, go2));
+    } }, "+ Create group"), holder);
+  keepLive(() => guard(refresh));
   await refresh();
 }
-function tokenCard() {
-  // Personal API tokens: authenticate scripts and the future MCP with 'Authorization: Bearer <token>'.
-  const out = h("div", {});
-  const label = h("input", { type: "text", placeholder: "What is this token for? (for example: mcp server)" });
-  const draw = () => guard(async () => {
-    const t = (await api("/api/auth/tokens")).tokens;
-    out.replaceChildren(
-      h("p", { class: "muted" }, "Use a token in the Authorization header: Bearer <token>. It is shown once when you create it; only its hash is stored. Deleting it stops everything using it."),
-      t.length ? table(["Label", "Created", "Last used", ""], t.map((x) => ({ id: x.id, cells: [x.label, fmtT(x.created), x.last_used ? fmtT(x.last_used) : "never", h("button", { class: "dng", onclick: () => guard(async () => { await api("/api/auth/tokens/" + x.id, { method: "DELETE" }); toast("Token deleted"); draw(); }) }, "Delete")] }))) : h("p", { class: "muted" }, "No tokens yet."),
-      h("div", { class: "row", style: "margin-top:8px" }, label, h("div", { class: "fix" }, h("button", { class: "pri", onclick: () => guard(async () => {
-        const r = await api("/api/auth/tokens", { method: "POST", json: { label: label.value } });
-        out.replaceChildren(h("div", { class: "note ok" }, "Copy it now - it is shown once: ", h("code", {}, r.token.token),
-          h("p", {}, h("button", { onclick: () => navigator.clipboard.writeText(r.token.token).then(() => toast("Copied")) }, "Copy"), " ", h("button", { onclick: () => draw() }, "Back"))));
-      }) }, "Create token"))));
-  });
-  const card = h("div", { class: "card" }, h("h2", {}, "API tokens"), out);
+
+// ------------------------------------------------------------------------------------------------------------ reports + settings
+async function reportsView() {
+  const groups = (await api("/api/groups")).groups;
+  const FILES = [["report.pdf", "Report (PDF)"], ["report.md", "Report (Markdown)"], ["summary.md", "One-page summary"], ["report.html", "Report (HTML, searchable)"],
+                 ["inventory.csv", "Inventory (CSV)"], ["coverage.csv", "Coverage (CSV)"], ["findings.sarif", "SARIF"],
+                 ["cbom.cdx.json", "CycloneDX CBOM"], ["findings.siem.jsonl", "SIEM events"], ["cmdb.csv", "CMDB import (CSV)"], ["run.json", "Full run (JSON)"]];
+  const sel = h("select", {}, groups.map((g) => h("option", { value: g.id }, g.name + (g.assessed ? "" : " - not assessed yet"))));
+  const holder = h("div", {});
+  const draw = () => {
+    const g = groups.find((x) => x.id === sel.value);
+    if (!g) { fill(holder); return; }
+    if (!g.assessed) {
+      fill(holder, h("p", { class: "muted" }, "Group '" + g.name + "' has not been assessed yet: there is no report. Assess it from the Groups page first."));
+      return;
+    }
+    const buttons = FILES.map((pair) => h("a", { href: "/api/groups/" + enc(g.id) + "/report/" + pair[0], download: pair[0] }, h("button", { class: "lnk" }, pair[1])));
+    const zip = h("a", { href: "/api/groups/" + enc(g.id) + "/report/archive", download: "reports.zip" }, h("button", { class: "pri" }, "Download all formats (.zip)"));
+    const gen = h("button", { onclick: () => guard(async () => {
+      const r = await api("/api/groups/" + enc(g.id) + "/report", { method: "POST", json: {} });
+      const j = await waitJob(r.job_id);
+      toast(j.status === "done" ? "Reports generated - the downloads are fresh" : "Failed: open the run for the reason", j.status !== "done");
+    }) }, "Generate / refresh reports");
+    fill(holder,
+      h("p", { class: "muted" }, "Reports for group '" + g.name + "', from its latest run" + (g.last_assessed ? " (" + fmtT(g.last_assessed) + ")" : "") + ". Each report covers only this group's assessed assets. Generate first if you have not yet, or to refresh with the current rules."),
+      h("p", {}, gen),
+      h("div", { class: "bar" }, buttons),
+      h("p", {}, zip));
+  };
+  sel.addEventListener("change", draw);
+  const groupCard = h("div", { class: "card" }, h("h2", {}, "Group reports"), sel, holder);
+  page("Reports", "Every report is per group: pick the group, generate its reports, download any format or the whole folder as a zip. A never-assessed group has no report.", null, groupCard);
   draw();
-  return card;
 }
 
 async function settingsView() {
@@ -977,7 +1037,6 @@ async function settingsView() {
         h("div", {}, h("label", {}, "Back-off retries"), rtr, h("div", { class: "help" }, "1 to 5. When a batch comes back mostly unreachable (the target looks rate-limited), wait 5, then 10, then 15 seconds; after that many slow waves, continue one batch at a time."))),
       h("p", { class: "muted" }, "Reference timeline: NIST IR 8547 (quantum-vulnerable public-key algorithms deprecated after 2030-12-31, disallowed after 2035-12-31). Hub scans always use this profile; an experimental cnsa-2.0 profile (dates not verified against the primary source, heuristic category mapping) exists only for scope configuration files and is not used here."),
       h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/settings", { method: "POST", json: { inaccessible_is_failure: inc.checked, scan_parallel: par.value, scan_retries: rtr.value } }); toast("Saved"); }) }, "Save"))),
-    h("div", { class: "card" }, h("h2", {}, "Add an asset type"), h("div", { class: "row" }, f.id, f.label, f.parent), h("label", {}, "Attributes"), f.attrs, h("p", {}, h("button", { class: "pri", onclick: () => guard(async () => { await api("/api/types", { method: "POST", json: { id: f.id.value, label: f.label.value || f.id.value, group: "custom", parent: f.parent.value, attrs: f.attrs.value.split(",").map((s) => s.trim()).filter(Boolean).map((n) => ({ name: n, label: n })) } }); toast("Type added"); settingsView(); }) }, "Add type"))),
     h("details", {}, h("summary", {}, `All asset types (${t.length})`), h("div", {}, table(["Type", "Group", "Assets"], t.map((x) => ({ cells: [x.label, cap(x.group), x.assets || "—"] }))))));
 }
 route();

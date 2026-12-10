@@ -21,6 +21,38 @@ CERT_EXT = {".pem", ".crt", ".cer", ".der", ".cert", ".ca-bundle"}
 TRUST_STORE_HINTS = ("ca-certificates", "ca-bundle", "/etc/pki/", "/etc/ssl/certs", "trust/anchors", "java/security/cacerts")
 
 
+def cert_covers(c, host: str) -> bool:
+    """Wildcard-aware name match: any SAN or the CN covers the hostname."""
+    return names_cover(c.subject, c.san_dns, host)
+
+
+def names_cover(subject: str, san: list, host: str) -> bool:
+    """Wildcard-aware name match from a subject DN and a SAN list.
+    '*.example.test' matches 'a.example.test' (one label) but not 'a.b.example.test'."""
+    host = (host or "").lower().strip(".")
+    if not host:
+        return True
+    names = [n.lower().strip() for n in (san or [])]
+    m = re.search(r"CN\s*=\s*([^,]+)", subject or "")
+    if m:
+        names.append(m.group(1).strip().lower())
+    for n in names:
+        if n.startswith("*."):
+            base = n[2:]
+            if host.endswith("." + base):
+                prefix = host[: len(host) - len(base) - 1]
+                if prefix and "." not in prefix:
+                    return True
+        elif host == n:
+            return True
+    return False
+
+
+def _readable_cert_name(subject: str, serial: str) -> str:
+    m = re.search(r"CN\s*=\s*([^,]+)", subject or "")
+    return (m.group(1).strip() if m else (subject or serial[:12]))
+
+
 def cert_observations(ctx: Ctx, parent: Asset, der: bytes, location: str, method: str, kind: str = "confirmed_observed",
                       usage: str = "configured", extra_attrs: dict | None = None, trust_store: bool = False, limitations=None) -> None:
     try:
@@ -51,6 +83,18 @@ def cert_observations(ctx: Ctx, parent: Asset, der: bytes, location: str, method
     if trust_store and attrs["trust_status"] == "confirmed_trusted":
         attrs.setdefault("trust_basis", "certificate located in a platform trust store")
     attrs["trust_tags"] = tags + list(attrs.get("trust_tags", []))
+    # C10: a SELF-SIGNED NON-CA certificate is a default/placeholder certificate (e.g. an ingress
+    # controller's fake certificate), not one of the organisation's leaf certificates: it gets its own
+    # classical finding and is routed away from the "Leaf certificates" group by the report model.
+    if not c.is_ca and c.self_signed:
+        attrs["self_signed_leaf"] = True
+        ctx.emit(Observation(asset_id=parent.id, category="config", algorithm="CERT-DEFAULT-FAKE", method=method, evidence_kind=kind,
+                             location=location, usage_state=usage, api="x509.default_fake",
+                             title=f"Default or self-signed certificate served: {_readable_cert_name(c.subject, c.serial)}",
+                             detail={"subject": c.subject, "issuer": c.issuer, "names": list(c.san_dns[:5])},
+                             attrs={"subject": c.subject, "issuer": c.issuer, "serial": c.serial[:16], "san": c.san_dns[:10],
+                                    "self_signed_leaf": True, "cert_names": [_readable_cert_name(c.subject, c.serial)] + list(c.san_dns[:5])},
+                             limitations=limitations or []))
     cat = "trust_store" if trust_store else "certificate"
     # certificate signature (issuer's key signed this cert)
     sp = dict(c.sig_params)

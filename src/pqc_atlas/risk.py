@@ -440,6 +440,10 @@ def _readiness(f: Finding) -> Rating:
             return Rating("classical_requires_stack_upgrade", ["underlying stack lacks a PQC offering"])
         return Rating("classical_migration_path_unknown", ["PQC capability of the underlying implementation not determined"])
     if st == "protocol_version":
+        if f.algorithm == "CERT-DEFAULT-FAKE":
+            return Rating("classical_fix_required", ["the endpoint presents a default placeholder certificate; its identity cannot be authenticated"])
+        if f.algorithm == "CERT-HOSTNAME-MISMATCH":
+            return Rating("classical_fix_required", ["the presented certificate does not cover the requested hostname"])
         if f.classical_risk.level in ("high", "critical"):
             return Rating("classical_fix_required", ["deprecated/broken protocol version: disable irrespective of quantum migration"])
         return Rating("not_applicable", ["protocol-version finding; readiness is carried by key-establishment/signature findings"])
@@ -588,6 +592,11 @@ def _priority(f: Finding) -> dict:
             qtier = "P2"
     # choose ------------------------------------------------------------------------------------
     cand = [(t, tr) for t, tr in ((classical_tier, "classical_hygiene"), (qtier, "quantum_migration")) if t]
+    capped = any(t == "P1" and f.algorithm in ("CERT-DEFAULT-FAKE", "CERT-HOSTNAME-MISMATCH") for t, _tr in cand)
+    if capped:
+        # a placeholder or hostname-mismatched certificate is a misconfiguration to fix, not an
+        # immediately exploitable weakness: capped at P2 regardless of exposure (never P1)
+        cand = [("P2" if t == "P1" else t, tr) for t, tr in cand]
     if not cand:
         reasons = ["no actionable risk dimension identified (this is not a statement of PQC safety)"]
         why = str(f.attrs.get("why") or "").strip()
@@ -595,7 +604,8 @@ def _priority(f: Finding) -> dict:
             reasons = [why] + reasons
         return {"tier": "P4", "track": "informational", "reasons": reasons, "actionability": "unknown"}
     tier, track = min(cand, key=lambda x: TIERS.index(x[0]))
-    reasons = qreasons if track == "quantum_migration" else [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"] + (["externally exposed"] if ext else [])
+    cap_reason = "capped at P2: a wrong or placeholder certificate is a misconfiguration to fix, not an immediately exploitable weakness"
+    reasons = qreasons if track == "quantum_migration" else ([cap_reason] if capped else []) + [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"] + (["externally exposed"] if ext else [])
     out = {"tier": tier, "track": track, "reasons": reasons, "actionability": _actionability(f, f.attrs.get("remediation_owner") or _remediation_owner(f), track)}
     if track == "quantum_migration" and f.hndl.level == "unknown" and f.quantum_class == "shor_vulnerable" \
             and any(p in ("key_establishment", "encryption") for p in f.purpose.split("|")) and "signature" not in f.purpose.split("|"):
@@ -613,13 +623,22 @@ def recommend(f: Finding) -> list[dict]:
     purposes = f.purpose.split("|")
     ver_generic = ["Re-run pqc_atlas against the asset and confirm the finding is resolved (compare runs with `pqc-atlas diff`)."]
 
-    if f.classical_risk.level in ("high", "critical"):
+    if f.classical_risk.level in ("high", "critical") and algo not in ("CERT-HOSTNAME-MISMATCH", "CERT-DEFAULT-FAKE"):
         recs.append(dict(
-            action=f"Fix classical weakness now: {'; '.join(f.classical_risk.reasons)}",
+            action="Fix this classical weakness now",
             target=(kb.get(algo) or {}).get("migration") or "Use a currently recommended algorithm/parameter set",
             dependencies=["change window", "client compatibility review"],
             compatibility=["legacy clients may stop connecting; inventory them first"],
             verification=ver_generic, track="classical_hygiene"))
+    if f.attrs.get("static_rsa_key_transport"):
+        # the real fix is classical hygiene (disable the static-RSA suites); the hybrid PQ key
+        # establishment stays as the separate second action below
+        recs.insert(0, dict(action="Disable cipher suites that use static RSA key transport; prefer ECDHE suites with forward secrecy",
+                            target="ECDHE/DHE suites only (forward secrecy for TLS 1.2)",
+                            dependencies=["TLS terminator configuration"],
+                            compatibility=["clients without ECDHE support fall back or fail; inventory them first"],
+                            verification=["re-scan: no static-RSA key-transport suites offered"],
+                            track="classical_hygiene"))
     if st == "classical_public_key":
         a = kb.get(algo) or {}
         if "key_establishment" in purposes or "encryption" in purposes:
@@ -711,6 +730,10 @@ def recommend(f: Finding) -> list[dict]:
             recs.append(dict(action="Determine PQC capability of component (version/build options unknown)",
                              target="Collect exact version, build flags and providers", dependencies=[], compatibility=[],
                              verification=ver_generic, track="verification"))
+    elif st in ("symmetric_primitive", "hash_primitive", "kdf_or_mac") and f.classical_risk.level == "medium":
+        recs.append(dict(action="Replace with a SHA-256-based primitive at the next maintenance window (the weakness is theoretical, not urgent; not a PQC item)",
+                         target="HMAC-SHA-256 / SHA-256-based construction", dependencies=["maintenance window"],
+                         compatibility=["drop-in for most protocol stacks"], verification=ver_generic, track="optional_hardening"))
     elif st == "symmetric_primitive" and f.quantum_class == "grover_reduced_margin" and f.classical_risk.level not in ("high", "critical"):
         recs.append(dict(action="Consider AES-256 for data with long confidentiality requirements (no PQC replacement needed)",
                          target="AES-256-GCM", dependencies=["key management able to issue 256-bit keys"],
@@ -720,6 +743,24 @@ def recommend(f: Finding) -> list[dict]:
         recs.append(dict(action="Manually identify the algorithm; scanner could not classify it",
                          target="n/a", dependencies=["code owner / vendor documentation"], compatibility=[],
                          verification=["add alias to the knowledge base or resolve dynamic value"], track="verification"))
+    if algo == "CERT-HOSTNAME-MISMATCH":
+        recs.append(dict(action=("Check DNS/CDN configuration and confirm the target is in scope: the presented certificate does not cover "
+                                 "the scanned hostname (the group block lists which names were presented); a name-verifying client rejects this handshake"),
+                         target="Correct DNS record / CDN SNI configuration / scope definition",
+                         dependencies=["DNS or CDN administration access", "scope review with the asset owner"],
+                         compatibility=["if the target is genuinely out of scope, remove it from the scan instead"],
+                         verification=["re-scan: the presented certificate must cover the scanned hostname"],
+                         track="classical_hygiene"))
+    if algo == "CERT-DEFAULT-FAKE":
+        recs.append(dict(action="Serve a proper TLS certificate or secret for this host, or remove the DNS record if the host is unused: a self-signed or default placeholder certificate is being presented",
+                         target="A certificate for this hostname from your CA (or the correct ingress TLS secret)",
+                         dependencies=["certificate issuance or the correct Kubernetes secret", "ingress/load-balancer configuration"],
+                         compatibility=["clients currently see certificate errors; replacing the certificate changes nothing for them"],
+                         verification=["re-scan: the endpoint presents a certificate that covers its hostname and chains to a trusted CA"],
+                         track="classical_hygiene"))
+    if not recs and f.pqc_state in ("symmetric_primitive", "hash_primitive", "kdf_or_mac", "protocol_version") and f.classical_risk.level == "none":
+        recs.append(dict(action="No action needed: this is a positive observation, recorded as proof of what was checked - not a statement that the asset is secure overall",
+                         target="n/a (positive observation)", dependencies=[], compatibility=[], verification=["re-run the assessment to confirm it still holds"], track="informational"))
     if f.attrs.get("hardcoded"):
         recs.append(dict(action="Remove hard-coded key material from code/config; rotate the exposed secret and store in KMS/secret manager",
                          target="KMS/HSM or secrets manager", dependencies=["secret rotation procedure"],

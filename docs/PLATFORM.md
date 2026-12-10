@@ -67,3 +67,13 @@ Without a login, an SSH or TLS probe sees only what the server advertises. With 
 
 ## Plain-language report (optional, off by default)
 Settings > Plain-language report: choose OpenAI or Anthropic, the model (sent exactly as typed, e.g. vendor/model-name), an endpoint (defaults shown) and a key (stored encrypted, replaceable, deletable). Whether a report is written is chosen per run in the Assess dialog. Each request is a single `user` message; reports are kept under Reports, grouped by day, and rendered as Markdown. Only counts, asset names and types, finding titles, priorities and coverage are sent. The prompt forbids calling anything safe or ready. The core pipeline never uses a model.
+
+## Asset groups
+
+Assets can be organised into named groups; assessment and reports work **per group**.
+
+- **Creating groups**: hub → *Groups* → create (name: letters, digits, spaces and `. _ -`, 1–64 chars, case-insensitively unique; Persian works). CLI: `pqc-atlas group --data ./ws create "Name"`.
+- **Assigning assets**: the Groups/Assets pages and `pqc-atlas group --data ./ws assign "Name" <ids...|file|filter:query>`. Each asset belongs to at most one group; assets without a group are the built-in **Ungrouped** group (selectable, cannot be renamed or deleted). Moving never deletes assets or findings.
+- **Assessing selected groups**: the assessment dialog takes a list of groups (never a default; at least one required). Only the selected groups' assets are probed — other groups receive no probe and no stored-data change. Each ticked group produces its own run (own id, timing, results) with per-group progress; a failed group does not cancel the others; a second assessment of a running group is rejected.
+- **Per-group reports**: generated from the group's *latest run* into its own folder under `ws/reports/<group>-<id>/` (report.md, summary.md, report.html, inventory.csv, coverage.csv, findings.sarif, cbom.cdx.json, findings.siem.jsonl, cmdb.csv, run.json). The report covers **only the assets the run actually assessed** (the snapshot); if group membership changed since, the report says so and never silently mixes in newer assets. A never-assessed group has no report — the hub and CLI say "not assessed yet".
+- **Limitations (honest)**: one group per asset; there is **no combined all-groups report**; diff compares runs of the same group only.

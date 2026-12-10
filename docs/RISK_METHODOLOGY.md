@@ -62,6 +62,14 @@ Two tracks; each track gets its **own** evidence cap and business-critical modif
 
 These dates are **reference timelines for planning, not a compliance determination**. Federal mandates (for example EO 14412 and NSA CNSA 2.0 for national security systems) bind only the organisations they apply to. No output claims compliance, certification, or safety. Reason texts may state that a component "outlives NIST's 2030 deprecation date" (and when it also outlives the 2035 disallow date).
 
+### Certificate-identity findings (default/placeholder and hostname-mismatched certificates)
+
+- A **self-signed non-CA certificate** (a default/placeholder, e.g. an ingress controller's fake certificate) and a **leaf certificate that does not cover the scanned hostname** are classical-track findings: the endpoint's TLS identity is broken (every name-verifying client rejects the handshake).
+- **Tier: capped at P2, never P1, regardless of exposure.** Unlike a disabled verification switch (a client-side decision), a wrong certificate is a misconfiguration to fix; it is not an immediately exploitable weakness on its own.
+- **Readiness:** an endpoint serving such a certificate is `incomplete_evidence` — the handshake probably reached a default vhost or another operator's server, so the PQC observations may not describe the intended service. The identity failure is stated as the reason, and the report's hybrid note gives the counted reasons (reasons may overlap). This extends the `incomplete_evidence` definition in Appendix A and here: it applies not only to partial coverage or unknown algorithms but also to identity failures.
+- **Actionability:** both are fixed by the organisation (serve a proper certificate/secret; correct DNS/CDN configuration or the scope), so they are `yes_config_change` — never third-party-tracked.
+- The check runs both at scan time (the TLS probe's name match) and at report time (recomputed from stored certificate names and endpoint hostnames), so runs scanned before the check existed still get the findings.
+
 ### Actionability and remediation owner
 
 Every quantum-track finding carries an **actionability** value, separate from the tier (the tier never changes because of it): `yes_config_change` (e.g. the endpoint's TLS terminator does not offer a hybrid group; enabling it is a configuration or library upgrade on that server), `yes_replace_or_reissue` (private PKI, own code signing, own firmware, own SSH host keys), `no_third_party` (public CA chain, vendor-managed service: track the owner's migration plan), `none_yet_no_deployable_standard` (only when a deployable alternative provably does not exist — never auto-assigned), `unknown`. Whether public CAs can issue post-quantum certificates is **not claimed** (not verified from a primary source); leaf-certificate findings use `unknown`.

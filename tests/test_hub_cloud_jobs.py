@@ -1116,7 +1116,7 @@ def test_scan_runs_in_batches_with_live_progress_and_cancel_stops_between_them(w
     from pqc_atlas.hub import ingest as I
     calls = []
 
-    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None):
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None, group=None):
         calls.append({"hosts": list(hosts), "cidrs": list(cidrs), "label": label, "groups": groups})
         time.sleep(0.15)
         return {"assets": len(hosts), "findings": 1, "coverage": {"assessed": len(hosts)}}
@@ -1150,7 +1150,7 @@ def test_scan_of_one_target_stays_a_single_run(ws, monkeypatch):
     from pqc_atlas.hub import ingest as I
     calls = []
 
-    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None):
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None, group=None):
         calls.append(list(hosts))
         return {"assets": 1, "findings": 0, "coverage": {"assessed": 1}}
     monkeypatch.setattr(J, "active_scan", fake_scan)
@@ -1213,7 +1213,7 @@ def test_parallel_waves_overlap_waiting_and_split_the_confirmed_rate(ws, monkeyp
     from pqc_atlas.hub import ingest as I
     calls, seen_rates = [], []
 
-    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None):
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None, group=None):
         calls.append(list(hosts))
         seen_rates.append(rate)
         time.sleep(0.3)                                  # stand-in for a connect timeout
@@ -1240,7 +1240,7 @@ def test_throttled_waves_back_off_then_go_sequential(ws, monkeypatch):
     live, max_live, waves = 0, 0, []
     lock = threading.Lock()
 
-    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None):
+    def fake_scan(wsr, by, hosts, cidrs, ports, rate=10, excluded=None, label="", groups=None, on_target=None, group=None):
         nonlocal live, max_live
         with lock:
             live += 1

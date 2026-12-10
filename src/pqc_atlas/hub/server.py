@@ -24,6 +24,7 @@ from ..engine import run_scan
 from ..reports import core, diff, exports, render
 from ..scope import ScopeError, scope_from_dict
 from . import connectors as CN
+from . import groups as G
 from . import ingest as I
 from . import jobs as J
 from . import llm as LLM
@@ -146,7 +147,50 @@ class App:
         if path == "/api/summary":
             return S.dashboard(ws) | {"version": __version__, "vault_mode": self.vault.mode}
         if path == "/api/assets":
-            return S.list_assets(ws, q("q"), q("type"), q("coverage"), q("exposure"), q("owner"), q("team"), q("cdn"), int(q("limit", "500")), int(q("offset", "0")), q("children") == "1")
+            return S.list_assets(ws, q("q"), q("type"), q("coverage"), q("exposure"), q("owner"), q("team"), q("cdn"), int(q("limit", "500")), int(q("offset", "0")), q("children") == "1", q("group"))
+        if path == "/api/groups":
+            return {"groups": G.list_groups(ws)}
+        m = re.fullmatch(r"/api/groups/([\w.:-]+)", path)
+        if m:
+            try:
+                g = G.get_group(ws, m[1])
+                run = G.latest_run_for_group(ws, m[1])
+                return {"group": g, "last_run": run, "assessed": bool(run)}
+            except G.GroupError as e:
+                raise ApiError(404, str(e)) from None
+        m = re.fullmatch(r"/api/groups/([\w.:-]+)/report", path)
+        if m:
+            # report generation is slow (all formats): run as a background job with progress
+            gid = m[1]
+            def gen(job, st):
+                st["detail"] = "Rendering every report format for the group"
+                return G.generate_group_report(self.ws, gid)
+            j = self.jobs.start_bg(f"Generate group report", gen, "Generate")
+            return {"job_id": j.id}
+        m = re.fullmatch(r"/api/groups/([\w.:-]+)/report/archive", path)
+        if m:
+            # all report formats for the group as ONE zip (stakeholders get a single file)
+            import io as _io
+            import zipfile as _zf
+            try:
+                info = G.generate_group_report(self.ws, m[1])
+            except G.GroupError as e:
+                raise ApiError(404, str(e)) from None
+            g = G.get_group(self.ws, m[1])
+            buf = _io.BytesIO()
+            with _zf.ZipFile(buf, "w", _zf.ZIP_DEFLATED) as z:
+                for fname in info["files"]:
+                    z.write(G.reports_dir(self.ws, m[1]) / fname, arcname=f"{g['name']}/{fname}")
+            return "application/zip", buf.getvalue()
+        m = re.fullmatch(r"/api/groups/([\w.:-]+)/report/([\w.\-]+)", path)
+        if m:
+            # serve the generated file from the group's folder (no regeneration on download);
+            # the Reports page generates/refreshes via the POST /report endpoint
+            d = G.reports_dir(self.ws, m[1])
+            f = d / m[2]
+            if not f.is_file():
+                raise ApiError(404, "no report yet for this group: open Reports, pick the group and generate it first")
+            return mimetypes.guess_type(f.name)[0] or "application/octet-stream", f.read_bytes()
         m = re.fullmatch(r"/api/assets/([\w.:-]+)", path)
         if m:
             try:
@@ -158,7 +202,7 @@ class App:
         if path == "/api/findings":
             return S.list_findings(ws, q("q"), q("status"), q("priority"), q("track"), q("asset"), q("owner"), q("team"), q("confidence"), q("usage_state"),
                                   int(q("limit", "500")), int(q("offset", "0")), q("closed") == "1", page_by_group=True,
-                                  include_observations=q("observations", "1") != "0", hide_cdn_fronted=q("nocdn") == "1", actionability=q("actionability"))
+                                  include_observations=q("observations", "1") != "0", hide_cdn_fronted=q("nocdn") == "1", actionability=q("actionability"), group=q("group"))
         m = re.fullmatch(r"/api/findings/([\w.:-]+)", path)
         if m:
             try:
@@ -166,9 +210,9 @@ class App:
             except KeyError:
                 raise ApiError(404, "unknown finding") from None
         if path == "/api/coverage":
-            return S.coverage_view(ws, int(q("offset", "0")), max(1, min(int(q("limit", "10")), 100)))
+            return S.coverage_view(ws, int(q("offset", "0")), max(1, min(int(q("limit", "10")), 100)), q("group"))
         if path == "/api/migration":
-            return S.migration_view(ws)
+            return S.migration_view(ws, q("group"))
         if path == "/api/sources":
             return {"sources": ws.q("SELECT id,kind,name,created,last_run,last_status,last_detail FROM sources ORDER BY created DESC"), "runs": ws.q("SELECT id,source_id,kind,label,started,summary_json FROM runs ORDER BY started DESC LIMIT 100")}
         if path == "/api/connectors":
@@ -341,9 +385,35 @@ class App:
 
             j = self.jobs.start_bg("Import the upload", do_import, "Import and analyse")
             return {"job_id": j.id, "proposal_id": pid}
+        if path == "/api/groups":
+            try:
+                return G.create_group(ws, body.get("name", ""), body.get("description", ""))
+            except G.GroupError as e:
+                raise ApiError(400, str(e)) from None
+        if path == "/api/groups/assign":
+            try:
+                n = G.assign_assets(ws, body.get("asset_ids") or [], body.get("group"))
+                return {"moved": n}
+            except G.GroupError as e:
+                raise ApiError(400, str(e)) from None
+        m = re.fullmatch(r"/api/groups/([\w.:-]+)/report", path)
+        if m:
+            # report generation is slow (all formats): a background job with live progress
+            gid = m[1]
+            def gen(job, st):
+                st["detail"] = "Rendering every report format for the group"
+                return G.generate_group_report(self.ws, gid)
+            j = self.jobs.start_bg("Generate group report", gen, "Generate")
+            return {"job_id": j.id}
         if path == "/api/assets":
             try:
-                return I.add_manual(ws, body.get("name", ""), body.get("type", ""), body.get("attrs") or {}, body.get("owner", ""), body.get("team", ""), body.get("criticality", ""), body.get("exposure", ""))
+                r = I.add_manual(ws, body.get("name", ""), body.get("type", ""), body.get("attrs") or {}, body.get("owner", ""), body.get("team", ""), body.get("criticality", ""), body.get("exposure", ""))
+                if body.get("group"):
+                    try:
+                        G.assign_assets(ws, [r["id"]] if isinstance(r, dict) and r.get("id") else [], body.get("group"))
+                    except G.GroupError:
+                        pass          # an invalid group never blocks asset creation
+                return r
             except ValueError as e:
                 raise ApiError(400, str(e)) from None
         m = re.fullmatch(r"/api/assets/([\w.:-]+)/add-dns-only", path)
@@ -379,7 +449,8 @@ class App:
             src = "src-manual"                                       # a run of any size, so live progress is always visible
             if not ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
                 ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "manual", "Manual entry", S.now_iso()))
-            return {"job_id": self.jobs.start_bulk_add(items).id, "recognised": len(items)}
+            grp = body.get("group") or ""
+            return {"job_id": self.jobs.start_bulk_add(items, grp).id, "recognised": len(items)}
         if path == "/api/subdomains":
             # crt.sh lookup, up to its 30s timeout: runs in a background job, never in the request thread
             from . import subdomains as SD
@@ -554,6 +625,12 @@ class App:
 
     def patch(self, path: str, body: dict):
         ws = self.ws
+        m = re.fullmatch(r"/api/groups/([\w.:-]+)", path)
+        if m:
+            try:
+                return G.rename_group(ws, m[1], body.get("name", ""), body.get("description"))
+            except G.GroupError as e:
+                raise ApiError(400, str(e)) from None
         m = re.fullmatch(r"/api/findings/([\w.:-]+)", path)
         if m:
             if body.get("status") and body["status"] not in FINDING_STATUSES:
@@ -594,6 +671,12 @@ class App:
         raise ApiError(404, "not found")
 
     def delete(self, path: str):
+        m = re.fullmatch(r"/api/groups/([\w.:-]+)", path)
+        if m:
+            try:
+                return G.delete_group(self.ws, m[1])
+            except G.GroupError as e:
+                raise ApiError(400, str(e)) from None
         m = re.fullmatch(r"/api/auth/tokens/([\w-]+)", path)
         if m:
             if self.accounts is None:

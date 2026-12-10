@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -174,6 +175,42 @@ def cmd_serve(a):
     return serve(a.data, a.host, a.port, pw, open_browser=a.open, multi_user=multi)
 
 
+def cmd_group(a):
+    """Asset groups in a hub workspace: create/list/rename/delete/assign/report. The group name
+    'Ungrouped' is the built-in group (assets with no group); it cannot be renamed or deleted."""
+    from .hub.db import Workspace
+    from .hub import groups as G
+    ws = Workspace(a.data)
+    try:
+        if a.gcmd == "create":
+            print(json.dumps(G.create_group(ws, a.name, a.description), default=str, indent=1))
+        elif a.gcmd == "list":
+            for g in G.list_groups(ws):
+                print(f"{g['id']:20s} {g['name']:40s} {g['asset_count']:5d} asset(s)  {'assessed' if g['assessed'] else 'never assessed'}")
+        elif a.gcmd == "rename":
+            print(json.dumps(G.rename_group(ws, G.resolve_group(ws, a.group)["id"], a.new_name, a.description), default=str, indent=1))
+        elif a.gcmd == "delete":
+            print(json.dumps(G.delete_group(ws, G.resolve_group(ws, a.group)["id"]), default=str, indent=1))
+        elif a.gcmd == "assign":
+            ids = []
+            for spec in a.assets:
+                if spec.startswith("filter:"):
+                    ids += [r["id"] for r in ws.q("SELECT id FROM assets WHERE archived=0 AND name LIKE ?", (f"%{spec[7:]}%",))]
+                elif os.path.isfile(spec):
+                    ids += [ln.strip() for ln in Path(spec).read_text().splitlines() if ln.strip()]
+                else:
+                    ids.append(spec)
+            n = G.assign_assets(ws, ids, a.group)
+            print(f"moved {n} asset(s) to group '{a.group}'")
+        elif a.gcmd == "report":
+            info = G.generate_group_report(ws, G.resolve_group(ws, a.group)["id"])
+            print(json.dumps(info, default=str, indent=1))
+    except G.GroupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog=TOOL_NAME, description="Post-quantum cryptography discovery & readiness assessment (read-only).")
     p.add_argument("--version", action="version", version=f"{TOOL_NAME} {__version__} (KB {KB_VERSION})")
@@ -231,6 +268,18 @@ def main(argv=None):
     sv.add_argument("--open", action="store_true", help="open the browser")
     sv.set_defaults(fn=cmd_serve)
     sp.add_parser("kb", help="print the knowledge base").set_defaults(fn=cmd_kb)
+    g = sp.add_parser("group", help="manage asset groups in a hub workspace (--data)")
+    g.add_argument("--data", required=True, help="workspace directory (as used by 'serve')")
+    sub = g.add_subparsers(dest="gcmd", required=True)
+    gc = sub.add_parser("create"); gc.add_argument("name"); gc.add_argument("--description", default="")
+    gl = sub.add_parser("list")
+    gr = sub.add_parser("rename"); gr.add_argument("group"); gr.add_argument("new_name"); gr.add_argument("--description", default=None)
+    gd = sub.add_parser("delete"); gd.add_argument("group")
+    ga = sub.add_parser("assign"); ga.add_argument("group"); ga.add_argument("assets", nargs="+",
+                            help="asset ids, or a file with one id/name per line, or 'filter:<query>'")
+    gt = sub.add_parser("report"); gt.add_argument("group")
+    for _s in (gc, gl, gr, gd, ga, gt):
+        _s.set_defaults(fn=cmd_group)
     au = sp.add_parser("audit-verify", help="verify the hash chain of an audit log")
     au.add_argument("path")
     au.set_defaults(fn=cmd_audit)

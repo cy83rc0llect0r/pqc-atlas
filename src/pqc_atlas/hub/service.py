@@ -201,8 +201,9 @@ def ingest_run(ws: Workspace, run: RunResult, source_id: str | None, kind: str =
                      f"not observed in run {run.run_id}" + ("; asset coverage was PARTIAL, so absence is not proof of a fix - verify" if partial else "; asset fully assessed by the methods run"))
             stats["resolved"] += 1
     summary = {"assets": len(run.assets), "findings": len(run.findings), "coverage": dict(Counter(s.get("status") for s in run.statuses.values())), **{k: v for k, v in stats.items()}}
-    ws.x("INSERT OR REPLACE INTO runs(id,source_id,kind,label,started,finished,summary_json,blob) VALUES(?,?,?,?,?,?,?,?)",
-         (run.run_id, source_id, kind, label, run.started, run.finished, json.dumps(summary), Workspace.pack(run.to_dict())))
+    gids = ",".join(g.get("id", "") for g in (run.scope.get("groups") or []))
+    ws.x("INSERT OR REPLACE INTO runs(id,source_id,kind,label,started,finished,summary_json,blob,group_ids) VALUES(?,?,?,?,?,?,?,?,?)",
+         (run.run_id, source_id, kind, label, run.started, run.finished, json.dumps(summary), Workspace.pack(run.to_dict()), gids))
     eps = [aid for aid, a in run.assets.items() if a.type == "network_endpoint"]
     rollup(ws, eps if eps else None)      # batch scans pass only their own endpoints: same result, without re-deriving the whole workspace per batch
     snapshot_metrics(ws, run.run_id, label or kind)
@@ -211,8 +212,16 @@ def ingest_run(ws: Workspace, run: RunResult, source_id: str | None, kind: str =
 
 # -------------------------------------------------------------------------------------------------------- current state
 def current_run(ws: Workspace, include_closed: bool = False) -> RunResult:
-    """The workspace's current state as a RunResult, so all existing reports/exports apply unchanged."""
-    r = RunResult(run_id="workspace-current", started=now_iso(), finished=now_iso(), scope_name="workspace", scope={"hndl_horizon_years": ws.get_setting("hndl_horizon_years", 10)})
+    """The workspace's current state as a RunResult, so all existing reports/exports apply unchanged.
+    The time window is the latest ingested run's (or 'imported at' the newest observation); priorities
+    are recomputed with the current rules (flagged in run.scope so the report header can say so)."""
+    last = ws.one("SELECT started, finished FROM runs ORDER BY id DESC LIMIT 1")
+    newest_obs = ws.one("SELECT MAX(last_seen) t FROM findings")["t"] if ws.one("SELECT COUNT(*) n FROM findings")["n"] else ""
+    started = (last or {}).get("started") or newest_obs or now_iso()
+    finished = (last or {}).get("finished") or newest_obs or started
+    r = RunResult(run_id="workspace-current", started=started, finished=finished, scope_name="workspace",
+                  scope={"hndl_horizon_years": ws.get_setting("hndl_horizon_years", 10), "policy_profile": "nist-ir-8547",
+                         "reassessed_with_current_rules": True, "generated_at": now_iso()})
     for row in ws.q("SELECT id, core_json, cov_status, cov_json FROM assets WHERE archived=0"):
         d = json.loads(row["core_json"])
         r.assets[row["id"]] = Asset(**d)
@@ -226,12 +235,92 @@ def current_run(ws: Workspace, include_closed: bool = False) -> RunResult:
             r.findings[row["id"]] = f
     r.coverage = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records")]
     r.blind_spots = PLATFORM_BLIND_SPOTS
+    # C9 at report time: a leaf certificate whose names do not cover the endpoint's hostname is a
+    # classical finding, computable from STORED data (subject, SANs, endpoint name) - no rescan
+    # needed. The scan-time check in netprobe stays; this covers runs scanned before it existed.
+    _synthesize_name_mismatches(r)
     # Re-assess with the CURRENT rules: findings may have been ingested by an older version of the
     # prioritisation policy, and every report/export must reflect the rules in force NOW, not the
     # rules at scan time. Assessment is pure computation over stored evidence - nothing is invented.
     from .. import pipeline
     pipeline.finalize_findings(r.findings, r.assets)
     return r
+
+
+def _cn(dn) -> str:
+    m = re.search(r"CN\s*=\s*([^,]+)", str(dn or ""))
+    return m.group(1).strip() if m else ""
+
+
+def _synthesize_name_mismatches(r) -> None:
+    """For every leaf certificate finding whose names do not cover the presenting endpoint's
+    hostname: mark it (covers_hostname=False) and add a CERT-HOSTNAME-MISMATCH finding on the
+    endpoint. Idempotent: re-runs find the existing synthesized finding and skip."""
+    import re as _re
+    from ..collectors.certs import names_cover
+    from ..model import Evidence, Finding, now_iso
+
+    def host_of(aid):
+        a = r.assets.get(aid)
+        if a is None or a.parent_id is None:
+            return ""
+        par = r.assets.get(a.parent_id)
+        name = par.name if par else ""
+        h = name.rsplit(":", 1)[0] if ":" in name else name
+        return "" if _re.fullmatch(r"[\d.]+", h) else h          # an IP claims no name: nothing to mismatch
+
+    seen = {f.attrs.get("_mismatch_key") for f in r.findings.values() if f.algorithm == "CERT-HOSTNAME-MISMATCH"}
+    seen_fake = {(f.attrs.get("issuer"), f.attrs.get("subject"), f.asset_id) for f in r.findings.values() if f.algorithm == "CERT-DEFAULT-FAKE"}
+    for f in list(r.findings.values()):
+        if f.category != "certificate" or f.attrs.get("covers_hostname") is not None:
+            continue
+        # C10 at report time: a self-signed NON-CA certificate (default/placeholder, e.g. an
+        # ingress controller's fake certificate) gets its classical finding synthesized from
+        # stored attrs - runs scanned before the check existed benefit without a rescan
+        if f.attrs.get("self_signed") and not f.attrs.get("is_ca"):
+            keyf = (str(f.attrs.get("issuer") or ""), str(f.attrs.get("subject") or ""), f.asset_id)
+            if keyf not in seen_fake:
+                seen_fake.add(keyf)
+                a0 = r.assets.get(f.asset_id)
+                ep0 = r.assets.get(a0.parent_id) if a0 is not None and a0.parent_id else None
+                if ep0 is not None:
+                    import hashlib as _hl0
+                    fid0 = "synth-default-fake-" + _hl0.sha256("|".join(keyf).encode()).hexdigest()[:12]
+                    r.findings[fid0] = Finding(
+                        id=fid0, asset_id=ep0.id, category="config", algorithm="CERT-DEFAULT-FAKE",
+                        raw_algorithm="CERT-DEFAULT-FAKE", title=f"Default or self-signed certificate served: {_cn(f.attrs.get('subject'))}",
+                        purpose="protocol", pqc_state="protocol_version", usage_state="observed_in_use",
+                        evidence=[Evidence(method="net.tls_handshake", kind="confirmed_observed", location=ep0.name)],
+                        attrs={"subject": str(f.attrs.get("subject") or ""), "issuer": str(f.attrs.get("issuer") or ""),
+                               "serial": str(f.attrs.get("serial") or ""), "san": list(f.attrs.get("san") or [])[:10],
+                               "self_signed_leaf": True, "cert_names": [_cn(f.attrs.get("subject"))]},
+                        first_location=ep0.name)
+            continue
+        tags = set(f.attrs.get("trust_tags") or [])
+        if tags & {"root_ca", "intermediate_ca"} or (f.attrs.get("self_signed") and not f.attrs.get("is_ca")):
+            continue                                              # CAs and fake/default certs are handled separately
+        host = host_of(f.asset_id)
+        if not host or names_cover(str(f.attrs.get("subject") or ""), f.attrs.get("san") or [], host):
+            continue
+        f.attrs["covers_hostname"] = False
+        key = f"{f.asset_id}|{host}"
+        if key in seen:
+            continue
+        seen.add(key)
+        names = [n for n in [_cn(f.attrs.get("subject"))] + list(f.attrs.get("san") or [])[:5] if n]
+        ep_id = r.assets.get(f.asset_id).parent_id
+        import hashlib as _hl
+        fid = "synth-name-mismatch-" + _hl.sha256(key.encode()).hexdigest()[:12]
+        r.findings[fid] = Finding(
+            id=fid, asset_id=ep_id, category="config",
+            algorithm="CERT-HOSTNAME-MISMATCH", raw_algorithm="CERT-HOSTNAME-MISMATCH",
+            title="Presented certificate does not cover the scanned hostname", purpose="protocol",
+            pqc_state="protocol_version", usage_state="observed_in_use",
+            evidence=[Evidence(method="net.tls_handshake", kind="confirmed_observed", location=r.assets.get(ep_id).name if r.assets.get(ep_id) else "")],
+            attrs={"scanned_hostname": host, "cert_names": names, "covers_hostname": False,
+                   "serial": str(f.attrs.get("serial") or ""), "subject": str(f.attrs.get("subject") or ""),
+                   "_mismatch_key": key},
+            first_location=r.assets.get(ep_id).name if r.assets.get(ep_id) else "")
 
 
 # ----------------------------------------------------------------------------------------------------- finding workflow
@@ -284,7 +373,7 @@ def _descendants(ws: Workspace, ids: list[str]) -> set:
 
 def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = "", track: str = "", asset_id: str = "", owner: str = "", team: str = "",
                   confidence: str = "", usage_state: str = "", limit: int = 500, offset: int = 0, include_closed: bool = False, page_by_group: bool = False,
-                  include_observations: bool = True, hide_cdn_fronted: bool = False, actionability: str = "") -> dict:
+                  include_observations: bool = True, hide_cdn_fronted: bool = False, actionability: str = "", group: str = "") -> dict:
     where, args = [], []
     if not status and not include_closed:
         where.append("f.status NOT IN ('resolved')")
@@ -306,6 +395,17 @@ def list_findings(ws: Workspace, q: str = "", status: str = "", priority: str = 
         vs = [v for v in actionability.split(",") if v]
         where.append(f"json_extract(f.row_json,'$.actionability') IN ({','.join('?' * len(vs))})")
         args += vs
+    if group:
+        from . import groups as _G
+        g = _G.resolve_group(ws, group)
+        # the finding's ROOT asset (the one the UI groups under) carries the group; the root is
+        # f.asset_id or its parent chain - computed once in Python, matched with IN (...)
+        ids = set(_G.group_asset_ids(ws, g["id"]))
+        # include the root's descendants (certificates, ports): their findings belong to the group
+        desc = {r["id"] for r in ws.q("SELECT id, parent_id FROM assets WHERE parent_id IS NOT NULL AND archived=0") if r["parent_id"] in ids}
+        members = sorted(ids | desc)
+        where.append(f"f.asset_id IN ({','.join('?' * len(members))})" if members else "0")
+        args += members
     if q:
         where.append("(LOWER(f.title) LIKE ? OR LOWER(f.algorithm) LIKE ? OR LOWER(a.name) LIKE ? OR LOWER(f.location) LIKE ?)")
         args += [f"%{q.lower()}%"] * 4
@@ -481,8 +581,17 @@ def dashboard(ws: Workspace) -> dict:
             "statement": "No asset is ever labelled 'ready'. Readiness classes describe evidence, not safety; unassessed or partially assessed assets are listed under coverage."}
 
 
-def coverage_view(ws: Workspace, offset: int = 0, limit: int = 10) -> dict:
+def coverage_view(ws: Workspace, offset: int = 0, limit: int = 10, group: str = "") -> dict:
     run = current_run(ws)
+    if group:
+        from . import groups as _G
+        g = _G.resolve_group(ws, group)
+        ids = set(_G.group_asset_ids(ws, g["id"]))
+        desc = {r["id"] for r in ws.q("SELECT id, parent_id FROM assets WHERE parent_id IS NOT NULL AND archived=0") if r["parent_id"] in ids}
+        members = ids | desc
+        run.assets = {k: v for k, v in run.assets.items() if k in members}
+        run.statuses = {k: v for k, v in run.statuses.items() if k in members}
+        run.coverage = [c for c in run.coverage if c.get("asset_id") in members]
     rep = core.coverage_report(run)
     rows = []
     for a in ws.q(f"SELECT id, name, type, cov_status, cov_json, last_assessed, declared, parent_id FROM assets WHERE archived=0 AND parent_id IS NULL AND {ANCHOR_HIDE} ORDER BY name LIMIT 500"):
@@ -498,9 +607,18 @@ def coverage_view(ws: Workspace, offset: int = 0, limit: int = 10) -> dict:
             "confidence_note": "An asset with no findings is NOT secure or PQC-ready: see its status and missing methods. Fewer assessed methods lower confidence in every conclusion."}
 
 
-def migration_view(ws: Workspace) -> dict:
+def migration_view(ws: Workspace, group: str = "") -> dict:
     """Phase membership uses the same rules as the roadmap report but over ALL findings (the roadmap lists a capped sample), so progress is real."""
     run = current_run(ws, include_closed=True)
+    if group:
+        from . import groups as _G
+        g = _G.resolve_group(ws, group)
+        ids = set(_G.group_asset_ids(ws, g["id"]))
+        # findings live on certificates/ports too: include the group's descendants
+        desc = {r["id"] for r in ws.q("SELECT id, parent_id FROM assets WHERE parent_id IS NOT NULL AND archived=0") if r["parent_id"] in ids}
+        members = ids | desc
+        run.assets = {k: v for k, v in run.assets.items() if k in members}
+        run.findings = {k: v for k, v in run.findings.items() if v.asset_id in members}
     status = {r["id"]: r["status"] for r in ws.q("SELECT id, status FROM findings")}
     rm = core.roadmap(run)
     rows = core.inventory_rows(run)
@@ -536,16 +654,27 @@ def _asset_row(r: dict, nf: dict | None = None) -> dict:
             "coverage": r["cov_status"], "exposure": r["exposure"], "owner": r["owner"], "team": r["team"], "criticality": r["criticality"], "declared": bool(r["declared"]),
             "first_seen": r["first_seen"], "last_seen": r["last_seen"], "last_assessed": r["last_assessed"], "parent_id": r["parent_id"], "tags": json.loads(r["tags_json"] or "[]"),
             "open_findings": (nf or {}).get(r["id"], 0), "ports": (json.loads(r["attrs_json"] or "{}").get("ports") or {}).get("v", ""),
-            "cdn": ident.get("cdn_providers") or []}          # which CDN providers' published ranges the endpoint resolved into (edge attribution)
+            "cdn": ident.get("cdn_providers") or [],
+            "group_id": r.get("group_id") or "", "group_name": r.get("group_name") or "Ungrouped"}          # which CDN providers' published ranges the endpoint resolved into (edge attribution)
 
 
-def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "", exposure: str = "", owner: str = "", team: str = "", cdn: str = "", limit: int = 500, offset: int = 0, children: bool = False) -> dict:
+def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "", exposure: str = "", owner: str = "", team: str = "", cdn: str = "", limit: int = 500, offset: int = 0, children: bool = False, group: str = "") -> dict:
     where, args = ["a.archived=0", ANCHOR_HIDE.replace("core_type", "a.core_type").replace("name", "a.name")], []   # grouping anchors are not inventory, in either view
     if not children:
         where.append("a.parent_id IS NULL")
     if coverage == "gaps":                                      # everything that is not fully assessed
         where.append("a.cov_status != 'assessed'")
         coverage = ""
+    if group:
+        from . import groups as _G
+        g = _G.resolve_group(ws, group)
+        # an asset belongs to the group via its OWN group_id or its PARENT's (scan-created
+        # endpoints/certificates have no group of their own; they ride on the grouped subdomain)
+        if g["id"] == _G.UNGROUPED:
+            where.append("(a.group_id IS NULL OR a.group_id='') AND (a.parent_id IS NULL OR (SELECT group_id FROM assets WHERE id=a.parent_id) IS NULL)")
+        else:
+            where.append("(a.group_id=? OR (a.parent_id IS NOT NULL AND (SELECT group_id FROM assets WHERE id=a.parent_id)=?))")
+            args += [g["id"], g["id"]]
     for col, val in (("a.type", type_), ("a.cov_status", coverage), ("a.exposure", exposure), ("a.owner", owner), ("a.team", team)):
         if val:
             vs = [v for v in val.split(",") if v]
@@ -562,7 +691,7 @@ def list_assets(ws: Workspace, q: str = "", type_: str = "", coverage: str = "",
         args += [f"%{q.lower()}%"] * 2
     w = " AND ".join(where)
     total = ws.one(f"SELECT COUNT(*) n FROM assets a WHERE {w}", args)["n"]
-    rows = ws.q(f"SELECT a.* FROM assets a WHERE {w} ORDER BY a.name LIMIT ? OFFSET ?", (*args, min(limit, 2000), offset))
+    rows = ws.q(f"SELECT a.*, g.name AS group_name FROM assets a LEFT JOIN asset_groups g ON g.id = a.group_id WHERE {w} ORDER BY a.name LIMIT ? OFFSET ?", (*args, min(limit, 2000), offset))
     parent = {r["id"]: r["parent_id"] for r in ws.q("SELECT id, parent_id FROM assets")}
     nf: dict = {}
     for r in ws.q("SELECT asset_id, COUNT(*) n FROM findings WHERE status IN ('open','triaged','in_progress') GROUP BY asset_id"):

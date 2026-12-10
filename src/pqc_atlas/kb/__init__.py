@@ -161,6 +161,12 @@ def purpose_of(algorithm_id: str, category: str = "", role: str = "") -> str:
 
 # ---- classical parameter assessment ------------------------------------------------------
 
+def readable(algorithm_id: str) -> str:
+    """Human name for an algorithm: the KB label for pseudo-findings, else the id itself."""
+    a = ALGORITHMS.get(algorithm_id)
+    return (a or {}).get("label") or algorithm_id
+
+
 def classical_assessment(algorithm_id: str, params: dict, purpose: str = "") -> tuple[str, list]:
     """Return (level, reasons) for *current classical* strength only."""
     a = ALGORITHMS.get(algorithm_id)
@@ -169,7 +175,10 @@ def classical_assessment(algorithm_id: str, params: dict, purpose: str = "") -> 
         return "unknown", ["algorithm not classified by the knowledge base"]
     level = {"acceptable": "none", "legacy": "medium", "deprecated": "high", "broken": "critical"}[a["classical"]]
     if a["classical"] != "acceptable":
-        reasons.append(f"{algorithm_id} is {a['classical']} for classical security")
+        if a.get("label"):
+            reasons.append(a["notes"])          # human sentence, never a raw KB id (CERT-*)
+        else:
+            reasons.append(f"{algorithm_id} is {a['classical']} for classical security")
     bits = params.get("key_bits")
     if algorithm_id == "RSA" and isinstance(bits, int):
         if bits < 1024:

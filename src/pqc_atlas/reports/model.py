@@ -15,7 +15,10 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+from .. import kb
 from ..run import RunResult
+
+SEP = "\U0001F539"   # the endpoint-list separator (small blue diamond emoji)
 from . import core
 
 TIER_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3, "P4": 4}
@@ -41,7 +44,7 @@ CAUSE_MAP: list[tuple[str, list[str], str, str]] = [
      "The scanning machine itself has no route/network for this target.",
      "Fix the scanner's network/VPN first, then re-scan."),
     ("timeout", ["timed out", "connect timeout", "timeout"],
-     "The connection was established neither accepted nor rejected in time.",
+     "The connection was neither accepted nor rejected within the time limit.",
      "Re-scan; if it persists, check for a stateful firewall dropping probes."),
     ("server rejected the handshake", ["ssl handshake failed", "ssl alert", "handshake_failure", "unrecognized_name", "wrong_version_number"],
      "The port answered but refused our TLS/SSH handshake (wrong port, TLS-only-with-SNI, or a non-TLS service).",
@@ -119,6 +122,7 @@ class Group:
     remediation_owner: str
     actionability: str
     needs_context: bool
+    recommendation_target: str = ""
     evidence_qualities: Counter = field(default_factory=Counter)
     evidence_endpoints: Counter = field(default_factory=Counter)   # evidence level -> DISTINCT ENDPOINT count (never findings)
     limitations: list[str] = field(default_factory=list)
@@ -131,6 +135,8 @@ class Group:
     unresolved: bool = False                       # unknown algorithm (roadmap phase 5)
     cert_count: int = 0                            # aggregated leaf groups: number of DISTINCT certificates
     cert_names: list[str] = field(default_factory=list)   # aggregated leaf groups: readable certificate names (capped)
+    names: list[str] = field(default_factory=list)          # certificate names presented (hostname-mismatch groups)
+    deferred: bool = False                                 # not planned until the certificate identity problem is fixed
 
     @property
     def affected(self) -> list[str]:
@@ -142,10 +148,24 @@ class Group:
         return out
 
     @property
+    def count_values(self) -> list:
+        """Value variants that are COUNTS ('5 suite(s) without forward secrecy'), not names: they
+        belong in the evidence/detail, never repeated in the title."""
+        import re as _re
+        return [v for v in self.values if _re.match(r"^\d+\s+\w+\(s\)", v)]
+
+    @property
+    def title_values(self) -> list:
+        """Value variants that are NAMES ('advertised: rsa-sha2-512, rsa-sha2-256') - these stay
+        in the title; count-like values do not."""
+        return [v for v in self.values if v not in self.count_values]
+
+    @property
     def display_title(self) -> str:
-        """Title with the stripped ': value' variants re-attached ('advertised: a, b') - the old
-        merged-value view, now as part of the fact/occurrence model. Values are never dropped."""
-        return self.title + (": " + ", ".join(sorted(self.values)) if self.values else "")
+        """Title with the stripped NAME-value variants re-attached ('advertised: a, b'); count-like
+        values ('5 suite(s) ...') are NOT repeated in the title - they render in the evidence."""
+        tv = self.title_values
+        return self.title + (": " + ", ".join(sorted(tv)) if tv else "")
 
 
 @dataclass
@@ -160,6 +180,8 @@ class CertRow:
     tier: str
     remediation_owner: str
     endpoints: list[str]
+    mismatched: bool = False       # C9: does not cover the scanned hostname - NOT "yours"
+    fake: bool = False             # C10: self-signed default/placeholder - NOT "yours"
 
 
 def _cert_role(f) -> str:
@@ -174,6 +196,12 @@ def _algo_family(f) -> str:
     return {"EC-KEYTYPE": "EC", "ECDSA": "EC"}.get(a, a)
 
 
+def _is_fake_leaf(f) -> bool:
+    """A self-signed NON-CA certificate is a default/placeholder certificate. Derived from stored
+    attrs when possible (older scans lack the explicit flag) so existing data benefits too."""
+    return bool(f.attrs.get("self_signed_leaf") or (f.attrs.get("self_signed") and not f.attrs.get("is_ca")))
+
+
 def _fact_key(f, a) -> tuple:
     """Deterministic identity of the underlying fact. CA certificates (root/intermediate) group
     PER CERTIFICATE (serial + subject): one group = exactly one certificate, merging its signature
@@ -184,6 +212,14 @@ def _fact_key(f, a) -> tuple:
     detail kept in the certificate table and the CSV. Everything else groups by
     category+algorithm+purpose+normalized title."""
     if f.category in ("certificate", "trust_store") and (f.attrs.get("serial") or f.attrs.get("subject")):
+        if _is_fake_leaf(f):
+            # C10: default/placeholder certificates group by issuer+subject (their own groups,
+            # never merged into the organisation's "Leaf certificates")
+            return ("certfake", str(f.attrs.get("issuer") or ""), str(f.attrs.get("subject") or ""))
+        if f.attrs.get("covers_hostname") is False:
+            # C9: a certificate that does not cover the scanned hostname is not the organisation's
+            # properly-operated certificate either - its own group, never called "yours"
+            return ("certmismatch", str(f.attrs.get("serial") or ""), str(f.attrs.get("subject") or ""))
         if _cert_role(f) == "leaf":
             return ("certleaf", _algo_family(f), (f.priority or {}).get("tier", "P4"))
         return ("cert", str(f.attrs.get("serial") or ""), str(f.attrs.get("subject") or ""))
@@ -224,6 +260,12 @@ def build_groups(run: RunResult) -> list[Group]:
         if g is None:
             recs = f.recommendations or []
             title = _base_title(f.title) or f.title
+            _val = _title_value(f.title)
+            _labelled = bool((kb.get(f.algorithm) or {}).get("label")) if f.algorithm else False
+            if f.algorithm and not _labelled and f.algorithm.lower() not in title.lower() and f.algorithm.lower() != _val.lower():
+                # distinguishable (two 'CertificateVerify signature' groups show RSA vs ECDSA); case-insensitive
+                # ('x25519' vs 'X25519'); never duplicate when the stripped ': value' already IS the algorithm
+                title = f"{title} ({f.algorithm})"
             if key[0] == "cert":
                 # one group = exactly ONE certificate: readable name (CN, else organisation), never a raw DN slice
                 subject = key[2]
@@ -232,27 +274,37 @@ def build_groups(run: RunResult) -> list[Group]:
             elif key[0] == "certleaf":
                 # aggregated: the certificate count is appended after the loop
                 title = f"Leaf certificates - {key[1]}"   # key[1] = algorithm family; the count is appended after the loop
+            elif key[0] == "certfake":
+                title = f"Default or self-signed certificate: {_cn_of(key[2]) or _org_of(key[2]) or key[2][:30]}"
+            elif key[0] == "certmismatch":
+                title = f"Certificate {_cn_of(key[2]) or _org_of(key[2]) or key[2][:30]} (does not cover the scanned hostname)"
             g = groups[key] = Group(key=key, tier=(f.priority or {}).get("tier", "P4"),
                                     title=title, track=(f.priority or {}).get("track", ""),
                                     algorithm=f.algorithm, purpose=f.purpose, category=f.category,
                                     why=list((f.priority or {}).get("reasons") or []),
                                     recommendation=_first_or([x.get("action") for x in recs]),
+                                    recommendation_target=_first_or([x.get("target") for x in recs if x.get("target") not in (None, "n/a (positive observation)")]),
                                     remediation_owner=str(f.attrs.get("remediation_owner") or ""),
                                     actionability=(f.priority or {}).get("actionability", "unknown"),
                                     needs_context=bool((f.priority or {}).get("needs_context")),
                                     hndl=f.hndl.level, readiness=f.migration_readiness.level,
-                                    unresolved=(f.algorithm == "UNKNOWN" or f.status == "unresolved"))
-            if key[0] in ("cert", "certleaf"):
+                                    unresolved=(f.algorithm == "UNKNOWN" or f.status == "unresolved"),
+                                    deferred=key[0] in ("certfake", "certmismatch"))
+            if key[0] in ("cert", "certleaf", "certfake", "certmismatch"):
                 g.algorithms.append(_algo_label(f))
         else:
             if TIER_ORDER.get((f.priority or {}).get("tier", "P4"), 9) < TIER_ORDER.get(g.tier, 9):
                 # a worse occurrence becomes the group's face: tier, reasons and recommendation follow it
                 g.tier = (f.priority or {}).get("tier", g.tier)
+                g.track = (f.priority or {}).get("track", g.track)
+                g.actionability = (f.priority or {}).get("actionability", g.actionability)
+                g.remediation_owner = str(f.attrs.get("remediation_owner") or g.remediation_owner)
                 g.why = list((f.priority or {}).get("reasons") or g.why)
                 g.recommendation = _first_or([x.get("action") for x in (f.recommendations or [])], g.recommendation)
+                g.recommendation_target = _first_or([x.get("target") for x in (f.recommendations or []) if x.get("target") not in (None, "n/a (positive observation)")], g.recommendation_target)
                 g.hndl, g.readiness = f.hndl.level, f.migration_readiness.level
                 g.unresolved = g.unresolved or (f.algorithm == "UNKNOWN" or f.status == "unresolved")
-            if key[0] in ("cert", "certleaf"):
+            if key[0] in ("cert", "certleaf", "certfake", "certmismatch"):
                 lbl = _algo_label(f)
                 if lbl not in g.algorithms:
                     g.algorithms.append(lbl)
@@ -261,6 +313,9 @@ def build_groups(run: RunResult) -> list[Group]:
         v = _title_value(f.title)
         if v and v not in g.values:
             g.values.append(v)
+        for nm in (f.attrs.get("cert_names") or [])[:6]:
+            if nm and nm not in g.names:
+                g.names.append(nm)
         for lim in sorted({l for e in f.evidence for l in e.limitations}):
             if lim not in g.limitations:
                 g.limitations.append(lim)
@@ -335,6 +390,10 @@ def build_cert_table(run: RunResult) -> list[CertRow]:
                                      remediation_owner=str(f.attrs.get("remediation_owner") or ""), endpoints=[])
         if TIER_ORDER.get(tier, 9) < TIER_ORDER.get(c.tier, 9):
             c.tier = tier
+        if f.attrs.get("covers_hostname") is False:
+            c.mismatched = True
+        if _is_fake_leaf(f):
+            c.fake = True
         if endpoint and endpoint not in c.endpoints:
             c.endpoints.append(endpoint)
     for c in certs.values():
@@ -396,7 +455,7 @@ def roadmap_phases(m: "ReportModel") -> list[dict]:
     kex_ranked = [x for x in g if "key_establishment" in x.purpose.split("|") and x.track == "quantum_migration"
                   and x.hndl in ("high", "critical", "medium") and x.tier in ("P1", "P2")]
     kex_unknown = [x for x in g if x.needs_context]
-    sigs = [x for x in g if "signature" in x.purpose.split("|") and x.track == "quantum_migration" and x.tier in ("P1", "P2", "P3")]
+    sigs = [x for x in g if "signature" in x.purpose.split("|") and x.track == "quantum_migration" and x.tier in ("P1", "P2", "P3") and not x.deferred]
     blocked = [x for x in g if x.readiness.startswith(("classical_blocked", "classical_requires_stack_upgrade"))]
     unresolved = [x for x in g if x.unresolved]
     return [
@@ -433,16 +492,29 @@ class ReportModel:
     counts: dict
     hybrid_endpoints: list[str]
 
+    @property
+    def mismatched_endpoints(self) -> set:
+        """Endpoints that presented a certificate not covering their hostname: findings on these
+        endpoints may belong to a server the organisation does not operate."""
+        return {o.asset_name for g in self.groups if g.algorithm == "CERT-HOSTNAME-MISMATCH" for o in g.occurrences}
+
     def groups_by_tier(self, *tiers: str) -> list[Group]:
         return [g for g in self.groups if g.tier in tiers]
 
     def tier_table(self) -> list[tuple]:
-        """(tier, distinct groups, affected endpoints) - occurrences are NEVER presented as risks."""
+        """(label, distinct groups, affected endpoints) - occurrences are NEVER presented as risks.
+        A tier that mixes actionable and third-party-tracked groups is SPLIT, so the headline is
+        not dominated by CA items you cannot act on yourself."""
         out = []
         for t in ("P0", "P1", "P2", "P3", "P4"):
             gs = self.groups_by_tier(t)
-            eps = {o.asset_name for g in gs for o in g.occurrences}
-            out.append((t, len(gs), len(eps)))
+            act = [g for g in gs if g.actionability.startswith("yes_")]
+            trk = [g for g in gs if not g.actionability.startswith("yes_")]
+            if act and trk:
+                out.append((t, f"{t} - actionable by you", len(act), len({o.asset_name for g in act for o in g.occurrences})))
+                out.append((t, f"{t} - tracked (third party)", len(trk), len({o.asset_name for g in trk for o in g.occurrences})))
+            else:
+                out.append((t, t, len(gs), len({o.asset_name for g in gs for o in g.occurrences})))
         return out
 
 
@@ -461,3 +533,319 @@ def build_model(run: RunResult) -> ReportModel:
               "findings": len(run.findings), "groups": len(groups),
               "unknown_hndl_kex": sum(1 for g in groups if g.needs_context)}
     return ReportModel(run=run, groups=groups, certs=certs, causes=causes, counts=counts, hybrid_endpoints=hybrid)
+
+
+# ---------------------------------------------------------------- shared block model (MD/HTML parity)
+
+@dataclass
+class BlockField:
+    """One labelled field of a group block. BOTH renderers (Markdown and HTML) read these - the
+    same fields with the same text - so the two formats can never drift apart."""
+    label: str
+    text: str = ""
+    items: list = field(default_factory=list)   # list-valued fields (e.g. numbered caveats)
+
+
+def group_block_fields(run, m: "ReportModel", g: Group) -> list[BlockField]:
+    """The ordered labelled fields of one group block: the single source for both renderers."""
+    from . import core
+    fields: list[BlockField] = []
+    if g.algorithms:
+        fields.append(BlockField("Algorithms", ", ".join(g.algorithms)))
+    if g.cert_names:
+        fields.append(BlockField("Certificates", f" 🔹 ".join(g.cert_names)))
+    if g.names:
+        fields.append(BlockField("Certificate names presented", f" 🔹 ".join(g.names)))
+    fields.append(BlockField("Why", " ".join(g.why[:2]) if g.why else "see finding detail"))
+    ev = ", ".join(f"{k} on {n} endpoint(s)" for k, n in g.evidence_endpoints.most_common())
+    if g.count_values:
+        ev += "; " + ", ".join(sorted(g.count_values))
+    fields.append(BlockField("Evidence", ev))
+    if g.recommendation:
+        fields.append(BlockField("Recommended", g.recommendation + (f" → {g.recommendation_target}" if g.recommendation_target else "")))
+    fields.append(BlockField("Remediation owner", f"{owner_label(g)} · actionability: {g.actionability}"))
+    if g.track == "classical_hygiene":
+        note = _cdn_note_text(run, g)
+        if note:
+            fields.append(BlockField("Where to change it", note))
+    hint = _mismatch_hint_text(m, g)
+    if hint:
+        fields.append(BlockField("Before you change it", hint))
+    if g.algorithm in ("CERT-DEFAULT-FAKE", "CERT-HOSTNAME-MISMATCH"):
+        deferred_siblings = [x for x in m.groups if x.deferred and set(x.affected) & set(g.affected)]
+        if deferred_siblings:
+            fields.append(BlockField("Not planned yet", "the certificate's signature/public-key migration is not planned until the identity "
+                                                         "problem above is fixed; the findings stay recorded in inventory.csv and run.json"))
+    if g.limitations:
+        fields.append(BlockField("Caveats", items=list(g.limitations)))
+    return fields
+
+
+def owner_text(value: str) -> str:
+    """ONE display mapping for owner values, used by every renderer and table: raw ids never print.
+    The machine-readable value stays in run.json and inventory.csv (exports read attrs, not this)."""
+    v = str(value or "")
+    if v == "issuing_ca":
+        return "issuing CA (third party)"
+    if v == "third_party":
+        return "third party"
+    return "you (organisation)"
+
+
+def owner_label(g: Group) -> str:
+    """ONE label function for every renderer: organisation-owned is always 'you (organisation)'
+    (they are yours to fix, whatever the tier); third-party owners get their display text."""
+    return owner_text(g.remediation_owner)
+
+
+def cdn_frontage(run, g: Group) -> tuple:
+    """(state, n_cdn, n_total) per the row's ACTUAL endpoint set: 'all', 'some' or 'none' behind a
+    CDN - computed per group, never assumed from another row's counts."""
+    from . import core
+    aff = list(g.affected)
+    if not aff:
+        return "none", 0, 0
+    cdn_eps = {ep for row in core.cdn_fronted(run) for ep in row["endpoints"]}
+    n = sum(1 for ep in aff if ep in cdn_eps)
+    return ("all" if n == len(aff) else "some" if n else "none"), n, len(aff)
+
+
+def cdn_owner_suffix(run, g: Group) -> str:
+    """The section-3 owner-cell CDN marker, from the frontage AND what the remediation changes:
+    edge settings (protocol/cipher/signature of the edge) get 'CDN-edge setting'; a CA migration
+    gets the neutral 'served via CDN edge'; a PARTLY fronted set says so explicitly."""
+    state, n, total = cdn_frontage(run, g)
+    if state == "none":
+        return ""
+    if state == "some":
+        return f" - partly via CDN edge ({n} of {total})"
+    edge_change = (g.actionability.startswith("yes_") or g.track == "classical_hygiene"
+                   or "key_establishment" in g.purpose.split("|") or g.category in ("symmetric", "hash", "protocol"))
+    return " - CDN-edge setting" if edge_change else " - served via CDN edge"
+
+
+def _cdn_note_text(run, g: Group) -> str:
+    """For a classical finding whose affected endpoints sit behind a CDN: the TLS setting is changed
+    in the CDN's configuration, not on the origin server."""
+    from . import core
+    cdn = core.cdn_fronted(run)
+    hits = {}
+    for row in cdn:
+        shared = set(row["endpoints"]) & set(g.affected)
+        if shared:
+            hits[row["provider"]] = len(shared)
+    if not hits:
+        return ""
+    total = len(g.affected)
+    own = total - sum(hits.values())
+    parts = []
+    for p, n in sorted(hits.items(), key=lambda x: -x[1]):
+        parts.append(f"All {n} endpoints are behind {p}" if n == total else f"{n} of these {total} endpoints are behind {p}")
+    return ("; ".join(parts) + "; change the CDN's TLS setting (minimum TLS version) for those"
+            + (f"; the other {own} are served by your own servers" if own else "")
+            + ". This is a CDN-edge setting, not an origin-server change")
+
+
+def _mismatch_hint_text(m: "ReportModel", g: Group) -> str:
+    shared = m.mismatched_endpoints & set(g.affected)
+    if not shared:
+        return ""
+    return (f"{len(shared)} of these endpoints present a certificate for another name; verify the DNS record and who operates "
+            "this server before changing its configuration, and confirm you are authorised to scan it")
+
+
+def occurrence_table_data(g: Group, limit: int) -> tuple[list, list, int]:
+    """(header, rows, total): the adaptive occurrence table shared by both renderers. Uniform
+    columns are dropped; rows are the most severe/distinct occurrences; total is the number of
+    DISTINCT endpoints (never findings)."""
+    occs = _example_occurrences(g, limit)
+    uniform_tier = all(o.tier == g.tier for o in g.occurrences)
+    uniform_ev = len({o.evidence for o in g.occurrences}) <= 1
+    head = ["Certificate · endpoint"] if g.cert_names else ["Endpoint"]
+    if not uniform_tier:
+        head.append("Tier")
+    if not uniform_ev:
+        head.append("Evidence")
+    rows = []
+    for o in occs:
+        cell = f"{o.detail} · {o.asset_name}" if o.detail else o.asset_name
+        row = [cell]
+        if not uniform_tier:
+            row.append(o.tier)
+        if not uniform_ev:
+            row.append(o.evidence)
+        rows.append(row)
+    return head, rows, len(g.occurrences)
+
+
+def _example_occurrences(g, n: int = 5) -> list:
+    """The most distinct/severe occurrences: worst tier first, then one per DISTINCT endpoint
+    (and distinct certificate in aggregated groups) - never just the alphabetical first N."""
+    picked: list = []
+    seen: set = set()
+    for o in sorted(g.occurrences, key=lambda o: (TIER_ORDER.get(o.tier, 9), o.asset_name)):
+        k = (o.asset_name, o.detail) if o.detail else o.asset_name
+        if k in seen:
+            continue
+        seen.add(k)
+        picked.append(o)
+        if len(picked) >= n:
+            return picked
+    for o in g.occurrences:
+        if len(picked) >= n:
+            break
+        if o not in picked:
+            picked.append(o)
+    return picked
+
+
+def report_notes(run, m: "ReportModel") -> dict:
+    """Notes shared by both renderers: the re-assessment header line, the hybrid-vs-readiness
+    explanation with REAL per-reason counts, and the 'cannot tell you' bullets."""
+    from . import core
+    notes: dict = {}
+    if run.scope.get("group"):
+        g = run.scope["group"]
+        n_assets = len(run.assets)
+        n_assessed = sum(1 for st in run.statuses.values() if st.get("status") == "assessed")
+        notes["group"] = (f"Group: {g.get('name')} - this report covers ONLY this group: {n_assets} asset(s) in the run's "
+                          f"scope, {n_assessed} assessed, time window {run.started} to {run.finished}.")
+    if run.scope.get("membership_changed"):
+        notes["membership_changed"] = run.scope["membership_changed"]
+    if run.scope.get("reassessed_with_current_rules"):
+        notes["reassessment"] = (f"Priorities were recomputed with the rules in force at generation time ({run.scope.get('generated_at', '')[:10]}); "
+                                 "the hub Findings page shows the values as assessed at scan time.")
+    rd = core.readiness_by_asset(run)
+    hybrid_cls = {r["asset_name"] for r in rd if r["readiness_class"] == "hybrid"}
+    not_hybrid = [r for r in rd if r["asset_name"] in m.hybrid_endpoints and r["asset_name"] not in hybrid_cls]
+    if m.hybrid_endpoints and not_hybrid:
+        proto = ident = 0
+        for r in not_hybrid:
+            reasons = " ".join(r["reasons"])
+            if "TLSv1.0" in reasons or "TLSv1.1" in reasons or "classically-weak protocol" in reasons:
+                proto += 1
+            if "placeholder" in reasons or "does not cover" in reasons or "hostname" in reasons:
+                ident += 1
+        detail = []
+        if proto:
+            detail.append(f"{proto} also accept a classically-weak protocol such as TLS 1.0/1.1")
+        if ident:
+            detail.append(f"{ident} present a default or hostname-mismatched certificate - the observation may describe a default vhost or another operator's server")
+        detail_txt = "; ".join(detail) if len(detail) > 1 else (detail[0] if detail else "for other blockers")
+        notes["hybrid"] = (f"Note: {len(m.hybrid_endpoints)} endpoint(s) were observed negotiating a hybrid key exchange, but only "
+                           f"{len(hybrid_cls)} carry readiness class 'hybrid' - the other {len(not_hybrid)} are 'not_ready' or "
+                           f"'incomplete_evidence': {detail_txt} (reasons may overlap). The hybrid key exchange alone does not make an endpoint ready.")
+    bullets = []
+    ec = m.counts["endpoint_coverage"]
+    not_reached = sum(v for k, v in ec.items() if k in ("inaccessible", "assessment_failed", "not_assessed", "unknown"))
+    if not_reached:
+        bullets.append(f"{not_reached} endpoint(s) were not reached, so nothing can be said about their cryptography - see the Coverage section.")
+    if m.counts["unknown_hndl_kex"]:
+        bullets.append(f"{m.counts['unknown_hndl_kex']} key-establishment finding group(s) have unknown data retention/sensitivity, so their "
+                       "harvest-now-decrypt-later priority is deliberately not ranked; provide context to rank them.")
+    cdn = core.cdn_fronted(run)
+    if cdn:
+        n = sum(len(r["endpoints"]) for r in cdn)
+        bullets.append(f"results for {n} endpoint(s) describe the CDN edge, not the origin server behind it.")
+    if m.mismatched_endpoints:
+        bullets.append(f"{len(m.mismatched_endpoints)} endpoint(s) present a certificate for another name: verify the DNS record and who "
+                        "operates those servers before changing their configuration, and confirm you are authorised to scan them.")
+    if run.blind_spots:
+        bullets.append(f"{len(run.blind_spots)} permanent blind spots apply to every scan - see Appendix A; they are not caused by this run.")
+    notes["cannot_tell"] = bullets
+    return notes
+
+
+def by_asset_view(m: "ReportModel") -> list[dict]:
+    """Appendix B, shared by both renderers: assets that share EXACTLY the same set of P0-P2
+    groups are collapsed into one line ('N assets share: <groups>'); per asset/line only P0-P2
+    groups are listed and P3 groups are a COUNT; P4 observations are never listed (they are in
+    section 4); no ellipsis clipping - caps use 'showing k of N' markers."""
+    by_asset: dict[str, list] = {}
+    for g in m.groups:
+        if g.tier == "P4":
+            continue
+        for o in g.occurrences:
+            by_asset.setdefault(o.asset_name, []).append(g)
+    grouped: dict[tuple, list[str]] = {}
+    for name, gs in by_asset.items():
+        p12 = sorted(g.display_title for g in gs if g.tier in ("P0", "P1", "P2"))
+        p3 = sum(1 for g in gs if g.tier == "P3")
+        key = (tuple(p12), p3)
+        grouped.setdefault(key, []).append(name)
+    out = []
+    for (p12, p3), names in sorted(grouped.items(), key=lambda kv: (-len(kv[0][0]), sorted(kv[1])[:1])):
+        out.append({"names": sorted(names), "p0_p2": list(p12), "p3_count": p3})
+    return out
+
+
+# ---------------------------------------------------------------- shared definition blocks (round 7)
+# Reusable block types so no renderer hand-builds run-on legend text: a DEFINITIONS TABLE
+# (key | meaning) and a HEADING + SEPARATE SENTENCES block. Both renderers read these.
+
+TIER_DEFINITIONS = [
+    ("P0", "critical classical weakness, externally exposed"),
+    ("P1", "high severity, or HNDL-high quantum-vulnerable key exchange"),
+    ("P2", "long-lived quantum-vulnerable trust anchors (confirmed trust, outliving the deprecation date), or medium external exposure"),
+    ("P3", "lower severity, needs-context, non-standard PQC, unresolved algorithms"),
+    ("P4", "informational / positive observations"),
+]
+
+OUTPUT_FILES = [
+    ("summary.md", "One-page summary"),
+    ("report.html", "Searchable HTML version of this report"),
+    ("inventory.csv", "One row per finding occurrence; Appendix B's full per-asset detail"),
+    ("coverage.csv", "Coverage records and causes"),
+    ("findings.sarif", "SARIF 2.1.0 results"),
+    ("cbom.cdx.json", "CycloneDX 1.6 CBOM"),
+    ("findings.siem.jsonl", "SIEM events"),
+    ("cmdb.csv", "CMDB import"),
+    ("run.json", "Full machine-readable result"),
+]
+
+MISREADINGS_HEADING = "Two common misreadings"
+MISREADINGS_SENTENCES = [
+    "Replacing all classical cryptography with PQC is not needed: symmetric and hash primitives with adequate margins need no PQC replacement.",
+    "TLS 1.3, AES-256 or a PQC-capable library is not evidence of PQ security.",
+]
+
+
+def definition_tables() -> list[dict]:
+    """The Appendix A definition tables as titled blocks - ONE source for both renderers:
+    each carries a title, headers and rows, so no table ever appears without a heading."""
+    return [
+        {"title": "Tiers", "headers": ["Tier", "Meaning"], "rows": [(t, d) for t, d in TIER_DEFINITIONS]},
+        {"title": "Readiness classes", "headers": ["Class", "Meaning", "Counts as PQ-ready?"],
+         "rows": readiness_class_rows()},
+        {"title": "Other output files", "headers": ["File", "Contents"], "rows": [(f, c) for f, c in OUTPUT_FILES]},
+    ]
+
+
+def blind_spot_blocks(run) -> list[dict]:
+    """Blind spots as structured blocks: the description and the impact are SEPARATE fields,
+    never joined into one run-on line. Both renderers read the same structure."""
+    return [{"id": b["id"], "description": b["description"], "impact": b["impact"]} for b in (run.blind_spots or [])]
+
+
+def readiness_class_rows() -> list[tuple]:
+    """(class, meaning, counts_as_pq_ready) - the third column is derived from the class semantics:
+    only 'uses_pqc' (post-quantum algorithms observed in actual use) counts as PQ-ready."""
+    out = []
+    for k, v in core.READINESS_CLASSES.items():
+        out.append((k, v, "yes" if k == "uses_pqc" else "no"))
+    return out
+
+
+def occurrence_inline(g: Group) -> list[str]:
+    """ALL affected endpoints as inline labels (nothing hidden behind a CSV pointer, nothing
+    capped): 'endpoint', or 'cert · endpoint' for aggregated certificate groups, with the tier
+    appended in parentheses when an occurrence deviates from the group's tier. Renderers join
+    these beside each other with a small separator so the list flows in wrapped lines instead
+    of one-endpoint-per-table-row."""
+    labels = []
+    for o in sorted(g.occurrences, key=lambda x: (TIER_ORDER.get(x.tier, 9), x.asset_name)):
+        cell = f"{o.detail} · {o.asset_name}" if o.detail else o.asset_name
+        if o.tier != g.tier:
+            cell = f"{cell} ({o.tier})"
+        labels.append(cell)
+    return labels

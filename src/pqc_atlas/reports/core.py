@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 
 from ..coverage import PLATFORM_BLIND_SPOTS, required_methods
+from .. import kb
 from ..kb import KB_VERSION
 from ..run import RunResult
 
@@ -19,12 +20,12 @@ PUBLIC_KEY_PURPOSES = ("key_establishment", "signature", "encryption", "key_tran
 READINESS_CLASSES = {
     "uses_pqc": "Post-quantum algorithms observed in actual use for every public-key function found",
     "hybrid": "Hybrid (classical + PQ) observed in actual use; other public-key functions (typically authentication/signatures) may remain classical - see pq_scope",
-    "supports_pqc": "PQC is supported or configured but NOT confirmed in use; classical cryptography remains in effect unless pq_scope says otherwise",
+    "supports_pqc": "PQC is supported or configured but not confirmed in use; classical cryptography stays in effect unless pq_scope says otherwise",
     "classical": "Classical public-key cryptography in use; no PQC support or use found",
     "not_ready": "Concrete blockers exist (legacy/broken protocols, vendor- or code-change-blocked, stack lacks a PQC offering, or PQC explicitly disabled)",
     "cannot_be_assessed": "Asset could not be assessed (inaccessible / not assessed / failed / excluded / unknown); NO conclusion is drawn",
-    "incomplete_evidence": "Assessment was partial or only ambiguous/unknown algorithms were found; no conclusion about PQC readiness",
-    "no_public_key_crypto_observed": "No public-key cryptography was observed. This is NOT evidence of quantum safety and NOT a 'ready' state",
+    "incomplete_evidence": "Assessment was partial, only ambiguous/unknown algorithms were found, or the handshake probably reached a default vhost or another operator's server (default or hostname-mismatched certificate), so PQC observations may not describe the intended service; no conclusion about PQC readiness",
+    "no_public_key_crypto_observed": "No public-key cryptography was observed; not evidence of quantum safety, not a ready state",
 }
 
 
@@ -108,8 +109,13 @@ def filter_rows(rows: list[dict], text: str | None = None, **flt) -> list[dict]:
 
 
 # ---------------------------------------------------------------- readiness
+IDENTITY_FINDINGS = ("CERT-DEFAULT-FAKE", "CERT-HOSTNAME-MISMATCH")
+
+
 def _bucket(f) -> str | None:
     """Per-finding public-key bucket, or None if the finding has no bearing on PQC readiness (symmetric/hash/protocol hygiene)."""
+    if f.algorithm in IDENTITY_FINDINGS:
+        return "identity_failed"        # the observation may describe a default vhost or another operator's server
     rd = f.migration_readiness.level
     if rd == "pqc_disabled_by_configuration":
         return "not_ready"
@@ -173,11 +179,18 @@ def readiness_by_asset(run: RunResult) -> list[dict]:
                            "hybrid": "hybrid_in_use" if f.usage_state == "observed_in_use" else "hybrid_configured_or_declared"}[f.pqc_state]
                     matrix[p][key] += 1
             if b == "not_ready":
-                blockers.append(f"{f.algorithm}: {f.migration_readiness.reasons[0] if f.migration_readiness.reasons else f.title}")
+                blockers.append(f"{kb.readable(f.algorithm)}: {f.migration_readiness.reasons[0] if f.migration_readiness.reasons else f.title}")
         if buckets["hybrid"] and (buckets["classical"] or matrix.get("signature", {}).get("classical")):
             caveats.append("hybrid key establishment does not make the certificate chain/signatures post-quantum")
         status_partial = st == "partially_assessed"
-        if st in UNASSESSABLE and not fs:
+        if buckets["identity_failed"]:
+            ident_reasons = []
+            for x in fs:
+                if x.algorithm in IDENTITY_FINDINGS and x.migration_readiness.reasons and x.migration_readiness.reasons[0] not in ident_reasons:
+                    ident_reasons.append(x.migration_readiness.reasons[0])
+            cls, why = "incomplete_evidence", ident_reasons + ["the handshake probably reached a default vhost or another operator's server, "
+                                                               "so the PQC observations may not describe the intended service"]
+        elif st in UNASSESSABLE and not fs:
             cls, why = "cannot_be_assessed", [f"coverage status is '{st}': " + "; ".join(f"{p['method']}={p['result']}" for p in (run.statuses.get(aid, {}).get('detail', {}).get('problems') or [])[:4])]
         elif st in UNASSESSABLE:
             cls, why = "cannot_be_assessed", [f"coverage status '{st}'; {len(fs)} finding(s) exist from partial/other evidence but no conclusion is drawn for the asset"]
