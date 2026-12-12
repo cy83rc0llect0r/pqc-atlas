@@ -71,10 +71,32 @@ def is_test_path(path: str) -> bool:
 
 
 def classify_ip_exposure(host: str) -> tuple[str, str]:
+    """External/internal exposure of a scan target.
+
+    Hostnames are RESOLVED: any public (globally routable) address makes the target external;
+    only private/loopback/link-local addresses make it internal. A name that cannot be resolved
+    stays 'unknown' - exposure is never guessed.
+    """
+    import socket as _socket
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return "unknown", "hostname: exposure not determinable without DNS/network topology"
+        try:
+            infos = _socket.getaddrinfo(host, None)
+        except OSError:
+            return "unknown", "hostname did not resolve: exposure not determinable"
+        addrs = []
+        for i in infos:
+            try:
+                addrs.append(ipaddress.ip_address(i[4][0].split("%")[0]))
+            except (ValueError, IndexError):
+                continue
+        if not addrs:
+            return "unknown", "hostname resolved to no usable address"
+        public = [a for a in addrs if a.is_global]
+        if public:
+            return "external", f"hostname resolves to a publicly routable address ({public[0]}; {len(addrs)} address(es) checked)"
+        return "internal", f"hostname resolves only to private/loopback/link-local addresses ({len(addrs)} checked)"
     if ip.is_loopback:
         return "internal", "loopback address"
     if ip.is_private or ip.is_link_local:

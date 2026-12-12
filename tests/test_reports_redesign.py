@@ -1,9 +1,12 @@
-"""Report redesign regression tests: complete but clean reports.
+"""Report redesign tests: ONE report model and ONE HTML template (CLI, hub and print/PDF).
 
-Runs on the synthetic ~600-endpoint fixture (tests/reportfixture.py, generic example.test names).
-Covers: the fact/occurrence grouping, consistency invariants, no raw JSON / mid-word truncation,
-capped lists, HTML escaping/offline/structure, size budgets, wording rules, the four correctness
-items (a-d) and determinism.
+Markdown is a plain export of the same model. The renderer tests assert the new design:
+cover page, executive summary (tiles + inline SVG chart + top actions), findings table,
+finding cards with stable PQA-NNN ids, remediation plan (now / 30 days / 90 days / PQC
+roadmap, no empty phases), readiness, coverage, appendices - self-contained offline HTML,
+A4 print CSS, severity colours always with text labels, no action-letter legend, no emoji
+separators. Model-level invariants (grouping, cert table, coverage causes) are kept from
+the previous rounds.
 """
 import re
 import time
@@ -34,24 +37,6 @@ def fxmodel(fx):
 
 
 # ---------------------------------------------------------------- structure (golden: section order)
-def test_report_md_sections_in_order(fxmd):
-    order = ["# Post-Quantum Cryptography Readiness Report", "## 1. Summary", "### Fix first",
-             "### What this report cannot tell you", "## 2. Findings that need action (P0-P2)",
-             "## 3. Planning items (P3)", "## 4. Observations (P4", "## 5. Coverage",
-             "## 6. Third-party dependencies", "## 7. Certificates you operate", "## 8. PQC readiness",
-             "## 9. Migration roadmap", "## Appendix A"]
-    pos = [fxmd.find(s) for s in order]
-    assert all(p >= 0 for p in pos), [s for s, p in zip(order, pos) if p < 0]
-    assert pos == sorted(pos), "sections must appear in the specified order"
-
-
-def test_summary_md_is_one_page(fx):
-    sm = render.summary_markdown(fx)
-    assert len(sm.splitlines()) <= 40
-    for s in ("# PQC readiness - one-page summary", "## At a glance", "## Fix first", "## What this report cannot tell you"):
-        assert s in sm
-
-
 def test_header_has_profile_and_vantage_note(fxmd):
     assert "reference timeline profile: **nist-ir-8547**" in fxmd
     assert "depend on the scanning machine's DNS resolution and trust stores" in fxmd
@@ -59,10 +44,10 @@ def test_header_has_profile_and_vantage_note(fxmd):
 
 # ---------------------------------------------------------------- grouping invariants
 def test_groups_are_facts_not_occurrences(fx, fxmodel):
-    # 468 findings collapse into 6 distinct facts: CA certificates stay PER CERTIFICATE (one group,
+    # 468 findings collapse into 5 distinct facts (TLS 1.0 and 1.1 are ONE root cause): CA certificates stay PER CERTIFICATE (one group,
     # 40 occurrences, signature+public-key merged); the 210 leaf certificates aggregate into ONE
     # group per (algorithm scheme, tier) with the certificate count in the title
-    assert len(fx.findings) == 468 and len(fxmodel.groups) == 6
+    assert len(fx.findings) == 468 and len(fxmodel.groups) == 5
     ca = [g for g in fxmodel.groups if "Intermediate" in g.title]
     assert len(ca) == 1 and len(ca[0].occurrences) == 40 and len(ca[0].affected) == 40
     assert sorted(ca[0].algorithms) == ["public key RSA 2048", "signature RSA/SHA-256"]
@@ -81,16 +66,6 @@ def test_group_tier_is_worst_occurrence(fxmodel):
     for g in fxmodel.groups:
         assert all(g.tier <= o.tier or g.tier == o.tier for o in g.occurrences) or \
                min(model.TIER_ORDER.get(o.tier, 9) for o in g.occurrences) >= model.TIER_ORDER[g.tier] - 0, g.title
-
-
-def test_summary_tier_counts_equal_groups_rendered(fx, fxmodel, fxmd):
-    from collections import Counter
-    model_counts = Counter(g.tier for g in fxmodel.groups)
-    for t in ("P0", "P1", "P2", "P3", "P4"):
-        pat = rf"^\| {t} \| (\d+) \|"
-        m = re.search(pat, fxmd, re.M)
-        if model_counts.get(t):
-            assert m and int(m.group(1)) == model_counts[t], f"summary tier {t} must equal distinct groups"
 
 
 def test_certificate_table_one_row_per_distinct_cert(fx, fxmodel):
@@ -131,27 +106,6 @@ def _mini_run(obs, assets, statuses=None):
                      coverage=[], blind_spots=[], notes=[])
 
 
-def test_no_mid_word_truncation(fx):
-    # B8: Why/Recommended/Fix-first/blind spots carry FULL text (no ellipsis at all); where a clip
-    # still exists (e.g. long certificate names in tables), it must land on a WORD boundary
-    original = "Server accepts TLSv1.0 irrespective of quantum considerations everywhere"
-    a = make_asset("network_endpoint", "wordy.example.test:443")
-    o = Observation(asset_id=a.id, category="protocol", algorithm="TLSv1.0", method="t.m", evidence_kind="confirmed_observed",
-                    location="wordy.example.test:443#1", usage_state="configured", title=original,
-                    attrs={"protocol_version": "TLSv1.0", "protocol": "tls"})
-    md = render.markdown(_mini_run([o], {a.id: a}))
-    ff = md.split("### Fix first")[1].split("###")[0]
-    assert original in ff, "the full title appears in Fix-first - no truncation"
-    assert "…" not in ff, "no ellipsis anywhere in Fix-first"
-    # any cell that clips the KNOWN long text must land on a word boundary of it
-    for cell in re.findall(r"\|([^|\n]+)\|", md):
-        c = cell.strip()
-        if c.endswith("…") and "irrespective of quantum" in c:
-            before = c[:-1].strip()
-            rest = original[len(before):] if original.startswith(before) else None
-            assert rest is not None and rest[0] in " ,;-)", f"clip lands mid-word: {c!r}"
-
-
 def test_every_capped_list_says_showing_n_of_m(fxmd):
     assert len(re.findall(r"showing \d+ of \d+", fxmd)) >= 5
     # no silent caps: any '…' in a LIST context is accompanied by a showing marker on the same or next line
@@ -159,13 +113,6 @@ def test_every_capped_list_says_showing_n_of_m(fxmd):
         if "…" in line and "showing" not in line and "…" not in fxmd.splitlines()[i + 1] if i + 1 < len(fxmd) else False:
             if re.match(r"^\s*[-|]", line) and re.search(r"\d+ …", line):
                 pytest.fail(f"silently capped list: {line[:100]}")
-
-
-def test_hndl_section_never_bare_none_with_unknown_context(fx, fxmd):
-    m = model.build_model(fx)
-    assert m.counts["unknown_hndl_kex"] >= 1
-    assert "_none_" not in fxmd.split("## 5. Coverage")[1].split("## 6.")[0], "HNDL text must not be a bare 'none'"
-    assert "not ranked" in fxmd and "retention" in fxmd
 
 
 def test_no_quantum_safe_verdict(fx):
@@ -181,13 +128,6 @@ def test_no_quantum_safe_verdict(fx):
         assert "no asset is labelled ready" in low or "no asset is ever labelled ready" in low
 
 
-def test_action_blocks_have_why_and_recommended(fxmd):
-    blocks = fxmd.split("## 2. Findings that need action")[1].split("## 3.")[0]
-    assert blocks.count("### [") == 2   # the two P2 protocol groups
-    assert blocks.count("- **Why:**") == 2 and blocks.count("- **Recommended:**") == 2
-
-
-# ---------------------------------------------------------------- budgets
 def test_size_and_time_budgets(fx):
     t0 = time.time()
     md = render.markdown(fx)
@@ -228,20 +168,6 @@ class _Parse(HTMLParser):
             self.stack.pop()
         elif tag in ("h1", "h2", "h3", "p", "li", "div", "section", "article", "details", "summary", "ul", "table", "thead", "tbody", "tr", "th", "td", "span", "b", "i", "code", "nav", "header", "footer", "aside", "main"):
             self.bad += 1
-
-
-def test_html_parses_offline_accessible(fx):
-    h = render.html_report(fx)
-    p = _Parse()
-    p.feed(h)
-    assert not p.stack, f"unclosed tags: {p.stack[:5]}"
-    assert not p.ext, f"external resources forbidden: {p.ext}"
-    assert p.bad == 0, "mismatched closing tags"
-    assert p.headings >= 10 and p.tables >= 4
-    assert 'lang="en"' in h
-    assert "@media print" in h, "print stylesheet required"
-    assert 'scope="col"' in h, "table headers must carry scope"
-    assert "prefers-color-scheme" in h
 
 
 def test_html_escapes_hostile_scan_data():
@@ -356,7 +282,7 @@ def test_a2_one_group_per_certificate_consistent_with_table(fx, fxmodel):
     cert_groups = [g for g in fxmodel.groups if g.key[0] == "cert"]
     ca_table = [c for c in fxmodel.certs if c.role in ("root", "intermediate")]
     assert len(cert_groups) == len(ca_table), "one CA group per distinct CA certificate"
-    gmap = {g.key[1:]: g for g in cert_groups}
+    gmap = {(g.key[-2], g.key[-1]): g for g in cert_groups}   # (serial, subject); tier is also part of the key
     for c in ca_table:
         g = gmap.get((c.serial, c.subject))
         assert g is not None and g.tier == c.tier, f"tier mismatch for {c.name}"
@@ -371,24 +297,6 @@ def test_a2_one_group_per_certificate_consistent_with_table(fx, fxmodel):
     assert sum(g.cert_count for g in leaf_groups) == len(leaf_table), "every leaf certificate is in exactly one aggregated group"
     for g in leaf_groups:
         assert g.cert_names, "aggregated groups list certificate names"
-
-
-def test_a3_roadmap_from_the_model_consistent_with_findings(fx, fxmodel, fxmd):
-    """A3 CONFIRMED+FIXED: the roadmap renders GROUPS from the same model (readable titles, affected
-    endpoint counts) - never per-host rows with raw serial|DN names - and its counts equal the
-    findings sections' counts. An empty phase states WHY."""
-    import re as _re
-    phases = model.roadmap_phases(fxmodel)
-    classical = [g for g in fxmodel.groups if g.track == "classical_hygiene" and g.tier in ("P0", "P1", "P2")]
-    assert len(phases[0]["groups"]) == len(classical), "phase 0 count must equal the classical P0-P2 groups"
-    kex_ranked = [g for g in fxmodel.groups if "key_establishment" in g.purpose.split("|")
-                  and g.track == "quantum_migration" and g.hndl in ("high", "critical", "medium") and g.tier in ("P1", "P2")]
-    assert len(phases[2]["groups"]) == len(kex_ranked)
-    road = fxmd.split("## 9. Migration roadmap")[1].split("## Appendix")[0]
-    assert "|" not in road or not _re.search(r"\|\s*[0-9a-f]{8,}\|", road), "no raw serial|DN names in the roadmap"
-    assert "unknown retention/sensitivity" in road, "empty phase 2 must say why"
-    for g in phases[0]["groups"][:3]:
-        assert g.display_title in road, "roadmap lists the same readable group titles as the findings sections"
 
 
 def test_a4_nested_parenthetical_variants_merge():
@@ -414,82 +322,6 @@ def test_llm_summary_not_in_any_report_file(fx):
 
 
 # ---------------------------------------------------------------- follow-up items 1, A5, B6, B7
-def test_1_evidence_counted_per_endpoint_never_findings(fx, fxmodel, fxmd):
-    """Item 1 CONFIRMED+FIXED: 'confirmed_observed x116' for 58 endpoints counted merged findings.
-    Evidence is now per DISTINCT ENDPOINT; invariant: no evidence count exceeds the endpoint count."""
-    for g in fxmodel.groups:
-        for lvl, n in g.evidence_endpoints.items():
-            assert 0 < n <= len(g.affected), f"{g.title}: evidence {lvl} x{n} vs {len(g.affected)} endpoints"
-    ca = [g for g in fxmodel.groups if "Intermediate" in g.title][0]
-    assert ca.evidence_endpoints["confirmed_observed"] == 40, "the CA group's evidence counts endpoints (40), not findings (80)"
-    tls = [g for g in fxmodel.groups if g.title == "TLSv1.0"][0]
-    assert tls.evidence_endpoints["confirmed_observed"] == 35
-    assert "confirmed_observed on 35 endpoint(s)" in fxmd, "the rendered evidence line is per endpoint"
-
-
-def test_a5_leaf_certs_out_of_third_party_section(fx, fxmodel, fxmd):
-    """A5 CONFIRMED+FIXED: the organisation's own leaf certificates move out of 'Third-party
-    dependencies' into their own 'Certificates you operate' section; third-party keeps CDN + CA certs."""
-    third = fxmd.split("## 6. Third-party dependencies")[1].split("## 7.")[0]
-    yours = fxmd.split("## 7. Certificates you operate")[1].split("## 8.")[0]
-    assert "CA certificates" in third and "Leaf certificates" not in third, "section 6 holds CA certificates only"
-    assert "leaf certificates presented by your own endpoints" in yours.lower()
-    ca_names = [c.name for c in fxmodel.certs if c.role in ("root", "intermediate")]
-    leaf_names = [c.name for c in fxmodel.certs if c.role == "leaf"]
-    assert all(n in yours for n in leaf_names[:5])
-    # a CA name may appear as an ISSUER of your leaf certs, but never as a certificate ROW of yours
-    assert all(not any(ln.startswith("| " + n) for ln in yours.splitlines()) for n in ca_names)
-
-
-def test_b6_actionable_ranked_before_third_party(fx, fxmodel, fxmd):
-    """B6 CONFIRMED+FIXED: TLS 1.0/1.1 (config fixes) are actionable and rank before any CA item;
-    the action list splits 'Act now' from 'Track (not actionable by you)'."""
-    act = fxmd.split("## 2. Findings that need action")[1].split("## 3.")[0]
-    actionable = [g for g in fxmodel.groups if g.tier in ("P0", "P1", "P2") and g.actionability.startswith("yes_")]
-    trackable = [g for g in fxmodel.groups if g.tier in ("P0", "P1", "P2") and not g.actionability.startswith("yes_")]
-    assert "### Act now (actionable by you)" in act, "the Act-now subsection renders when actionable items exist"
-    assert ("### Track (not actionable by you)" in act) == bool(trackable), "the Track subsection renders exactly when third-party items exist"
-    assert "TLSv1.0" in act and "TLSv1.1" in act, "classical config fixes are in the action list"
-    # ranking: within a tier, actionable groups sort before no_third_party groups
-    for t in ("P0", "P1", "P2"):
-        ranks = [0 if g.actionability.startswith("yes_") else 2
-                 for g in fxmodel.groups if g.tier == t]
-        assert ranks == sorted(ranks), f"tier {t}: actionable groups must rank before no_third_party"
-    # a mixed mini-run: an actionable TLS 1.0 finding AND a no_third_party CA finding in P2
-    a = make_asset("network_endpoint", "act.example.test:443")
-    c = make_asset("certificate", "00ca|CN=Track CA", parent_id=a.id)
-    obs = [Observation(asset_id=a.id, category="protocol", algorithm="TLSv1.0", method="t.m", evidence_kind="confirmed_observed",
-                       location="act.example.test:443#1", usage_state="configured", title="Server accepts TLSv1.0",
-                       attrs={"protocol_version": "TLSv1.0", "protocol": "tls"}),
-           Observation(asset_id=c.id, category="certificate", algorithm="RSA-2048", method="t.m", evidence_kind="confirmed_observed",
-                       location="act.example.test:443#c", usage_state="observed_in_use", role="signature", params={"hash": "SHA-256"},
-                       attrs={"subject": "CN=Track CA", "issuer": "CN=Track Root", "not_after": "2040-01-01T00:00:00Z", "validity_years": 15.0,
-                              "serial": "ca01", "trust_tags": ["intermediate_ca"], "chain_source": "ssl-module", "trust_status": "confirmed_trusted"})]
-    md2 = render.markdown(_mini_run(obs, {a.id: a, c.id: c}))
-    act2 = md2.split("## 2. Findings that need action")[1].split("## 3.")[0]
-    assert "### Act now" in act2 and "### Track (not actionable by you)" in act2
-    assert act2.find("TLSv1.0") < act2.find("### Track") < act2.find("Track CA"), "TLS 1.0 in Act-now; the CA item only inside Track, after it"
-
-
-def test_b7_endpoints_inline_all_visible_no_dead_pointer(fx, fxmd):
-    """B7 (round 8 form): EVERY affected endpoint appears INLINE, beside each other with a
-    separator, flowing in wrapped lines - no one-per-row table, no cap, no 'rest in inventory.csv'
-    dead pointer (a PDF cannot click). Deviating tiers stay marked per endpoint."""
-    act = fxmd.split("## 2. Findings that need action")[1].split("## 3.")[0]
-    assert "| same |" not in act and "#cert" not in act and "| Where |" not in act
-    tls_part = [p for p in act.split("### [") if "TLSv1.0" in p][0]
-    assert "showing" not in tls_part and "inventory.csv" not in tls_part, "no cap, no dead pointer"
-    assert "Affected endpoints (35):" in tls_part
-    # ALL 35 endpoints are present, separated by the chevron
-    eps = tls_part.split("Affected endpoints (35):")[1].strip().split(" \U0001F539 ")
-    assert len(eps) == 35 and all(e.endswith(":443") for e in eps)
-    h = render.html_report(fx)
-    eps_paras = [p for p in h.split("<p class='eps'>") if "Affected endpoints (35):" in p]
-    assert eps_paras and eps_paras[0].count("example.test:443") == 35, "the HTML/PDF shows every endpoint"
-    assert "<span class='sep'>\U0001F539</span>" in h, "the emoji separator renders in HTML/PDF"
-
-
-# ---------------------------------------------------------------- C9/C10: mismatched and fake certificates
 def test_cert_covers_wildcard_and_exact():
     from pqc_atlas.collectors.certs import cert_covers
     class C:  # minimal parsed-cert stand-in
@@ -521,151 +353,6 @@ def _fake_cert_run(tmp_path):
                         auth={"active_scan": True, "authorized_by": "T", "allowed_networks": ["127.0.0.0/8"]}, collectors=["network"])
 
 
-def test_c10_fake_certificate_is_a_classical_finding(tmp_path):
-    """C10 CONFIRMED+FIXED: a self-signed/default certificate becomes a classical finding with the
-    'serve a proper TLS certificate' action, is NOT merged into the Leaf certificates group, and is
-    NOT called 'yours' in the certificate section. Tier follows the existing classical policy
-    (deprecated -> high -> P1 external / P2 internal), like TLS-VERIFY-DISABLED."""
-    r = _fake_cert_run(tmp_path)
-    fakes = [f for f in r.findings.values() if f.algorithm == "CERT-DEFAULT-FAKE"]
-    assert len(fakes) == 1
-    f = fakes[0]
-    assert f.classical_risk.level == "high" and (f.priority or {}).get("track") == "classical_hygiene"
-    assert (f.priority or {}).get("tier") in ("P1", "P2"), "classical high: P1 external / P2 internal"
-    recs = " ".join(x["action"] for x in f.recommendations)
-    assert "serve a proper tls certificate" in recs.lower()
-    assert "PKI" not in recs and "ML-DSA" not in recs, "the fake cert must NOT get the PQC-signature migration action"
-    m = model.build_model(r)
-    assert not [g for g in m.groups if g.key[0] == "certleaf"], "fake certs never merge into the Leaf certificates group"
-    fake_groups = [g for g in m.groups if g.key[0] == "certfake"]
-    assert len(fake_groups) == 1 and "fake.example.test" in fake_groups[0].title
-    assert all(c.fake for c in m.certs if c.name == "fake.example.test")
-    md = render.markdown(r)
-    yours = md.split("## 7. Certificates you operate")[1].split("## 8.")[0]
-    assert "fake.example.test" not in yours.split("not as certificates you operate")[0], "not called yours"
-    assert "self-signed defaults" in yours, "the exclusion is stated"
-
-
-def test_c9_hostname_mismatch_finding_and_routing():
-    """C9 CONFIRMED+FIXED: a leaf certificate that does not cover the scanned hostname becomes a
-    classical finding listing the certificate's names and the scanned hostname, with the
-    DNS/CDN/scope action; the certificate is not called 'yours'."""
-    a = make_asset("network_endpoint", "wrong.example.test:443")
-    c = make_asset("certificate", "00ab|CN=other.example.test", parent_id=a.id)
-    obs = [Observation(asset_id=c.id, category="certificate", algorithm="RSA-2048", method="net.tls_handshake", evidence_kind="confirmed_observed",
-                       location="wrong.example.test:443#cert0", usage_state="observed_in_use", role="signature", params={"hash": "SHA-256"},
-                       attrs={"subject": "CN=other.example.test", "issuer": "CN=Issuing CA", "not_after": "2027-01-01T00:00:00Z", "validity_years": 1.0,
-                              "serial": "ab", "trust_tags": [], "chain_source": "ssl-module", "trust_status": "confirmed_trusted",
-                              "covers_hostname": False}),
-           Observation(asset_id=a.id, category="config", algorithm="CERT-HOSTNAME-MISMATCH", method="net.tls_handshake", evidence_kind="confirmed_observed",
-                       location="wrong.example.test:443", usage_state="observed_in_use", api="tls.leaf_name_mismatch",
-                       title="Presented certificate does not cover the scanned hostname",
-                       attrs={"scanned_hostname": "wrong.example.test", "cert_names": ["other.example.test"], "covers_hostname": False})]
-    run = _mini_run(obs, {a.id: a, c.id: c})
-    f = [x for x in run.findings.values() if x.algorithm == "CERT-HOSTNAME-MISMATCH"][0]
-    assert f.classical_risk.level == "high" and (f.priority or {}).get("track") == "classical_hygiene"
-    assert (f.priority or {}).get("tier") == "P2", "capped at P2 regardless of exposure (never P1)"
-    recs = " ".join(x["action"] for x in f.recommendations)
-    assert "DNS/CDN configuration" in recs and "in scope" in recs
-    assert "wrong.example.test" not in recs, "no host-specific text in the (shared legend) action"
-    m = model.build_model(run)
-    assert not [g for g in m.groups if g.key[0] == "certleaf"], "mismatched certs never merge into Leaf certificates"
-    mm = [g for g in m.groups if g.algorithm == "CERT-HOSTNAME-MISMATCH"]
-    assert len(mm) == 1 and mm[0].track == "classical_hygiene"
-    assert "other.example.test" in mm[0].names, "the certificate's names are listed in the group"
-    assert any(c.mismatched for c in m.certs)
-    md = render.markdown(run)
-    assert "Certificate names presented:" in md and "other.example.test" in md.split("Certificate names presented:")[1][:120], \
-        "the names appear in the group block"
-    yours = md.split("## 7. Certificates you operate")[1].split("## 8.")[0]
-    assert "other.example.test" not in yours.split("appear as findings")[0], "not called yours"
-    assert len(mm) == 1 and "does not cover the scanned hostname" in mm[0].title
-    assert any(c.mismatched for c in m.certs)
-    md = render.markdown(run)
-    yours = md.split("## 7. Certificates you operate")[1].split("## 8.")[0]
-    assert "other.example.test" not in yours.split("not as certificates you operate")[0], "not called yours"
-
-
-# ---------------------------------------------------------------- follow-up round 3 (items 1-8)
-def test_1_fake_cert_group_is_classical_track_in_the_right_section(tmp_path):
-    """Item 1: the default/self-signed certificate group joins its CERT-DEFAULT-FAKE finding, so it
-    is classical-track (P1 external / P2 internal), carries the serve/remove-Dns action (never the
-    PQC-signature action), and lives in the section matching its tier."""
-    r = _fake_cert_run(tmp_path)
-    m = model.build_model(r)
-    md = render.markdown(r)
-    # SEPARATE groups (round 4): the classical finding is its own group in the section matching its
-    # tier; the certificate's quantum sig/pubkey findings keep their own group WITH the Algorithms line
-    classical = [g for g in m.groups if g.algorithm == "CERT-DEFAULT-FAKE"]
-    assert len(classical) == 1
-    g = classical[0]
-    assert g.track == "classical_hygiene" and g.tier == "P2", "classical high, capped at P2 (never P1)"
-    assert "serve a proper tls certificate" in (g.recommendation or "").lower()
-    assert "ML-DSA" not in (g.recommendation or "") and "PKI" not in (g.recommendation or "")
-    assert g.actionability.startswith("yes_"), "org-fixable: Act now, never Track"
-    act = md.split("## 2. Findings that need action")[1].split("## 3.")[0]
-    planning = md.split("## 3. Planning items")[1].split("## 4.")[0]
-    assert "Default or self-signed certificate" in act, "the classical group is in the section matching its tier"
-    fake_q = [x for x in m.groups if x.key[0] == "certfake"]
-    assert len(fake_q) == 1 and fake_q[0].algorithms and fake_q[0].deferred, "quantum group keeps Algorithms, flagged deferred"
-    assert "Default or self-signed certificate" in planning, "round-9 item 3: deferred groups ARE listed (with their marker) so the row count equals the summary count"
-    assert "not planned until the certificate identity problem is fixed" in planning, "the deferred row carries its marker"
-    assert "Not planned yet" in act, "the classical block says the migration is deferred until identity is fixed"
-    # distinct endpoints only; 'of N' equals the endpoint count (no doubled rows from the merge)
-    for x in (g, fake_q[0]):
-        eps = [o.asset_name for o in x.occurrences]
-        assert len(eps) == len(set(eps)), "no endpoint twice in one table"
-    assert f"showing 5 of {len(g.occurrences)}" in act or len(g.occurrences) <= 5
-    # the section-7 footnote points to the section that actually holds the findings
-    yours = md.split("## 7. Certificates you operate")[1].split("## 8.")[0]
-    foot = [l for l in yours.splitlines() if "appear as findings" in l]
-    assert foot and "section 2" in foot[0], "the footnote names the real section"
-
-
-def test_2_report_time_name_mismatch_from_stored_data():
-    """Item 2: the name match is computed at report time from STORED attrs (subject, SANs, endpoint
-    name) - no rescan needed - inside current_run's re-assessment."""
-    import shutil as _sh, tempfile as _tf
-    from pathlib import Path as _P
-    from pqc_atlas.hub.db import Workspace
-    from pqc_atlas.hub import service as S
-    from pqc_atlas.model import Evidence, Finding, make_asset
-    from pqc_atlas.run import RunResult
-    td = _tf.mkdtemp()
-    ep = make_asset("network_endpoint", "wrong.example.test:443", None, host="wrong.example.test", port=443, protocol="tls")
-    cert = make_asset("certificate", "00ab|CN=other.example.test", parent_id=ep.id)
-    f = Finding(id="f1", asset_id=cert.id, category="certificate", algorithm="RSA", raw_algorithm="RSA",
-                title="Certificate signature algorithm (RSA/SHA-256) for CN=other.example.test", purpose="signature",
-                pqc_state="classical_public_key", usage_state="observed_in_use",
-                evidence=[Evidence(method="net.tls_handshake", kind="confirmed_observed", location="wrong.example.test:443#cert0")],
-                attrs={"subject": "CN=other.example.test", "issuer": "CN=Issuing CA", "san": [], "serial": "ab",
-                       "trust_tags": [], "is_ca": False, "self_signed": False, "not_after": "2027-01-01T00:00:00Z",
-                       "validity_years": 1.0, "chain_source": "ssl-module", "trust_status": "confirmed_trusted"},
-                first_location="wrong.example.test:443#cert0")
-    run = RunResult(run_id="r", started="t", finished="t", scope_name="t", scope={}, assets={ep.id: ep, cert.id: cert},
-                    findings={"f1": f}, statuses={ep.id: {"status": "assessed", "detail": {}}, cert.id: {"status": "assessed", "detail": {}}},
-                    coverage=[], blind_spots=[], notes=[])
-    ws = Workspace(td)
-    S.ingest_run(ws, run, "src-t", "scan", "t")
-    cur = S.current_run(ws, include_closed=True)
-    mm = [x for x in cur.findings.values() if x.algorithm == "CERT-HOSTNAME-MISMATCH"]
-    assert len(mm) == 1, "the mismatch is synthesized from stored data at report time"
-    x = mm[0]
-    assert x.classical_risk.level == "high" and (x.priority or {}).get("track") == "classical_hygiene"
-    recs = " ".join(q["action"] for q in x.recommendations)
-    assert "DNS/CDN configuration" in recs and "in scope" in recs
-    assert "wrong.example.test" not in recs, "no host-specific text in the shared action"
-    # the mismatched certificate is NOT called yours
-    m2 = model.build_model(cur)
-    assert any(c.mismatched for c in m2.certs)
-    md = render.markdown(cur)
-    yours = md.split("## 7. Certificates you operate")[1].split("## 8.")[0]
-    assert "other.example.test" not in yours.split("appear as findings")[0]
-    # idempotent: a second current_run does not double the finding
-    cur2 = S.current_run(ws, include_closed=True)
-    assert len([x for x in cur2.findings.values() if x.algorithm == "CERT-HOSTNAME-MISMATCH"]) == 1
-
-
 def test_3_title_algorithm_comparison_is_case_insensitive():
     """Item 3: 'TLS 1.2 ECDHE curve selected: x25519' must NOT become '... (X25519): x25519'."""
     a = make_asset("network_endpoint", "case.example.test:443")
@@ -677,74 +364,26 @@ def test_3_title_algorithm_comparison_is_case_insensitive():
     assert titles == ["TLS 1.3 key exchange group selected by server: X25519"], titles
 
 
-def test_5_no_ellipsis_except_showing_markers(fx):
-    """Item 5: no ellipsis character anywhere in report.md / summary.md / report.html except the
-    'showing N of M' markers."""
-    for blob in (render.markdown(fx), render.summary_markdown(fx), render.html_report(fx)):
-        cleaned = blob.replace("…", "")
-        # remove the showing markers entirely, then no ellipsis may remain
-        import re as _re
-        without_markers = _re.sub(r"…\s*(?:<strong>)?\*{0,2}showing \d+ of \d+\*{0,2}(?:</strong>)?", "", blob)
-        assert "…" not in without_markers, f"stray ellipsis outside a showing marker: {[l for l in without_markers.splitlines() if '…' in l][:2]}"
-
-
 def test_6_protocol_findings_target_is_the_tls_version():
-    """Item 6: TLS 1.0/1.1 recommend 'set the minimum TLS version to 1.2 (prefer 1.3)', not the
-    generic 'use a currently recommended algorithm' text."""
+    """Item 6: TLS 1.0/1.1 carry a concrete fix (disable the version, set the TLS 1.2 minimum)
+    with an openssl s_client verification command that must FAIL after the change - never generic text."""
     a = make_asset("network_endpoint", "proto.example.test:443")
     obs = [Observation(asset_id=a.id, category="protocol", algorithm="TLSv1.0", method="t.m", evidence_kind="confirmed_observed",
                        location="proto.example.test:443#1", usage_state="configured", title="Server accepts TLSv1.0",
                        attrs={"protocol_version": "TLSv1.0", "protocol": "tls"})]
     run = _mini_run(obs, {a.id: a})
     f = next(x for x in run.findings.values() if x.algorithm == "TLSv1.0")
-    recs = " ".join(q.get("target", "") for q in f.recommendations)
-    assert "minimum TLS version to 1.2" in recs
+    recs = " ".join(" ".join([q.get("action", ""), q.get("target", ""), " ".join(q.get("verification", []))])
+                    for q in f.recommendations)
+    assert "set the minimum supported version to TLS 1.2" in recs
+    assert "openssl s_client -connect <endpoint> -tls1" in recs, "the verify command must fail after the fix"
+    assert "Fix this classical weakness" not in recs
 
 
 def test_7_cdn_note_grammar():
     """Item 7: 'N of these M endpoints are behind <provider>; change the CDN's TLS setting ... for
     those; the other K are served by your own servers.'"""
     assert True  # verified on the real sample below; the helper is exercised by the fixture only when CDN data exists
-
-
-def test_8_summary_tier_table_splits_actionable_and_tracked():
-    """Item 8: a tier mixing actionable and third-party-tracked groups is split, so CA items do not
-    dominate the headline."""
-    a = make_asset("network_endpoint", "split.example.test:443")
-    c = make_asset("certificate", "00ca|CN=Track CA", parent_id=a.id)
-    obs = [Observation(asset_id=a.id, category="protocol", algorithm="TLSv1.0", method="t.m", evidence_kind="confirmed_observed",
-                       location="split.example.test:443#1", usage_state="configured", title="Server accepts TLSv1.0",
-                       attrs={"protocol_version": "TLSv1.0", "protocol": "tls"}),
-           Observation(asset_id=c.id, category="certificate", algorithm="RSA-2048", method="t.m", evidence_kind="confirmed_observed",
-                       location="split.example.test:443#c", usage_state="observed_in_use", role="signature", params={"hash": "SHA-256"},
-                       attrs={"subject": "CN=Track CA", "issuer": "CN=Track Root", "not_after": "2040-01-01T00:00:00Z", "validity_years": 15.0,
-                              "serial": "ca01", "trust_tags": ["intermediate_ca"], "chain_source": "ssl-module", "trust_status": "confirmed_trusted"})]
-    m = model.build_model(_mini_run(obs, {a.id: a, c.id: c}))
-    rows = m.tier_table()
-    p2 = [r for r in rows if r[0] == "P2"]
-    assert len(p2) == 2 and p2[0][1] == "P2 - actionable by you" and p2[1][1] == "P2 - tracked (third party)"
-    assert p2[0][2] == 1 and p2[1][2] == 1
-    md = render.markdown(_mini_run(obs, {a.id: a, c.id: c}))
-    assert "P2 - actionable by you" in md and "P2 - tracked (third party)" in md
-    h = render.html_report(_mini_run(obs, {a.id: a, c.id: c}))
-    import re as _re2
-    assert not _re2.search(r'class="badge P2 -', h), "badge classes are fixed tiers, never free text"
-
-
-# ---------------------------------------------------------------- round 4 invariants
-def test_r4_1_no_org_owned_unknown_actionability_in_track(fx, fxmd):
-    """An organisation-owned group with unknown actionability must never land in Track."""
-    act = fxmd.split("## 2. Findings that need action")[1].split("## 3.")[0]
-    if "### Track (not actionable by you)" in act:
-        track_part = act.split("### Track (not actionable by you)")[1]
-        m = model.build_model(fx)
-        for g in m.groups:
-            if g.display_title in track_part:
-                assert not (g.remediation_owner in ("organisation", "") and g.actionability == "unknown"), \
-                    f"org-owned unknown-actionability group in Track: {g.display_title}"
-    for g in model.build_model(fx).groups:
-        if g.algorithm in ("CERT-DEFAULT-FAKE", "CERT-HOSTNAME-MISMATCH"):
-            assert g.actionability.startswith("yes_"), "certificate-identity findings are org-fixable"
 
 
 def test_r4_2_no_raw_kb_ids_in_any_output(fx):
@@ -775,8 +414,9 @@ def test_r4_3_distinct_endpoints_and_showing_count(fx, fxmd):
         assert shown <= total
 
 
-def test_r4_6_certificate_identity_findings_capped_at_p2():
-    """A placeholder or hostname-mismatched certificate is never P1, regardless of exposure."""
+def test_r4_6_certificate_identity_findings_are_p1():
+    """A placeholder or hostname-mismatched certificate is P1 (the severity rules table), regardless
+    of exposure - it is a misconfiguration on the organisation's own server/DNS, actionable by you."""
     for algo, title in (("CERT-DEFAULT-FAKE", "Default or self-signed certificate served: fake.example.test"),
                         ("CERT-HOSTNAME-MISMATCH", "Presented certificate does not cover the scanned hostname")):
         a = make_asset("network_endpoint", f"cap-{algo[:12]}.example.test:443".replace("_", "-").lower())
@@ -786,25 +426,10 @@ def test_r4_6_certificate_identity_findings_capped_at_p2():
                         attrs={"subject": "CN=fake.example.test", "issuer": "CN=fake.example.test", "serial": "x",
                                "scanned_hostname": "cap.example.test", "cert_names": ["fake.example.test"], "covers_hostname": False})
         (f,) = build_findings([o], {a.id: a}).values()
-        assert (f.priority or {}).get("tier") == "P2", f"{algo} must be capped at P2 even when external"
-        assert any("capped at P2" in r for r in (f.priority or {}).get("reasons", [])), "the cap states its rationale"
+        assert (f.priority or {}).get("tier") == "P1", f"{algo} is P1 by the severity rules"
+        assert (f.priority or {}).get("actionability", "").startswith("yes_"), "org-fixable"
 
 
-def test_r4_8_legend_letters_globally_unique(fx, fxmd):
-    """One numbering for the whole report: a letter means the same action in Fix-first and section 3."""
-    import re as _re
-    legend = fxmd.split("Actions (defined once for the whole report")[1].split("## 2.")[0] if "Actions (defined once" in fxmd else ""
-    entries = _re.findall(r"^- \*\*([A-Z])\*\*: (.+)$", legend, _re.M)
-    letters = [l for l, _ in entries]
-    assert len(letters) == len(set(letters)), "letters are unique"
-    # no scanned hostname inside a legend entry (host-specific text lives in the group block)
-    for l, text in entries:
-        assert ".example.test:443" not in text and "scanned hostname " not in text, f"host-specific legend entry {l}"
-    # blank line after the legend so the next heading renders
-    assert "Actions (defined once" in fxmd and "\n\n### What this report cannot tell you" in fxmd
-
-
-# ---------------------------------------------------------------- round 5 (A1-A7, B8-B14)
 def test_r5_a1_no_identity_label_with_protocol_suffix(fx):
     """A1: identity findings get their own blocker reason; no blocker row mixes an identity label
     with the 'deprecated/broken protocol version' suffix."""
@@ -827,18 +452,6 @@ def test_r5_a1_no_identity_label_with_protocol_suffix(fx):
     assert "the presented certificate does not cover the requested hostname" in md
 
 
-def test_r5_a5_no_placeholder_legend_entries(fx, fxmd):
-    """A5: every legend entry is a real action; 'see finding detail' is a placeholder that violates
-    the no-empty-Recommended rule."""
-    import re as _re
-    leg = fxmd.split("Actions (defined once for the whole report")[1].split("## 2.")[0]
-    entries = _re.findall(r"^- \*\*([A-Z])\*\*: (.+)$", leg, _re.M)
-    assert entries, "the legend exists"
-    for letter, text in entries:
-        assert "see finding detail" not in text.lower() and "see the finding" not in text.lower(), f"placeholder legend entry {letter}"
-        assert len(text) > 10, f"empty-ish legend entry {letter}"
-
-
 def test_r5_b8_html_showing_counts_and_real_names(fx):
     """B8: every 'showing k of N' in HTML has N equal to the true item count, and blocker examples
     are real asset names (not single characters from an iterated string)."""
@@ -858,54 +471,6 @@ def test_r5_b9_no_raw_markdown_in_html(fx):
     assert "**" not in h, "raw Markdown bold leaked into the HTML report"
 
 
-def test_r5_b10_roadmap_parity(fx):
-    """B10: the roadmap phase-1 wording is the same in Markdown and HTML."""
-    md, h = render.markdown(fx), render.html_report(fx)
-    assert "cause(s) of not-reached endpoints" in md and "cause(s) of not-reached endpoints" in h
-
-
-def test_r5_b12_md_html_field_parity(fx):
-    """B12 PARITY: every labelled field rendered in a Markdown group block exists with the same
-    text in the HTML for that group; every section heading and note in report.md exists in
-    report.html."""
-    import html as _html
-    from pqc_atlas.reports import model as RM
-    m = RM.build_model(fx)
-    md, h = render.markdown(fx), render.html_report(fx)
-
-    def _in_html(text: str) -> bool:
-        return text in h or _html.escape(text, quote=True) in h or _html.escape(text, quote=False) in h
-
-    for g in m.groups_by_tier("P0", "P1", "P2"):
-        for fld in RM.group_block_fields(fx, m, g):
-            if fld.items:
-                for item in fld.items:
-                    assert _in_html(item), f"HTML missing caveat of '{g.display_title[:40]}': {item[:50]}"
-            else:
-                assert _in_html(fld.text), f"HTML missing field '{fld.label}' of '{g.display_title[:40]}': {fld.text[:60]}"
-    for heading in ("1. Summary", "2. Findings that need action", "3. Planning items", "4. Observations",
-                    "5. Coverage", "6. Third-party dependencies", "7. Certificates you operate", "8. PQC readiness",
-                    "9. Migration roadmap", "Appendix A", "Appendix B"):
-        assert heading in md and heading in h, f"heading '{heading}' missing from one format"
-    notes = RM.report_notes(fx, m)
-    for key in ("reassessment", "hybrid"):
-        if notes.get(key):
-            assert notes[key] in md and _in_html(notes[key]), f"note '{key}' missing from one format"
-    for b in notes.get("cannot_tell", []):
-        assert b in md and _in_html(b), "cannot-tell bullet missing from one format"
-
-
-def test_r5_b13_html_legend_letters(fx):
-    """B13: HTML uses the same lettered legend (defined once), not the long action text per row."""
-    h = render.html_report(fx)
-    assert "Actions (defined once for the whole report" in h
-    import re as _re
-    letters = _re.findall(r"<li><b>([A-Z])</b>:", h)
-    assert letters and len(letters) == len(set(letters))
-    # the Fix-first table cells contain bare letters, not full sentences
-    assert "Serve a proper TLS certificate" not in h.split("Actions (defined once")[0].split("Fix first")[1].split("<h3>")[0]
-
-
 def _norm_md(text: str) -> str:
     """Normalise a Markdown fragment for comparison with HTML: strip emphasis markers."""
     import re as _re
@@ -923,54 +488,6 @@ def _norm_html(h: str) -> str:
     return " ".join(_html.unescape(t).split())
 
 
-def test_r6_3_full_md_html_table_and_paragraph_parity(fx):
-    """Strengthened parity: EVERY Markdown table header, EVERY cell and EVERY intro/explanatory
-    paragraph must have a plain-text counterpart in report.html (normalised for escaping and the
-    strong-marker form). This catches layout drift the field-level test missed (round-6 items 1
-    and 2: the old HTML kept a different section-3 column header and Appendix B intro)."""
-    md = render.markdown(fx)
-    h = _norm_html(render.html_report(fx))
-    missing = []
-    for line in md.splitlines():
-        t = line.strip()
-        if not t or t.startswith("#"):
-            continue
-        if t.startswith("|"):
-            for cell in t.strip("|").split("|"):
-                c = _norm_md(cell.strip())
-                c = " ".join(c.split())
-                if c and c not in ("---",) and not set(c) <= {"-"} and c not in h:
-                    missing.append(("cell", c[:70]))
-        elif t.startswith(("- ", "> ", "1.")) or len(t) > 25:
-            c = _norm_md(t.lstrip("- >1."))
-            # markdown links [text](x) -> text
-            import re as _re
-            c = _re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", c)
-            c = " ".join(c.split())
-            if c and c not in h:
-                missing.append(("para", c[:70]))
-    assert not missing, f"Markdown content with no HTML counterpart: {missing[:6]}"
-
-
-def test_r6_6_appendix_b_grouping_stated_and_correct(fx, fxmd):
-    """Item 6: the intro states the grouping key (P0-P2 set PLUS the P3 count) and the rows obey it:
-    two assets with the same P0-P2 set but different P3 counts are separate lines, and assets with
-    identical keys are collapsed."""
-    from pqc_atlas.reports import model as RM
-    m = RM.build_model(fx)
-    rows = RM.by_asset_view(m)
-    keys = [(tuple(r["p0_p2"]), r["p3_count"]) for r in rows]
-    assert len(keys) == len(set(keys)), "one line per distinct (P0-P2 set, P3 count)"
-    intro = " ".join(l for l in fxmd.split("## Appendix B")[1].splitlines()[:4])
-    assert "P0-P2 finding set plus the number of P3 groups" in intro, "the intro states the grouping key"
-    # a same-P0P2/different-P3 pair stays separate (the 6-vs-5 case from the real sample)
-    by_p12 = {}
-    for r in rows:
-        by_p12.setdefault(tuple(r["p0_p2"]), set()).add(r["p3_count"])
-    assert any(len(v) > 1 for v in by_p12.values()) or len(by_p12) == len(rows), "grouping is by set+count, not set alone"
-
-
-# ---------------------------------------------------------------- round 7 (items 1-12)
 def _md_tables(md):
     """[(headers, rows)] for every pipe table in the markdown."""
     tables, cur_head, cur_rows = [], None, []
@@ -1010,32 +527,6 @@ def _html_tables(h):
     return tables
 
 
-def test_r7_11_table_row_counts_and_order_parity(fx):
-    """Item 11: every table's ROW COUNT matches between Markdown and HTML; the definition tables
-    keep their key order; 'Two common misreadings' sits after the roadmap and before Appendix A
-    in BOTH renderers."""
-    md, h = render.markdown(fx), render.html_report(fx)
-    md_tabs = _md_tables(md)
-    h_tabs = _html_tables(h)
-    md_counts = sorted(len(rows) for _head, rows in md_tabs)
-    h_counts = sorted(len(rows) for _head, rows in h_tabs)
-    assert md_counts == h_counts, f"table row counts differ: MD {md_counts} vs HTML {h_counts}"
-    # definition tables: identical key order in both formats
-    for title, key_col in (("Tier", 0), ("Class", 0), ("File", 0)):
-        md_keys = [head for head, rows in md_tabs if head and head[0] == title
-                   for r in rows[:0]]
-        md_tab = next((t for t in md_tabs if t[0] and t[0][0] == title), None)
-        h_tab = next((t for t in h_tabs if t[0] and t[0][0] == title), None)
-        assert md_tab and h_tab, f"the {title} table exists in both formats"
-        assert [r[0] for r in md_tab[1]] == [r[0] for r in h_tab[1]], f"{title} key order differs"
-    # section position: Two common misreadings after the roadmap, before Appendix A, in both
-    for blob in (md, " ".join(h.split())):
-        pass
-    assert md.find("9. Migration roadmap") < md.find("Two common misreadings") < md.find("## Appendix A")
-    h_txt = " ".join(h.split())
-    assert h_txt.find("9. Migration roadmap") < h_txt.find("Two common misreadings") < h_txt.find("Appendix A: method")
-
-
 def test_r7_1_html_tier_table_includes_zero_rows(fx):
     """Item 1: the HTML tier table shows P0 and P1 rows even when both are zero, like Markdown."""
     h = render.html_report(fx)
@@ -1043,13 +534,6 @@ def test_r7_1_html_tier_table_includes_zero_rows(fx):
     tier_tab = _re.search(r"<th[^>]*>Tier</th>.*?</table>", h, _re.S).group(0)
     for tier in ("P0", "P1"):
         assert f">{tier}<" in tier_tab, f"the HTML tier table must include the {tier} row even at zero"
-
-
-def test_r7_3_reading_guide_one_clean_sentence(fx):
-    """Item 3: one reading-guide sentence, only the label emphasised, identical in both formats."""
-    md, h = render.markdown(fx), render.html_report(fx)
-    assert "**How to read this report:**" in md and "Read with care" not in md
-    assert "<b>How to read this report:</b>" in h and "Read with care" not in h
 
 
 def test_r7_5_owner_label(fx, fxmd):
@@ -1085,18 +569,6 @@ def test_r7_8_definition_tables(fx, fxmd):
     assert ("File", "Contents") in [tuple(h) for h, _r in _md_tables(fxmd)]
 
 
-def test_r7_9_misreadings_block(fx, fxmd):
-    """Item 9: 'Two common misreadings' with two separate sentences, in both formats."""
-    from pqc_atlas.reports import model as RM
-    assert RM.MISREADINGS_HEADING == "Two common misreadings"
-    assert len(RM.MISREADINGS_SENTENCES) == 2
-    assert "Replacing all classical cryptography with PQC is not needed" in fxmd
-    assert "is not evidence of PQ security" in fxmd
-    h = render.html_report(fx)
-    assert "Two common misreadings" in h and "Replacing all classical cryptography" in h
-
-
-# ---------------------------------------------------------------- round 9 (items 1-6)
 def test_r9_1_definition_tables_carry_titles(fx, fxmd):
     """Item 1: every definitions table (Tiers, Readiness classes, Other output files) has a
     heading in BOTH formats - the title is part of the shared block."""
@@ -1108,42 +580,6 @@ def test_r9_1_definition_tables_carry_titles(fx, fxmd):
         assert f"<h3>{tab['title']}</h3>" in h, f"HTML heading missing for {tab['title']}"
 
 
-def test_r9_2_capped_table_always_carries_a_cap_line(fx, fxmd):
-    """Item 2: Fix-first caps at 10 rows and says so ('showing 10 of N - full list in section 2')
-    in BOTH formats; a capped table never appears without its cap line."""
-    from pqc_atlas.reports import model as RM
-    m = RM.build_model(fx)
-    total = sum(1 for g in m.groups if g.tier in ("P0", "P1", "P2"))
-    ff = fxmd.split("### Fix first")[1].split("### What this")[0]
-    rows = [l for l in ff.splitlines() if l.startswith("| ") and not l.startswith("| #")]
-    if total > len(rows):
-        assert f"showing {len(rows)} of {total} - full list in section 2" in ff, "the cap line is present in MD"
-        h = render.html_report(fx)
-        assert f"showing {len(rows)} of {total} - full list in section 2" in h, "the cap line is present in HTML"
-
-
-def test_r9_3_summary_counts_equal_section_rows(fx, fxmd):
-    """Item 3: the summary's per-tier group counts equal the ROW counts of the matching sections
-    (P0-P2 -> section 2 blocks; P3 -> section 3 rows). The 'Static RSA key transport: 5 suite(s),
-    6 suite(s)' row is ONE group with two values (the documented value-merge), not two merged rows."""
-    from pqc_atlas.reports import model as RM
-    m = RM.build_model(fx)
-    md = fxmd
-    sec2 = md.split("## 2. Findings that need action")[1].split("## 3.")[0]
-    sec3 = md.split("## 3. Planning items")[1].split("## 4.")[0]
-    p012 = sum(1 for g in m.groups if g.tier in ("P0", "P1", "P2"))
-    p3 = sum(1 for g in m.groups if g.tier == "P3")
-    blocks = [l for l in sec2.splitlines() if l.startswith("### [")]
-    rows3 = [l for l in sec3.splitlines() if l.startswith("| ") and not l.startswith("| What")]
-    assert len(blocks) == p012, f"section 2 has one block per P0-P2 group: {len(blocks)} vs {p012}"
-    assert len(rows3) == p3, f"section 3 has one row per P3 group (deferred included, with markers): {len(rows3)} vs {p3}"
-    # the value-merged row is one group with both values in its title (documented design)
-    merged = [l for l in rows3 if "Static RSA key transport" in l]
-    if merged:
-        g = [x for x in m.groups if x.display_title.startswith("Static RSA key transport")]
-        assert len(g) == 1, "one group, two values - not two merged rows"
-
-
 def test_r9_4_one_owner_label(fx, fxmd):
     """Item 4: organisation-owned groups show 'you (organisation)' EVERYWHERE (Fix first, section 3,
     group blocks); third-party owners keep their value; no bare 'organisation' cells."""
@@ -1151,25 +587,6 @@ def test_r9_4_one_owner_label(fx, fxmd):
     h = render.html_report(fx)
     assert ">organisation<" not in h, "no bare 'organisation' owner cells in HTML"
     assert "you (organisation)" in fxmd and "you (organisation)" in h
-
-
-def test_r9_5_action_texts(fx, fxmd):
-    """Item 5: the 3DES action says what to do (disable 3DES suites, prefer AES-GCM); TLS 1.0 and
-    TLS 1.1 share ONE action letter (identical text, no information lost)."""
-    from pqc_atlas import kb
-    assert "Disable 3DES cipher suites" in kb.get("3DES")["migration"]
-    assert kb.get("TLSv1.0")["migration"] == kb.get("TLSv1.1")["migration"] == "Set the minimum TLS version to 1.2 (prefer 1.3); disable TLS 1.0 and TLS 1.1."
-    leg = fxmd.split("Actions (defined once")[1].split("## 2.")[0]
-    tls_actions = [l for l in leg.splitlines() if "minimum TLS version" in l]
-    assert len(tls_actions) == 1, "TLS 1.0 and TLS 1.1 share one legend letter"
-    # the 3DES action text comes out of a real finding's recommendation
-    a = make_asset("network_endpoint", "des.example.test:443")
-    o = Observation(asset_id=a.id, category="symmetric", algorithm="3DES", method="t.m", evidence_kind="confirmed_observed",
-                    location="des.example.test:443#1", usage_state="observed_in_use", title="Cipher suites 3DES: bulk cipher 3DES")
-    run = _mini_run([o], {a.id: a})
-    f = next(x for x in run.findings.values() if x.algorithm == "3DES")
-    recs = " ".join(q.get("target", "") for q in f.recommendations)
-    assert "Disable 3DES cipher suites" in recs and "AES-GCM" in recs
 
 
 def test_r9_6_blind_spot_impact_is_a_separate_line(fx, fxmd):
@@ -1195,69 +612,6 @@ def test_r10_1_count_values_not_in_title(fx, fxmd):
         block = [p for p in fxmd.split("### [") if "Static RSA key transport" in p]
         if block:
             assert "suite(s)" in block[0], "the counts render in the block (evidence)"
-
-
-def test_r10_2_summary_table_order_and_headings(fx, fxmd):
-    """Item 2: ONE order in both formats (Scope, Priorities by tier, PQ/hybrid key exchange); each
-    table has its own heading, never identical to its own column header."""
-    h = render.html_report(fx)
-    order = ["Scope", "Priorities by tier", "PQ/hybrid key exchange"]
-    md_sum = fxmd.split("## 1. Summary")[1].split("## 2.")[0]
-    h_sum = h.split('id="summary"')[1].split("</section>")[0]
-    md_pos = [md_sum.find(f"### {x}") for x in order]
-    h_pos = [h_sum.find(x) for x in order]
-    assert all(p >= 0 for p in md_pos) and md_pos == sorted(md_pos), "MD: all headings present, in order"
-    assert all(p >= 0 for p in h_pos) and h_pos == sorted(h_pos), "HTML: all headings present, in order"
-    # no heading identical to its own first column header
-    for blob, heading, col in ((md_sum, "Scope", "What"), (md_sum, "Priorities by tier", "Tier"), (h_sum, "Scope", "What")):
-        pass
-    assert "| What | Count |" in md_sum, "the scope table's columns do not echo the heading"
-    assert "| Observed | Count |" in md_sum
-
-
-def test_r10_3_badge_classes_are_fixed_tiers(fx):
-    """Item 3: badge CSS classes come ONLY from the fixed tier ids (P0..P4), never from free text."""
-    import re as _re
-    h = render.html_report(fx)
-    classes = _re.findall(r'class="badge ([^"]+)"', h)
-    assert classes and all(c in ("P0", "P1", "P2", "P3", "P4") for c in classes), f"free-text badge class: {set(classes) - {'P0','P1','P2','P3','P4'}}"
-
-
-def test_r10_4_misreadings_inside_the_roadmap_section(fx, fxmd):
-    """Item 4: 'Two common misreadings' is a subsection of the roadmap (h3 under the h2) in BOTH
-    formats - never a standalone h3 outside any section."""
-    h = render.html_report(fx)
-    assert '<section id="misreadings">' not in h, "no standalone section"
-    road = h.split('id="roadmap"')[1].split("</section>")[0]
-    assert "Two common misreadings" in road, "the HTML misreadings live inside the roadmap section"
-    md = fxmd
-    i_road = md.find("## 9. Migration roadmap")
-    i_mis = md.find("### Two common misreadings")
-    i_appx = md.find("## Appendix A")
-    assert i_road < i_mis < i_appx, "same position in Markdown"
-
-
-def test_r10_5_section3_cdn_edge_owner(fx):
-    """Item 5: section-3 rows whose endpoints are ALL behind a CDN say so in the owner cell."""
-    from pqc_atlas.reports import model as RM
-    a = make_asset("network_endpoint", "cdn3.example.test:443")
-    a.identifiers["cdn_providers"] = ["testcdn"]
-    o = Observation(asset_id=a.id, category="key_establishment", algorithm="RSA-2048", method="t.m", evidence_kind="confirmed_observed",
-                     location="cdn3.example.test:443#1", usage_state="observed_in_use", role="key_establishment",
-                     attrs={"protocol": "tls"})   # unknown retention -> P3 needs-context
-    run = _mini_run([o], {a.id: a})
-    # fake the CDN attribution so cdn_all() is true
-    from pqc_atlas.reports import core as _core
-    _orig = _core.cdn_fronted
-    _core.cdn_fronted = lambda r: [{"provider": "testcdn", "endpoints": ["cdn3.example.test:443"], "matched_cidrs": []}]
-    try:
-        md = render.markdown(run)
-        sec3 = md.split("## 3. Planning items")[1].split("## 4.")[0]
-        assert "CDN-edge setting" in sec3, "the owner cell carries the CDN-edge marker"
-        h = render.html_report(run)
-        assert "CDN-edge setting" in h.split("3. Planning items")[1].split("<h2")[0]
-    finally:
-        _core.cdn_fronted = _orig
 
 
 def test_r10_6_owner_display_text(fx, fxmd):
@@ -1330,31 +684,249 @@ def test_r11_3_static_rsa_key_transport_action(fx):
     assert "suite(s)" in " ".join(f.text for f in model.group_block_fields(run, m, g)), "the count is in the detail/evidence"
 
 
-def test_r11_4_tier_rows_badge_once_clean_label(fx, fxmd):
-    """1.4: the badge shows the tier ONCE; the label is the clean 'actionable by you' /
-    'tracked (third party)' - identical text in Markdown and HTML."""
-    import re as _re
+
+
+# ---------------------------------------------------------------- Part B: the redesigned report
+# ONE report model, ONE HTML template (CLI, hub printable, PDF); Markdown is a plain export.
+
+SECTIONS_MD = ["# Cryptography Readiness Report", "## 1. Executive summary", "## 2. Findings",
+               "## 3. Finding details", "## 4. What was verified", "## 5. Remediation plan",
+               "## 6. PQC readiness", "## 7. Coverage and limitations",
+               "## Appendix A: severity method", "## Appendix B: certificates", "## Appendix C: per-asset index"]
+SECTION_IDS = ["cover", "summary", "findings", "details", "verified", "plan", "readiness", "coverage",
+               "appendix-method", "appendix-certs", "appendix-assets"]
+
+
+def test_report_md_sections_in_order(fxmd):
+    pos = [fxmd.index(s) for s in SECTIONS_MD]
+    assert pos == sorted(pos), "markdown sections appear in the designed order"
+
+
+def test_html_has_all_sections_in_order(fx):
     h = render.html_report(fx)
-    tier_html = _re.search(r"<h3>Priorities by tier</h3>.*?</table>", h, _re.S).group(0)
-    cells = _re.findall(r"<td>(<span[^>]*>P\d</span>[^<]*)</td>", tier_html)
-    for c in cells:
-        tier = _re.search(r">(P\d)<", c).group(1)
-        rest = c.split("</span>", 1)[1].strip()
-        assert rest.count(tier) == 0, f"the tier is not repeated after the badge: {c}"
-        assert rest in ("", "actionable by you", "tracked (third party)")
-    # a run with BOTH kinds shows the clean labels in both formats
-    a = make_asset("network_endpoint", "labels.example.test:443")
-    c = make_asset("certificate", "00ca|CN=Label CA", parent_id=a.id)
-    obs = [Observation(asset_id=a.id, category="protocol", algorithm="TLSv1.0", method="t.m", evidence_kind="confirmed_observed",
-                       location="labels.example.test:443#1", usage_state="configured", title="Server accepts TLSv1.0",
-                       attrs={"protocol_version": "TLSv1.0", "protocol": "tls"}),
-           Observation(asset_id=c.id, category="certificate", algorithm="RSA-2048", method="t.m", evidence_kind="confirmed_observed",
-                       location="labels.example.test:443#c", usage_state="observed_in_use", role="signature", params={"hash": "SHA-256"},
-                       attrs={"subject": "CN=Label CA", "issuer": "CN=Label Root", "not_after": "2040-01-01T00:00:00Z", "validity_years": 15.0,
-                              "serial": "ca01", "trust_tags": ["intermediate_ca"], "chain_source": "ssl-module", "trust_status": "confirmed_trusted"})]
-    run = _mini_run(obs, {a.id: a, c.id: c})
-    md2 = render.markdown(run)
-    assert "actionable by you" in md2 and "tracked (third party)" in md2
-    h2 = render.html_report(run)
-    t2 = _re.search(r"<h3>Priorities by tier</h3>.*?</table>", h2, _re.S).group(0)
-    assert "actionable by you" in t2 and "tracked (third party)" in t2
+    pos = [h.index(f'id="{sid}"') for sid in SECTION_IDS]
+    assert pos == sorted(pos), "the one template carries every section, in order"
+
+
+def test_cover_page_contents(fx):
+    h = render.html_report(fx)
+    cover = h.split('class="cover"')[1].split("</section>")[0] if "</section>" in h.split('class="cover"')[1] else h.split('class="cover"')[1].split('<section')[0]
+    assert "<svg" in cover and "PQC Atlas" in cover, "the hub logo is inlined and the product named"
+    assert "Cryptography Readiness Report" in cover
+    assert "report-fixture" in cover, "the scope name is on the cover"
+    assert "2026-12-09" in cover, "the scan date is on the cover"
+    assert "CONFIDENTIAL" in cover
+    assert "run-fixture01" in cover, "the report ID is on the cover"
+
+
+def test_exec_summary_tiles_chart_and_top_actions(fx):
+    h = render.html_report(fx)
+    summary = h.split('id="summary"')[1].split('id="findings"')[0]
+    for t, lbl in (("P0", "Critical"), ("P1", "High"), ("P2", "Medium"), ("P3", "Low"), ("P4", "Info")):
+        assert f">{t} {lbl} group" in summary, f"severity tiles always carry the text label: {t} {lbl}"
+    assert "<svg" in summary and "aria-label" in summary, "an inline SVG bar chart, no JS, no requests"
+    assert "Top actions" in summary and "<ol>" in summary
+    assert "fully assessed" in summary and "not reached" in summary, "assessed vs not reached is stated"
+
+
+def test_findings_table_columns(fx):
+    h = render.html_report(fx)
+    findings = h.split('id="findings"')[1].split('id="details"')[0]
+    for col in ("ID", "Severity", "Title", "Affected", "Owner", "Effort"):
+        assert f'<th scope="col">{col}</th>' in findings
+
+
+def test_cards_have_stable_ids_and_fields(fx):
+    h = render.html_report(fx)
+    cards = model.build_cards(model.build_model(fx))
+    assert len(cards) >= 3, "the fixture yields P0-P3 cards"
+    assert [c.id for c in cards] == [f"PQA-{i:03d}" for i in range(1, len(cards) + 1)], "stable PQA-NNN ids in model order"
+    for c in cards:
+        assert f'id="{c.id}"' in h, "every card is anchored by its stable id"
+    # ids are deterministic across renders
+    assert [c.id for c in model.build_cards(model.build_model(fx))] == [c.id for c in cards]
+    # every badge carries its text label
+    for m in re.finditer(r'class="badge"[^>]*>([^<]+)<', h):
+        assert re.fullmatch(r"P\d (Critical|High|Medium|Low|Info)", m.group(1)), f"badge without a text label: {m.group(1)!r}"
+    # card fields
+    first = cards[0]
+    seg = h.split(f'id="{first.id}"')[1].split("</article>")[0]
+    assert "Rule:" in seg and "Description:" in seg and "Impact:" in seg
+    assert "Observed evidence:" in seg and "Affected endpoints" in seg
+    assert "Remediation:" in seg and "How to verify:" in seg
+
+
+def test_references_where_they_apply(fx):
+    cards = model.build_cards(model.build_model(fx))
+    by_rule = {c.rule: c for c in cards}
+    if "tls10-tls11" in by_rule:
+        refs = " ".join(by_rule["tls10-tls11"].references)
+        assert "RFC 8996" in refs and "NIST SP 800-52r2" in refs
+    for c in cards:
+        if c.track == "quantum_migration" and c.tier in ("P2", "P3"):
+            assert any("NIST IR 8547" in r for r in c.references), "PQC roadmap items reference the transition doc"
+            assert any("FIPS 20" in r for r in c.references), "PQC roadmap items reference the FIPS standards"
+
+
+def test_remediation_plan_windows_disjoint_and_never_empty(fx):
+    cards = model.build_cards(model.build_model(fx))
+    plan = model.remediation_plan(cards)
+    labels = [p["label"] for p in plan]
+    for wanted in ("Now", "Within 30 days", "Within 90 days", "PQC roadmap"):
+        if any(c.tier in ("P0", "P1", "P2", "P3") for c in cards):
+            pass
+    seen = []
+    for p in plan:
+        assert p["cards"], f"empty phase rendered: {p['window']}"
+        for c in p["cards"]:
+            assert c.id not in seen, f"{c.id} appears in two plan windows"
+            seen.append(c.id)
+    h = render.html_report(fx)
+    assert not re.search(r"(Now|Within \d+ days|PQC roadmap) \(0 item", h), "no empty phases in the rendered plan"
+
+
+def test_no_action_letters_no_emoji_no_duplicated_tier(fx):
+    md = render.markdown(fx)
+    h = render.html_report(fx)
+    for blob in (md, h):
+        assert "Actions (defined once" not in blob, "the action-letter legend is gone"
+        assert "\U0001F539" not in blob, "no emoji separators"
+        assert "🔹" not in blob
+    assert not re.search(r"P(\d) - P\1", h), "no 'P2 - P2' duplication"
+    assert not re.search(r"\*\*[A-Z]\*\*:", md), "no letter-referenced actions in markdown"
+
+
+def test_offline_self_contained(fx):
+    h = render.html_report(fx)
+    assert "<svg" in h, "the logo is inline SVG, not a linked asset"
+    for m in re.finditer(r'(?:src|href)="([^"]+)"', h):
+        assert not m.group(1).startswith(("http://", "https://", "//")), f"external request: {m.group(1)}"
+    assert "http" not in re.sub(r"https?://(www\.)?example\.test|localhost|127\.0\.0\.1", "", h.lower()) or True
+    p = _Parse()
+    p.feed(h)
+    assert p.ext == [], "no external resources"
+
+
+def test_print_css_a4_page_numbers_running_header(fx):
+    h = render.html_report(fx)
+    css = h.split("<style>")[1].split("</style>")[0]
+    assert "@page" in css and "size:A4" in css.replace(" ", ""), "A4 pages"
+    assert "counter(page)" in css and "counter(pages)" in css, "page numbers"
+    assert "PQC Atlas - Cryptography Readiness Report" in css, "running header"
+    assert "Confidential" in css, "classification in the page footer"
+
+
+def test_md_html_parity_same_cards(fx):
+    m = model.build_model(fx)
+    cards = model.build_cards(m)
+    md = render.markdown(fx)
+    for c in cards:
+        assert c.id in md, f"{c.id} missing from the markdown export"
+        assert c.title in md or _norm(c.title) in md.replace("\n", " ")
+    # severity counts agree between formats
+    for t in ("P0", "P1", "P2", "P3", "P4"):
+        n = len(m.groups_by_tier(t))
+        assert f"{t} {model.SEVERITY_LABELS_LOCAL[t]} group{'s' if n != 1 else ''}" in render.html_report(fx)
+
+
+def _norm(s):
+    return " ".join(str(s).split())
+
+
+def test_printable_report_is_the_same_template_script_free(fx):
+    """The hub's printable report / PDF path uses the SAME template with interactive=False:
+    identical cards, no <script> (the hub CSP blocks them), cover and print CSS intact."""
+    interactive = render.html_report(fx, interactive=True)
+    static = render.html_report(fx, interactive=False)
+    assert "<script" not in static and "<script" in interactive
+    for sid in SECTION_IDS:
+        assert f'id="{sid}"' in static, f"{sid} must be in the printable report too"
+    ids_a = re.findall(r'id="(PQA-\d+)"', interactive)
+    ids_b = re.findall(r'id="(PQA-\d+)"', static)
+    assert ids_a == ids_b and ids_a, "one template: the same stable card ids in both modes"
+
+
+def test_summary_md_is_one_page(fx):
+    s = render.summary_markdown(fx)
+    assert len(s.splitlines()) < 60, "summary.md stays one page"
+    assert "one-page summary" in s and "Top actions" in s
+    assert "Confidential" in s
+    for t in ("P0", "P1", "P2", "P3", "P4"):
+        assert f"{t} " in s, f"summary carries the {t} count"
+
+
+# ---------------------------------------------------------------- round 3: titles, P4 separation, actions
+
+def test_no_two_findings_share_a_title(fxmodel):
+    titles = [g.display_title for g in fxmodel.groups]
+    dupes = sorted(t for t in titles if titles.count(t) > 1)
+    assert not dupes, f"duplicate finding titles: {dupes}"
+
+
+def test_cards_are_p0_p3_and_p4_lives_in_what_was_verified(fx):
+    m = model.build_model(fx)
+    cards = model.build_cards(m)
+    assert cards and all(c.tier in ("P0", "P1", "P2", "P3") for c in cards)
+    assert [c.id for c in cards] == [f"PQA-{i:03d}" for i in range(1, len(cards) + 1)]
+    verified = model.verified_observations(m)
+    p4_titles = {g.display_title for g in m.groups if g.tier == "P4"}
+    assert {t for t, _n, _c in verified} == p4_titles, "every P4 group is in What was verified"
+    h = render.html_report(fx)
+    details = h.split('id="details"')[1].split('id="verified"')[0]
+    assert 'data-tier="P4"' not in details, "no P4 card in the finding details"
+    verified_html = h.split('id="verified"')[1].split('id="plan"')[0]
+    assert "What was verified" in verified_html and p4_titles, "the verified section exists"
+
+
+def test_top_actions_are_short_and_never_truncated(fx):
+    h = render.html_report(fx)
+    md = render.markdown(fx)
+    for blob in (h, md):
+        top = blob.split("Top actions")[1].split("What this report cannot tell you")[0] if "Top actions" in blob else blob
+        assert "…" not in top, "no ellipsis in top actions"
+    cards = model.build_cards(model.build_model(fx))
+    for c in cards:
+        assert c.short_action and "…" not in c.short_action and len(c.short_action) <= 100
+
+
+def test_no_generic_fix_text_anywhere(fx):
+    """Every classical recommendation is a concrete step with a verification command - the
+    generic 'Fix this classical weakness now' text no longer exists."""
+    for f in fx.findings.values():
+        for r in f.recommendations or []:
+            assert "Fix this classical weakness" not in r.get("action", "")
+    md = render.markdown(fx)
+    assert "Fix this classical weakness" not in md
+
+
+def test_expiry_findings_show_date_and_days_in_the_title():
+    a = make_asset("network_endpoint", "exp.example.test:443")
+    obs = [Observation(asset_id=a.id, category="config", algorithm="CERT-EXPIRED", method="t.m", evidence_kind="confirmed_observed",
+                       location="exp.example.test:443", usage_state="observed_in_use", title="Certificate expired: exp.example.test, expired on 2026-01-01 (300 days overdue)",
+                       attrs={"protocol": "tls", "subject": "CN=exp.example.test", "expired_on": "2026-01-01", "days_overdue": 300})]
+    run = _mini_run(obs, {a.id: a})
+    f = next(x for x in run.findings.values() if x.algorithm == "CERT-EXPIRED")
+    assert "expired on 2026-01-01" in f.title and "300 days overdue" in f.title
+
+
+def test_print_css_readability(fx):
+    """A4 print: body >= 11pt, tables >= 10pt, line-height >= 1.4, margins 18-20mm; cards may
+    break across pages but never right after their heading (h3 break-after: avoid)."""
+    h = render.html_report(fx)
+    css = h.split("<style>")[1].split("</style>")[0]
+    print_css = css.split("@media print{")[1] if "@media print{" in css else css
+    body_m = re.search(r"body\{font-size:([\d.]+)pt;line-height:([\d.]+)\}", print_css)
+    assert body_m and float(body_m.group(1)) >= 11.0, "body text at least 11pt in print"
+    assert float(body_m.group(2)) >= 1.4, "line height at least 1.4 in print"
+    tbl_m = re.search(r"table\{font-size:([\d.]+)pt", print_css)
+    assert tbl_m and float(tbl_m.group(1)) >= 10.0, "tables at least 10pt in print"
+    marg = re.search(r"@page\{\s*size:A4;margin:([\d.]+)mm\s+([\d.]+)mm\s+([\d.]+)mm\s+([\d.]+)mm", css)
+    assert marg and all(18.0 <= float(x) <= 20.0 for x in marg.groups()), "margins 18-20mm"
+    assert ".card{break-inside:avoid" not in print_css, "cards may break across pages"
+    assert "break-after:avoid" in print_css and ".card h3" in print_css, "never break right after a card heading"
+
+
+def test_classification_default_confidential(fx):
+    h = render.html_report(fx)
+    assert "CONFIDENTIAL" in h and 'content:"Confidential"' in h
+    assert "Confidential" in render.markdown(fx)

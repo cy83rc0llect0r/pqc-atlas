@@ -69,4 +69,5 @@ def html_report(ws, title: str = "Cryptography readiness report") -> str:
     are native <details> and the print stylesheet works either way. LLM-written summaries are NOT
     included in the report files: they stay a separate, clearly-labelled view in the hub."""
     run = S.current_run(ws, include_closed=False)
-    return render.html_report(run, interactive=False)
+    classification = ws.get_setting("report_classification", "Confidential")
+    return render.html_report(run, interactive=False, classification=str(classification))

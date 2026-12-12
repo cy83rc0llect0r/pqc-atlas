@@ -4,7 +4,7 @@
 
 Please report vulnerabilities **privately**:
 
-1. Use GitHub's private vulnerability reporting: **Security → Report a vulnerability** (or [open a security advisory](https://github.com/cy83rc0llect0r/PQS-Atlas/security/advisories/new)).
+1. Use GitHub's private vulnerability reporting: **Security → Report a vulnerability** (or [open a security advisory](https://github.com/cy83rc0llect0r/pqc-atlas/security/advisories/new)).
 2. If private reporting is unavailable to you, contact the repository owner via the contact point listed in [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 Please do **not** open a public issue for a security vulnerability. Include what you found, how to reproduce it, and any affected versions or files. We will respond and keep you informed about the fix.

@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -406,14 +407,25 @@ def test_cancel_leaves_no_pending_steps(ws):
 
 
 def test_printable_report_is_script_free_escaped_and_groups_facts(ws):
-    """The printable is the redesigned report.html in STATIC mode: script-free (the hub CSP blocks
-    inline scripts) and escaped. The old per-row value merging was replaced by fact/occurrence
-    grouping in reports/model.py (regression-tested in test_reports_redesign.py)."""
+    """The printable is the ONE report template in STATIC mode: script-free (the hub CSP blocks
+    inline scripts) and escaped, with the same cover/sections/stable card ids as the CLI report.
+    The old per-row value merging was replaced by fact/occurrence grouping in reports/model.py
+    (regression-tested in test_reports_redesign.py)."""
     from pqc_atlas.hub import printable as P
     assert "<script" not in P.md_html("# T\n\n<script>alert(1)</script> **b**\n\n- x\n") and "&lt;script&gt;" in P.md_html("<script>x</script>")
     page = P.html_report(ws)
     assert "<script" not in page, "the hub printable must be script-free (CSP)"
-    assert "Findings that need action" in page and "Appendix B: by asset" in page
+    # the redesigned structure: cover + all sections; stable card ids whenever findings exist
+    assert 'id="cover"' in page and "PQC Atlas" in page and "CONFIDENTIAL" in page
+    for sid in ("summary", "findings", "details", "plan", "readiness", "coverage",
+                "appendix-method", "appendix-certs", "appendix-assets"):
+        assert f'id="{sid}"' in page, f"the printable report carries {sid}"
+    from pqc_atlas.hub import service as S
+    cur = S.current_run(ws, include_closed=False)
+    if cur.findings:
+        assert re.search(r'id="PQA-\d+"', page), "findings carry stable PQA-NNN ids"
+    else:
+        assert "No P0-P2 finding groups" in page or "none" in page, "an empty run states it has no findings"
 
 
 def test_hub_modules_import_on_supported_python():
@@ -1457,3 +1469,22 @@ def test_pdf_export_without_browser_binary_is_a_clear_501(ws, monkeypatch):
         app.export("report.pdf")
     assert getattr(ei.value, "code", None) == 501
     assert "Save as PDF" in str(ei.value)
+
+
+def test_report_classification_setting(ws):
+    """The hub's report_classification setting (default Confidential) flows into the printable
+    report and the settings API."""
+    from pqc_atlas.hub import printable as P
+    page = P.html_report(ws)
+    assert "CONFIDENTIAL" in page, "default classification is Confidential"
+    ws.set_setting("report_classification", "Internal")
+    page = P.html_report(ws)
+    assert "INTERNAL" in page and "CONFIDENTIAL" not in page
+    from pqc_atlas.hub.server import App
+    from pqc_atlas.hub.vault import Vault
+    app = App(ws, Vault(ws), "TOK")
+    got = app.get("/api/settings", {})
+    assert got["report_classification"] == "Internal"
+    app.post("/api/settings", {"report_classification": "Restricted"}, None, {})
+    got = app.get("/api/settings", {})
+    assert got["report_classification"] == "Restricted"

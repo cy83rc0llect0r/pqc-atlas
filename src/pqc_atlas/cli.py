@@ -17,7 +17,7 @@ def _load(p: str) -> RunResult:
     return RunResult.from_dict(json.loads(Path(p).read_text()))
 
 
-def _write_reports(run: RunResult, out: Path, formats: list[str]):
+def _write_reports(run: RunResult, out: Path, formats: list[str], classification: str = "Confidential"):
     from .reports import core, exports, render
     out.mkdir(parents=True, exist_ok=True)
     bundle = core.build_all(run)
@@ -32,10 +32,10 @@ def _write_reports(run: RunResult, out: Path, formats: list[str]):
             w(f"{k}.json", json.dumps(bundle[k], indent=1, default=str))
         w("k8s_clusters.json", json.dumps(bundle["coverage"]["kubernetes_clusters"], indent=1, default=str))
     if "md" in formats:
-        w("report.md", render.markdown(run, bundle))
-        w("summary.md", render.summary_markdown(run, bundle))
+        w("report.md", render.markdown(run, bundle, classification=classification))
+        w("summary.md", render.summary_markdown(run, bundle, classification=classification))
     if "html" in formats:
-        w("report.html", render.html_report(run, bundle))
+        w("report.html", render.html_report(run, bundle, classification=classification))
     for k in ("inventory.csv", "coverage.csv", "sarif", "cbom", "siem", "cmdb"):
         if k in formats or "all" in formats:
             fn, f = exports.FORMATS[k]
@@ -77,7 +77,7 @@ def cmd_scan(a):
     if a.baseline:
         run = update_run(_load(a.baseline), run)
     (out / "run.json").write_text(json.dumps(run.to_dict(), default=str))
-    files = _write_reports(run, out, a.formats.split(","))
+    files = _write_reports(run, out, a.formats.split(","), classification=getattr(a, "classification", None) or "Confidential")
     if a.store:
         from .store import Store
         s = Store(a.store)
@@ -92,7 +92,7 @@ def cmd_scan(a):
 
 def cmd_report(a):
     run = _load(a.run)
-    files = _write_reports(run, Path(a.out), a.formats.split(","))
+    files = _write_reports(run, Path(a.out), a.formats.split(","), classification=getattr(a, "classification", None) or "Confidential")
     print("wrote", ", ".join(files))
     return 0
 
@@ -175,6 +175,20 @@ def cmd_serve(a):
     return serve(a.data, a.host, a.port, pw, open_browser=a.open, multi_user=multi)
 
 
+def cmd_mcp(a):
+    """MCP server over stdio against a local workspace (newline-delimited JSON-RPC on stdin/stdout)."""
+    import os
+    from .hub.db import Workspace
+    from .hub.mcp import serve_stdio
+    from .hub.server import App
+    from .hub.vault import Vault
+    pw = os.environ.get(a.passphrase_env) if a.passphrase_env else None
+    ws = Workspace(Path(a.data))
+    app = App(ws, Vault(ws, pw), "")
+    serve_stdio(app, sys.stdin, sys.stdout)
+    return 0
+
+
 def cmd_group(a):
     """Asset groups in a hub workspace: create/list/rename/delete/assign/report. The group name
     'Ungrouped' is the built-in group (assets with no group); it cannot be renamed or deleted."""
@@ -219,6 +233,7 @@ def main(argv=None):
     s.add_argument("--scope", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--formats", default="json,md,html,all")
+    s.add_argument("--classification", default="Confidential", help="report classification label (default: Confidential)")
     s.add_argument("--shard", help="i/n: this worker handles shard i of n (merge afterwards)")
     s.add_argument("--only", help="comma list of collectors: host,network,kubernetes,images,repositories,storage,cloud,sbom")
     s.add_argument("--baseline", help="previous run.json: incremental update (re-assessed assets replace old ones)")
@@ -230,6 +245,7 @@ def main(argv=None):
     r.add_argument("--run", required=True)
     r.add_argument("--out", required=True)
     r.add_argument("--formats", default="json,md,html,all")
+    r.add_argument("--classification", default="Confidential", help="report classification label (default: Confidential)")
     r.set_defaults(fn=cmd_report)
     e = sp.add_parser("export")
     e.add_argument("--run", required=True)
@@ -267,6 +283,10 @@ def main(argv=None):
     sv.add_argument("--multi-user", action="store_true", help="user accounts with login (one sealed workspace per user); default off = single-user local mode with the printed URL token. Env: PQC_ATLAS_MULTI_USER=1")
     sv.add_argument("--open", action="store_true", help="open the browser")
     sv.set_defaults(fn=cmd_serve)
+    mc = sp.add_parser("mcp", help="MCP server on stdio (tools: assess_asset, get_assessment_status, get_assessment_result); the HTTP form is POST /mcp on the hub")
+    mc.add_argument("--data", default="./pqc-atlas-data", help="workspace directory (as used by 'serve')")
+    mc.add_argument("--passphrase-env", metavar="VAR", help="environment variable holding the vault passphrase, if the workspace uses one")
+    mc.set_defaults(fn=cmd_mcp)
     sp.add_parser("kb", help="print the knowledge base").set_defaults(fn=cmd_kb)
     g = sp.add_parser("group", help="manage asset groups in a hub workspace (--data)")
     g.add_argument("--data", required=True, help="workspace directory (as used by 'serve')")

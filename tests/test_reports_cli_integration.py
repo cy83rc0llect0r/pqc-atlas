@@ -303,3 +303,19 @@ def test_integration_mixed_estate_with_live_tls(env, tmp_path, tls_servers):
     assert {x["readiness_class"] for x in rows.values()} <= set(core.READINESS_CLASSES)
     blob = json.dumps(r.to_dict(), default=str)
     assert not any(s in blob for s in SECRETS)
+
+
+def test_cli_classification_option(scope_file, tmp_path):
+    """--classification (default Confidential) flows into report.html, report.md and summary.md."""
+    out = tmp_path / "o-cls"
+    r = cli("scan", "--scope", scope_file, "--out", out, "--classification", "Internal")
+    assert r.returncode == 0, r.stderr
+    html = (out / "report.html").read_text()
+    assert "INTERNAL" in html and 'content:"Internal"' in html and "CONFIDENTIAL" not in html
+    md = (out / "report.md").read_text()
+    assert "**Internal**" in md and "**Confidential**" not in md
+    assert "Internal" in (out / "summary.md").read_text()
+    # default stays Confidential without the flag
+    out2 = tmp_path / "o-def"
+    assert cli("scan", "--scope", scope_file, "--out", out2).returncode == 0
+    assert "CONFIDENTIAL" in (out2 / "report.html").read_text()

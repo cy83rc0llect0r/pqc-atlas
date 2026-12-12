@@ -1,12 +1,12 @@
-# Read-only RBAC for pqc_atlas live discovery. Generated from pqc_atlas.collectors.k8s_load.RESOURCES.
+# Read-only RBAC for pqc-atlas live discovery. Generated from pqc-atlas.collectors.k8s_load.RESOURCES.
 # No cluster-admin. Only get/list. No create/update/patch/delete/exec/portforward/proxy verbs anywhere.
 # Resources that do not exist on a given distribution (e.g. OpenShift or Istio kinds) are simply reported as "not served".
-# Any resource you remove from this role is reported by pqc_atlas as an RBAC-inaccessible gap - never silently skipped.
+# Any resource you remove from this role is reported by pqc-atlas as an RBAC-inaccessible gap - never silently skipped.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: pqc_atlas
-  namespace: pqc_atlas
+  name: pqc-atlas
+  namespace: pqc-atlas
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -82,4 +82,4 @@ metadata:
   name: pqc-atlas-readonly
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pqc-atlas-readonly}
 subjects:
-  - {kind: ServiceAccount, name: pqc_atlas, namespace: pqc_atlas}
+  - {kind: ServiceAccount, name: pqc-atlas, namespace: pqc-atlas}

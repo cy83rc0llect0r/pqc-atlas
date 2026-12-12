@@ -3,11 +3,11 @@
 # Node-level inspection needs a separately authorised mechanism (e.g. an offline node-filesystem snapshot); this manifest deploys none.
 apiVersion: v1
 kind: Namespace
-metadata: {name: pqc_atlas}
+metadata: {name: pqc-atlas}
 ---
 apiVersion: v1
 kind: ConfigMap
-metadata: {name: pqc-atlas-scope, namespace: pqc_atlas}
+metadata: {name: pqc-atlas-scope, namespace: pqc-atlas}
 data:
   scope.toml: |
     [run]
@@ -22,14 +22,14 @@ data:
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: {name: pqc-atlas-results, namespace: pqc_atlas}
+metadata: {name: pqc-atlas-results, namespace: pqc-atlas}
 spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: 1Gi}}
 ---
 apiVersion: batch/v1
 kind: CronJob
-metadata: {name: pqc_atlas, namespace: pqc_atlas}
+metadata: {name: pqc-atlas, namespace: pqc-atlas}
 spec:
   schedule: "17 3 * * 0"
   concurrencyPolicy: Forbid
@@ -41,13 +41,13 @@ spec:
       activeDeadlineSeconds: 3600
       template:
         spec:
-          serviceAccountName: pqc_atlas
+          serviceAccountName: pqc-atlas
           restartPolicy: Never
           automountServiceAccountToken: true
           securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
           containers:
-            - name: pqc_atlas
-              image: registry.example.internal/pqc_atlas:1.0.0   # build with deploy/Dockerfile and push to your own registry
+            - name: pqc-atlas
+              image: registry.example.internal/pqc-atlas:1.0.0   # build with the Dockerfile in the repository root and push to your own registry
               args: ["scan", "--scope", "/config/scope.toml", "--out", "/results/latest", "--store", "/results/history.db", "--formats", "json,md,html,all"]
               securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, privileged: false, capabilities: {drop: [ALL]}}
               resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 1Gi}}

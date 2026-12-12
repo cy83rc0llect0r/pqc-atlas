@@ -1,0 +1,86 @@
+{{- if not .Values.hub.allowedHosts }}{{ fail "hub.allowedHosts is required: list the hostnames users will use (no wildcards)" }}{{ end -}}
+{{- $hosts := .Values.hub.allowedHosts -}}
+{{- $pass := required "passphraseSecret.name is required: the name of an existing Secret (see docs/KUBERNETES.md)" .Values.passphraseSecret.name -}}
+{{- $repo := required "image.repository is required" .Values.image.repository -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pqc-atlas.fullname" . }}
+  labels: {{- include "pqc-atlas.labels" . | nindent 4 }}
+spec:
+  replicas: 1                      # SQLite allows a single writer: never raise this
+  strategy:
+    type: Recreate                 # never two pods on one volume
+  selector:
+    matchLabels: {{- include "pqc-atlas.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "pqc-atlas.selector" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: hub
+          image: "{{ $repo }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--data", "/data", "--host", "0.0.0.0", "--port", "8765", "--multi-user", "--passphrase-env", "PQC_ATLAS_PASSPHRASE"]
+          ports:
+            - { name: http, containerPort: 8765 }
+          env:
+            - name: PQC_ATLAS_PASSPHRASE
+              valueFrom: { secretKeyRef: { name: {{ $pass | quote }}, key: {{ .Values.passphraseSecret.key | quote }} } }
+            - name: PQC_ATLAS_ALLOWED_HOSTS
+              value: {{ join "," $hosts | quote }}
+            - name: PQC_ATLAS_COOKIE_SECURE
+              value: {{ ternary "1" "0" .Values.hub.cookieSecure | quote }}
+            {{- if .Values.hub.allowPrivateTargets }}
+            - name: PQC_ATLAS_ALLOW_PRIVATE_TARGETS
+              value: "1"
+            {{- end }}
+            {{- if .Values.adminSecret.name }}
+            - name: PQC_ATLAS_ADMIN_USER
+              valueFrom: { secretKeyRef: { name: {{ .Values.adminSecret.name | quote }}, key: {{ .Values.adminSecret.usernameKey | quote }} } }
+            - name: PQC_ATLAS_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ .Values.adminSecret.name | quote }}, key: {{ .Values.adminSecret.passwordKey | quote }} } }
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+          livenessProbe:
+            httpGet: { path: /api/health, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet: { path: /api/ready, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          {{- with .Values.resources }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.containerSecurityContext }}
+          securityContext: {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: {{ include "pqc-atlas.claim" . }} }
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

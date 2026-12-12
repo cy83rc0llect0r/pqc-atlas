@@ -1,0 +1,14 @@
+PQC Atlas hub installed as {{ include "pqc-atlas.fullname" . }}.
+
+Check it:   kubectl rollout status deploy/{{ include "pqc-atlas.fullname" . }}
+Try it:     kubectl port-forward svc/{{ include "pqc-atlas.fullname" . }} 8765:{{ .Values.service.port }}
+            (then open http://127.0.0.1:8765; set hub.cookieSecure=false for that test only)
+{{- if not .Values.adminSecret.name }}
+
+No admin Secret was given: read the one-time setup link from the log:
+  kubectl logs deploy/{{ include "pqc-atlas.fullname" . }} | grep -i setup
+{{- end }}
+{{- if not .Values.ingress.enabled }}
+
+Ingress is disabled: expose the Service "{{ include "pqc-atlas.fullname" . }}" with TLS yourself, with long read timeouts.
+{{- end }}

@@ -29,7 +29,25 @@ CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, user_id TEXT NOT NULL,
                                      last_seen TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT NOT NULL,
                                   tok_hash TEXT NOT NULL UNIQUE, created TEXT NOT NULL, last_used TEXT);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, actor TEXT NOT NULL,
+                                  action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '',
+                                  detail TEXT NOT NULL DEFAULT '');
 """
+
+MAX_FAILS = 5                     # wrong passwords per (username, address) inside the window ...
+FAIL_WINDOW = 300                 # ... seconds; beyond that the caller is told to wait (HTTP 429)
+LOCK_SECONDS = 300
+
+
+class LoginLocked(Exception):
+    """Too many wrong passwords: carries the seconds to wait."""
+    def __init__(self, wait: int):
+        super().__init__(f"too many failed logins; try again in {wait} s")
+        self.wait = wait
+
+
+class LastAdmin(ValueError):
+    """The change would leave the hub without an active administrator."""
 
 
 def _now() -> str:
@@ -62,6 +80,11 @@ class Accounts:
         with self._lock:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(users)")}
+            if "disabled" not in cols:                       # idempotent migration: accounts created by older versions stay active
+                self.db.execute("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
+            self.db.commit()
+        self._fails: dict[tuple, list] = {}                  # (username, ip) -> [timestamps]; in-memory by design (restart clears)
 
     def close(self):
         with self._lock:
@@ -91,22 +114,41 @@ class Accounts:
 
     def get_user(self, uid: str) -> dict | None:
         with self._lock:
-            r = self.db.execute("SELECT id, username, is_admin, created FROM users WHERE id=?", (uid,)).fetchone()
+            r = self.db.execute("SELECT id, username, is_admin, disabled, created FROM users WHERE id=?", (uid,)).fetchone()
             return dict(r) if r else None
 
     def user_by_name(self, username: str) -> dict | None:
         with self._lock:
-            r = self.db.execute("SELECT id, username, is_admin, created FROM users WHERE username=?", ((username or "").strip().lower(),)).fetchone()
+            r = self.db.execute("SELECT id, username, is_admin, disabled, created FROM users WHERE username=?", ((username or "").strip().lower(),)).fetchone()
             return dict(r) if r else None
 
-    def verify_login(self, username: str, password: str) -> dict | None:
-        """-> the user dict on success; None on any failure (the delay makes guessing expensive either way)."""
+    def _check_lock(self, key: tuple) -> None:
+        now = time.time()
         with self._lock:
-            r = self.db.execute("SELECT id, pw_hash FROM users WHERE username=?", ((username or "").strip().lower(),)).fetchone()
-        ok = bool(r) and verify_password(r["pw_hash"], password or "")
+            hits = [t for t in self._fails.get(key, []) if now - t < FAIL_WINDOW]
+            self._fails[key] = hits
+            if len(hits) >= MAX_FAILS:
+                wait = int(LOCK_SECONDS - (now - hits[-1]))
+                if wait > 0:
+                    raise LoginLocked(wait)
+
+    def verify_login(self, username: str, password: str, ip: str = "") -> dict | None:
+        """-> the user dict on success; None on any failure (the delay makes guessing expensive either way).
+        Raises LoginLocked after MAX_FAILS wrong passwords for the same (username, address) in FAIL_WINDOW.
+        A disabled account never logs in (and is indistinguishable from a wrong password)."""
+        uname = (username or "").strip().lower()
+        key = (uname, ip)
+        self._check_lock(key)
+        with self._lock:
+            r = self.db.execute("SELECT id, pw_hash, disabled FROM users WHERE username=?", (uname,)).fetchone()
+        ok = bool(r) and verify_password(r["pw_hash"], password or "") and not r["disabled"]
         if not ok:
+            with self._lock:
+                self._fails.setdefault(key, []).append(time.time())
             time.sleep(BAD_LOGIN_DELAY)
             return None
+        with self._lock:
+            self._fails.pop(key, None)
         return self.get_user(r["id"])
 
     # -- sessions ------------------------------------------------------------------------------------------
@@ -129,9 +171,14 @@ class Accounts:
                     self.db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
                     self.db.commit()
                 return None
+            u = self.get_user(r["user_id"])
+            if not u or u["disabled"]:                      # a disabled (or deleted) user's sessions stop working at once
+                self.db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
+                self.db.commit()
+                return None
             self.db.execute("UPDATE sessions SET last_seen=?, expires=? WHERE sid=?", (_now(), time.time() + SESSION_TTL, sid))
             self.db.commit()
-            return self.get_user(r["user_id"])
+            return u
 
     def close_session(self, sid: str):
         with self._lock:
@@ -158,9 +205,12 @@ class Accounts:
                                 (hashlib.sha256(secret.encode()).hexdigest(),)).fetchone()
             if not r:
                 return None
+            u = self.get_user(r["user_id"])
+            if not u or u["disabled"]:
+                return None
             self.db.execute("UPDATE tokens SET last_used=? WHERE id=?", (_now(), r["id"]))
             self.db.commit()
-            return self.get_user(r["user_id"])
+            return u
 
     def list_tokens(self, uid: str) -> list[dict]:
         with self._lock:
@@ -172,3 +222,71 @@ class Accounts:
             cur = self.db.execute("DELETE FROM tokens WHERE id=? AND user_id=?", (tid, uid))
             self.db.commit()
             return cur.rowcount > 0
+
+
+    # -- administration ---------------------------------------------------------------------------------------
+    def list_users(self) -> list[dict]:
+        with self._lock:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT id, username, is_admin, disabled, created FROM users ORDER BY username")]
+            for r in rows:
+                last = self.db.execute("SELECT MAX(last_seen) AS t FROM sessions WHERE user_id=?", (r["id"],)).fetchone()
+                r["last_seen"] = last["t"] if last else None
+                r["tokens"] = self.db.execute("SELECT COUNT(*) AS n FROM tokens WHERE user_id=?", (r["id"],)).fetchone()["n"]
+            return rows
+
+    def _active_admins(self, excluding: str = "") -> int:
+        return self.db.execute("SELECT COUNT(*) AS n FROM users WHERE is_admin=1 AND disabled=0 AND id<>?", (excluding,)).fetchone()["n"]
+
+    def update_user(self, uid: str, *, is_admin: bool | None = None, disabled: bool | None = None) -> dict:
+        """Change a user's role / enabled flag. The hub can never be left without an active administrator."""
+        with self._lock:
+            u = self.get_user(uid)
+            if not u:
+                raise KeyError("unknown user")
+            new_admin = bool(u["is_admin"]) if is_admin is None else bool(is_admin)
+            new_disabled = bool(u["disabled"]) if disabled is None else bool(disabled)
+            if (not new_admin or new_disabled) and u["is_admin"] and not u["disabled"] and self._active_admins(uid) == 0:
+                raise LastAdmin("this is the last active administrator: promote another user first")
+            self.db.execute("UPDATE users SET is_admin=?, disabled=? WHERE id=?", (1 if new_admin else 0, 1 if new_disabled else 0, uid))
+            if new_disabled:
+                self.db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+            self.db.commit()
+            return self.get_user(uid)
+
+    def set_password(self, uid: str, new_password: str, keep_session: str = "") -> None:
+        """Replace a password (admin reset or the user's own change). Every OTHER session of that user is revoked."""
+        if len(new_password or "") < 8:
+            raise ValueError("password must be at least 8 characters")
+        with self._lock:
+            if not self.get_user(uid):
+                raise KeyError("unknown user")
+            self.db.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_password(new_password), uid))
+            self.db.execute("DELETE FROM sessions WHERE user_id=? AND sid<>?", (uid, keep_session))
+            self.db.commit()
+
+    def change_own_password(self, uid: str, old: str, new: str, keep_session: str = "") -> None:
+        with self._lock:
+            r = self.db.execute("SELECT pw_hash FROM users WHERE id=?", (uid,)).fetchone()
+        if not r or not verify_password(r["pw_hash"], old or ""):
+            time.sleep(BAD_LOGIN_DELAY)
+            raise ValueError("the current password is wrong")
+        self.set_password(uid, new, keep_session)
+
+    def list_sessions(self, uid: str) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self.db.execute(
+                "SELECT substr(sid, 1, 12) AS ref, created, last_seen FROM sessions WHERE user_id=? ORDER BY last_seen DESC", (uid,))]
+
+    # -- audit trail -------------------------------------------------------------------------------------------
+    def audit(self, actor: str, action: str, target: str = "", ip: str = "", detail: str = "") -> None:
+        """Append one row. Never pass a password, token or hash here."""
+        with self._lock:
+            self.db.execute("INSERT INTO audit(ts, actor, action, target, ip, detail) VALUES(?,?,?,?,?,?)",
+                            (_now(), actor[:80], action[:60], target[:120], ip[:64], detail[:300]))
+            self.db.commit()
+
+    def list_audit(self, limit: int = 200) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self.db.execute(
+                "SELECT ts, actor, action, target, ip, detail FROM audit ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 1000)),))]

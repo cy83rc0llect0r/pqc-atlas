@@ -40,7 +40,7 @@ KNOWN = {
 UNKNOWN = {
     0x0041: "TLS_RSA_WITH_CAMELLIA_128_CBC_SHA",  # static RSA, SHA-1 MAC, not in KB
     0x0084: "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA",  # static RSA, SHA-1 MAC, not in KB
-    0x0034: "TLS_RSA_WITH_AES_128_CBC_SHA256",    # static RSA, not in KB (alias of 0x003C)
+    0x00BA: "TLS_RSA_WITH_CAMELLIA_128_GCM_SHA256",  # static RSA, not in KB
 }
 
 

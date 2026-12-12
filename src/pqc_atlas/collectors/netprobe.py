@@ -300,7 +300,7 @@ def verify_trust_path(ctx: Ctx, host, port, proto, sni) -> dict:
     trust, not name matching. On Python >= 3.13 get_verified_chain() confirms WHICH certs were on the
     validated path (per-certificate fingerprints); on 3.11/3.12 only chain-level success/failure is
     available and per-cert confirmation is not claimed."""
-    out: dict = {"verified": False, "error": "", "source": "", "verified_fingerprints": []}
+    out: dict = {"verified": False, "error": "", "source": "", "verified_fingerprints": [], "cert_verify_failed": False}
     bundle = getattr(ctx.scope, "ca_bundle", "") or ""
     try:
         sc = ssl.create_default_context()
@@ -323,6 +323,13 @@ def verify_trust_path(ctx: Ctx, host, port, proto, sni) -> dict:
                     pass          # Python < 3.13: chain-level confirmation only
             finally:
                 ss.close()
+        except ssl.SSLCertVerificationError as e:
+            # a CERTIFICATE-VERIFICATION failure (expired, not yet valid, unknown issuer, incomplete
+            # chain): the chain is untrusted. A handshake that failed for other reasons (no shared
+            # cipher/protocol) says nothing about trust and must NOT claim untrust.
+            s.close()
+            out["cert_verify_failed"] = True
+            raise
         except (ssl.SSLError, OSError, socket.timeout):
             s.close()
             raise
@@ -344,6 +351,32 @@ def _chain_trust_attrs(ver: dict | None, der: bytes) -> dict:
                                    + ("" if fps else " (chain-level; per-certificate path confirmation requires Python 3.13+)")}
         return {"trust_status": "presented_unverified"}
     return {"trust_status": "not_trusted", "verify_error": ver.get("error", "")}
+
+
+def _leaf_explains_verify_failure(leaf) -> str:
+    """Structured root-cause check: does the LEAF certificate itself explain why chain verification
+    failed? Returns "" when nothing about the leaf explains it (the failure is then a genuinely
+    untrusted/incomplete chain - its own finding). One root cause must give ONE finding: when this
+    returns a cause, that cause's finding carries the verify_error as evidence instead."""
+    from datetime import datetime, timezone
+    from . import x509 as _x509
+    if leaf is None:
+        return ""
+    nb, na = _x509.validity_window(leaf)
+    now = datetime.now(timezone.utc)
+    if na and na < now:
+        return "expired"
+    if nb and nb > now:
+        return "not_yet_valid"
+    if leaf.self_signed and not leaf.is_ca:
+        return "self_signed_placeholder"
+    bits = leaf.key_params.get("key_bits")
+    if (leaf.key_algorithm == "RSA" and isinstance(bits, int) and bits < 2048) or \
+            (leaf.key_algorithm in ("EC-KEYTYPE", "ECDSA", "ECDH") and isinstance(bits, int) and bits < 224):
+        return "weak_key"
+    if leaf.sig_params.get("hash") in ("SHA-1", "MD5", "MD2", "MD4"):
+        return "weak_signature_hash"
+    return ""
 
 
 def _group_algo(name: str) -> str:
@@ -453,8 +486,46 @@ def probe_tls(ctx: Ctx, ep, host: str, port: int, proto: str, snis: list[str] | 
     return R
 
 
+def _leaf_identity(leaf, sni: str) -> str:
+    """The leaf certificate's IDENTITY status: "" (healthy) | expired | not_yet_valid |
+    placeholder | mismatch. Used to keep a broken-identity certificate's OTHER findings
+    (quantum-signature planning) from becoming separate report cards."""
+    from datetime import datetime, timezone
+    from . import x509 as _x509
+    if leaf is None:
+        return ""
+    nb, na = _x509.validity_window(leaf)
+    now = datetime.now(timezone.utc)
+    if na and na < now:
+        return "expired"
+    if nb and nb > now:
+        return "not_yet_valid"
+    if leaf.self_signed and not leaf.is_ca:
+        return "placeholder"
+    if sni and not leaf.is_ca and not cert_covers(leaf, sni):
+        return "mismatch"
+    return ""
+
+
 def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
     M = "net.tls_handshake"
+    # the LEAF certificate, parsed once: its identity status and key tie the handshake-signature
+    # observations to the certificate's own findings (one root cause = one finding)
+    leaf = None
+    if R.get("certs"):
+        from . import x509 as _x509
+        try:
+            leaf = _x509.parse_certificate(R["certs"][0])
+        except _x509.DERError:
+            leaf = None
+    leaf_identity = _leaf_identity(leaf, R.get("sni_used") or "")
+    # structured input for the 'no hybrid key exchange on an external endpoint' rule: did this
+    # endpoint show ANY post-quantum/hybrid group (negotiated or supported)?
+    hybrid_seen = any((kb.get(_group_algo(D.TLS_GROUPS.get(g, ""))) or {}).get("pqc") for g in R.get("groups_supported", []))
+    neg = R.get("negotiated")
+    if neg and neg.get("group") is not None:
+        _g_algo = _group_algo(D.TLS_GROUPS.get(neg["group"], ""))
+        hybrid_seen = hybrid_seen or bool((kb.get(_g_algo) or {}).get("pqc"))
     # protocol versions
     sup = [v for v, ok in R["versions"].items() if ok]
     for v in sup:
@@ -463,7 +534,6 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
                              detail={"all_versions": {k: R['versions'][k] for k in R['versions']}, "supported_groups_tls13": [D.TLS_GROUPS.get(g, hex(g)) for g in R["groups_supported"]]},
                              attrs={"protocol_version": v, "protocol": "tls"},
                              limitations=["'accepts' means the server completed a ServerHello for this version offer; clients may never use it"]))
-    neg = R.get("negotiated")
     if neg:
         gname = D.TLS_GROUPS.get(neg["group"], f"0x{neg['group']:04x}") if neg["group"] is not None else None
         if gname:
@@ -475,7 +545,8 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
                                  detail={"client_offer": "X25519MLKEM768 + x25519 key shares; groups x25519, secp256r1, secp384r1",
                                          "server_hello_key_share_len": neg.get("key_share_len"), "hello_retry_request": neg.get("hrr")},
                                  attrs={"protocol": "tls", "passive_collection_possible": True,
-                                        "stack_pqc_capable": None},
+                                        "stack_pqc_capable": None,
+                                        "endpoint_hybrid_observed": hybrid_seen},
                                  limitations=["selection reflects this ClientHello; clients with different offers may negotiate differently",
                                               "handshake not completed (no decapsulation key); selection observed at ServerHello"]))
         else:
@@ -541,36 +612,73 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
             gname = ske["group_name"]
             ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=_group_algo(gname) if _group_algo(gname) != kb.UNKNOWN else gname,
                                  method=M, evidence_kind="confirmed_observed", location=loc, usage_state="observed_in_use", api="tls12.negotiated_group",
-                                 params={"group": gname}, title=f"TLS 1.2 ECDHE curve selected: {gname}", attrs={"protocol": "tls", "passive_collection_possible": True}))
+                                 params={"group": gname}, title=f"TLS 1.2 ECDHE curve selected: {gname}",
+                                 attrs={"protocol": "tls", "passive_collection_possible": True,
+                                        "endpoint_hybrid_observed": hybrid_seen}))
         elif ske.get("kind") == "DHE":
             ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm="DH", method=M, evidence_kind="confirmed_observed", location=loc,
                                  usage_state="observed_in_use", api="tls12.negotiated_dh", params={"key_bits": ske.get("dh_bits")},
-                                 title=f"TLS 1.2 finite-field DHE group {ske.get('dh_bits')} bits", attrs={"protocol": "tls", "passive_collection_possible": True}))
+                                 title=f"TLS 1.2 finite-field DHE group {ske.get('dh_bits')} bits",
+                                 attrs={"protocol": "tls", "passive_collection_possible": True,
+                                        "endpoint_hybrid_observed": hybrid_seen}))
         if "sig_alg_name" in ske:
             algo, params = _sigscheme(ske["sig_alg_name"])
+            # the handshake signature IS the certificate key in use: it routes to the certificate's
+            # own signature planning item (or the weak-key finding), never a separate finding
+            hs_attrs = {"protocol": "tls", "handshake_signature": True,
+                        "handshake_scheme": f"TLS 1.2 ServerKeyExchange signed with {ske['sig_alg_name']}"}
+            if leaf is not None:
+                hs_attrs.update(serial=leaf.serial[:16], subject=leaf.subject, cert_identity=leaf_identity)
             ctx.emit(Observation(asset_id=ep.id, category="signature", algorithm=algo, method=M, evidence_kind="confirmed_observed", location=loc,
                                  usage_state="observed_in_use", role="signature", params=params, api="tls12.handshake_signature",
-                                 title=f"TLS 1.2 ServerKeyExchange signature scheme {ske['sig_alg_name']}", detail={"scheme": ske["sig_alg_name"]}))
+                                 title=f"TLS 1.2 handshake signature: {ske['sig_alg_name']} (classical)",
+                                 detail={"scheme": ske["sig_alg_name"]}, attrs=hs_attrs))
     # certificate chain
     chain = R.get("certs") or []
     ver = R.get("trust_verify")
+    # (the LEAF was parsed once at the top of the function: its structured properties decide the
+    # root cause of a verification failure, a hostname mismatch, and where the handshake-signature
+    # observations belong - one root cause must give ONE finding)
+    explained = _leaf_explains_verify_failure(leaf) if leaf is not None else ""
+    # a presented chain that FAILED certificate verification is its own finding (unknown issuer /
+    # incomplete chain): every verifying client rejects the handshake. Only a CERTIFICATE-verification
+    # failure counts - a handshake that failed for other reasons (no shared cipher/protocol) says
+    # nothing about trust - and when the LEAF itself explains the failure (expired, not yet valid,
+    # self-signed placeholder, weak key, SHA-1/MD5 signature) that root cause's finding carries the
+    # verify_error as evidence instead; no second "untrusted chain" finding is added.
+    if chain and ver and not ver.get("verified") and ver.get("cert_verify_failed") and not explained:
+        ctx.emit(Observation(asset_id=ep.id, category="config", algorithm="CERT-UNTRUSTED-CHAIN", method=M, evidence_kind="confirmed_observed",
+                             location=loc, usage_state="observed_in_use", api="tls.chain_untrusted",
+                             title="Presented certificate chain does not validate against the trust store",
+                             detail={"verify_error": ver.get("error", ""), "trust_source": ver.get("source", ""),
+                                     "sni": R.get("sni_used"), "chain_length": len(chain)},
+                             attrs={"protocol": "tls", "verify_error": ver.get("error", ""),
+                                    "trust_source": ver.get("source", ""), "sni": R.get("sni_used")},
+                             limitations=["chain validation performed read-only against the " + (ver.get("source") or "platform")
+                                          + " trust store; hostname matching was not part of this check"]))
     # C9: does the presented LEAF certificate cover the scanned hostname? (only when a name was sent
     # as SNI - an IP scan claims no name, so there is nothing to mismatch). Read-only name match.
+    # A self-signed non-CA (default/placeholder) certificate ABSORBS the mismatch: the placeholder
+    # finding is the root cause - a name-mismatch finding on top of it would be the same defect twice.
     leaf_mismatch = None
     _sni_used = R.get("sni_used")
-    if chain and _sni_used:
-        from . import x509 as _x509
-        try:
-            leaf = _x509.parse_certificate(chain[0])
-            if not leaf.is_ca and not cert_covers(leaf, _sni_used):
-                leaf_mismatch = leaf
-        except _x509.DERError:
-            pass
+    if leaf is not None and _sni_used and not leaf.is_ca and not cert_covers(leaf, _sni_used) \
+            and not (leaf.self_signed and not leaf.is_ca):
+        leaf_mismatch = leaf
     for i, der in enumerate(chain[:10]):
         extra = {"chain_position": i, "chain_source": R.get("cert_source"), "trust_tags": [] if i == 0 else [],
                  **_chain_trust_attrs(ver, der)}
+        if i == 0 and leaf_identity:
+            # the leaf's identity status: keeps a broken-identity certificate's other findings
+            # (quantum-signature planning) from becoming separate report cards
+            extra["cert_identity"] = leaf_identity
         if i == 0 and leaf_mismatch is not None:
             extra["covers_hostname"] = False
+        if i == 0 and leaf is not None and _sni_used and not leaf.is_ca and leaf.self_signed \
+                and not cert_covers(leaf, _sni_used):
+            # the placeholder finding absorbs the hostname mismatch: record it there as evidence
+            extra["covers_hostname"] = False
+            extra["scanned_hostname"] = _sni_used
         cert_observations(ctx, ep, der, f"{loc}#cert{i}", M, kind="confirmed_observed", usage="observed_in_use",
                           extra_attrs=extra,
                           limitations=["certificate as presented by the server; trust-path validation not performed" if not (ver or {}).get("verified")
@@ -593,18 +701,18 @@ def tls_observations(ctx: Ctx, ep, R: dict, loc: str):
                                            **_chain_trust_attrs(sver, der)},
                               limitations=[f"certificate as presented for hostname {sc['sni']} (sent as SNI); trust-path validation not performed" if not (sver or {}).get("verified")
                                            else f"trust path for hostname {sc['sni']} validated against the " + (sver.get("source") or "platform") + " trust store"])
-    # TLS1.3 handshake signature is encrypted -> inferred from leaf key
-    if chain and R["versions"].get("TLSv1.3"):
-        from . import x509
-        try:
-            leaf = x509.parse_certificate(chain[0])
-            inferred = {"RSA": "RSA", "EC-KEYTYPE": "ECDSA", "Ed25519": "Ed25519", "Ed448": "Ed448"}.get(leaf.key_algorithm, leaf.key_algorithm)
-            ctx.emit(Observation(asset_id=ep.id, category="signature", algorithm=inferred, method=M, evidence_kind="inferred", location=loc,
-                                 usage_state="configured", role="signature", params={k: v for k, v in leaf.key_params.items() if k in ("key_bits", "curve")},
-                                 api="tls13.handshake_signature", title=f"TLS 1.3 CertificateVerify signature (inferred from leaf key {leaf.key_algorithm})",
-                                 limitations=["TLS 1.3 CertificateVerify is encrypted; scheme inferred from leaf certificate key type, not observed"]))
-        except Exception:  # noqa: BLE001
-            pass
+    # TLS1.3 handshake signature is encrypted -> inferred from leaf key. The CertificateVerify
+    # signature IS the certificate key in use: it routes to the certificate's own signature
+    # planning item (or the weak-key finding), never a separate finding.
+    if leaf is not None and R["versions"].get("TLSv1.3"):
+        inferred = {"RSA": "RSA", "EC-KEYTYPE": "ECDSA", "Ed25519": "Ed25519", "Ed448": "Ed448"}.get(leaf.key_algorithm, leaf.key_algorithm)
+        ctx.emit(Observation(asset_id=ep.id, category="signature", algorithm=inferred, method=M, evidence_kind="inferred", location=loc,
+                             usage_state="configured", role="signature", params={k: v for k, v in leaf.key_params.items() if k in ("key_bits", "curve")},
+                             api="tls13.handshake_signature", title=f"TLS 1.3 CertificateVerify signature (inferred from leaf key {leaf.key_algorithm})",
+                             attrs={"protocol": "tls", "handshake_signature": True,
+                                    "handshake_scheme": "TLS 1.3 CertificateVerify signed with the certificate key",
+                                    "serial": leaf.serial[:16], "subject": leaf.subject, "cert_identity": leaf_identity},
+                             limitations=["TLS 1.3 CertificateVerify is encrypted; scheme inferred from leaf certificate key type, not observed"]))
 
 
 def _sigscheme(name: str) -> tuple[str, dict]:
@@ -627,12 +735,29 @@ def _sigscheme(name: str) -> tuple[str, dict]:
 def _collect_suite_fam(fams: dict, suite: str | None, negotiated: bool = False):
     """Bucket a cipher suite into its severity-identical family: same bulk cipher, key size, mode and MAC means the
     same priority and the same risk dimensions, so nothing weak can hide inside a group. Members differing in any
-    of those (AES-128 vs AES-256, CBC with SHA-1 MAC vs SHA-256 MAC) land in separate families."""
+    of those (AES-128 vs AES-256, CBC with SHA-1 MAC vs SHA-256 MAC) land in separate families.
+    NULL (no encryption), anonymous (no authentication) and EXPORT-grade suites land in their own
+    'weaksuite' family: acceptance of any of them is reported as such."""
     if not suite:
         return
     d = kb.decompose_cipher_suite(suite)
     enc, bits = d.get("enc"), (d.get("enc_params") or {}).get("key_bits")
-    if enc:
+    weak = ("null" if enc == "NULL-CIPHER" else
+            "anon" if d.get("kex") == "DH_anon" else
+            "export" if d.get("export") else None)
+    if weak:
+        fam = fams.setdefault(("weaksuite", weak), {"suites": [], "negotiated": False, "d": d})
+        fam["suites"].append(suite)
+        fam["negotiated"] = fam["negotiated"] or negotiated
+    if (d.get("enc_params") or {}).get("mode") == "CBC" and not weak:
+        # ALL CBC suites are ONE fact ("CBC-mode cipher suites accepted"): one finding listing
+        # the suites as evidence, never one finding per key size
+        fam = fams.setdefault(("cbc",), {"suites": [], "negotiated": False, "d": d})
+        fam["suites"].append(suite)
+        fam["negotiated"] = fam["negotiated"] or negotiated
+    elif enc and weak not in ("null", "export"):
+        # NULL/EXPORT suites are reported ONCE, by their weaksuite family above: emitting the
+        # generic bulk-cipher family as well would duplicate the same fact
         key = ("cipher", enc, bits, (d.get("enc_params") or {}).get("mode"))
         fam = fams.setdefault(key, {"suites": [], "negotiated": False, "d": d})
         fam["suites"].append(suite)
@@ -654,17 +779,47 @@ def _emit_suite_families(ctx, ep, fams: dict, loc, method):
         suites = sorted(set(fam["suites"]))
         usage = "observed_in_use" if fam["negotiated"] else "configured"
         kind = key[0]
-        if kind == "cipher":
+        if kind == "weaksuite":
+            weak = key[1]
+            algo = {"null": "NULL-CIPHER", "anon": "DH", "export": fam["d"].get("enc") or "DES"}[weak]
+            text = {"null": "NULL cipher suite accepted: the connection has NO confidentiality (no encryption)",
+                    "anon": "anonymous DH suite accepted: the handshake has NO authentication (trivially man-in-the-middled)",
+                    "export": "EXPORT-grade suite accepted: deliberately weakened, 40-bit-class cryptography"}[weak]
+            ctx.emit(Observation(asset_id=ep.id, category="symmetric" if weak != "anon" else "key_establishment",
+                                 algorithm=algo, method=method, evidence_kind="confirmed_observed", location=loc,
+                                 usage_state=usage, role="" if weak != "anon" else "key_establishment",
+                                 api=f"tls.suites.weak.{weak}",
+                                 title=f"Server accepts {weak.upper()} cipher suite(s): {', '.join(suites)}",
+                                 detail={"suites": suites, "weak_suite_class": weak},
+                                 attrs={"protocol": "tls", "weak_suite_class": weak,
+                                        "classical_flags": [("critical", text)]}))
+        elif kind == "cbc":
+            # ONE finding for every CBC suite (any cipher, any key size): the suites are evidence
+            enc = fam["d"].get("enc") or "AES"
+            ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=enc,
+                                 method=method, evidence_kind="confirmed_observed", location=loc,
+                                 usage_state=usage, api="tls.suites.cbc",
+                                 params={"mode": "CBC", "integrity": True},
+                                 title=f"CBC-mode cipher suites accepted: {enc} ({len(suites)} suite(s): {', '.join(suites)})",
+                                 detail={"suites": suites},
+                                 attrs={"protocol": "tls", "classical_flags": [
+                                     ("low", "MAC-then-encrypt CBC is vulnerable to padding-oracle class attacks; prefer AEAD suites")]}))
+        elif kind == "cipher":
             _, enc, bits, mode = key
-            label = "-".join(str(x) for x in (enc, bits, mode) if x is not None)
             api = "tls.suites.cipher." + ".".join(str(x) for x in (enc, bits, mode) if x is not None)
             params = {k: v for k, v in (("key_bits", bits), ("mode", mode)) if v is not None}
-            if mode == "CBC":
-                params["integrity"] = True  # TLS MAC-then-encrypt; not 'unauthenticated'
-            title = f"Cipher suites {label}: bulk cipher {enc} ({len(suites)} suite(s): {', '.join(suites)})"
+            # human titles: say what was observed, not the internal family decomposition
+            if mode in ("GCM", "CCM"):
+                title = f"AEAD cipher suites accepted: {enc} {bits}-bit {mode} ({len(suites)} suite(s): {', '.join(suites)})"
+            elif enc == "ChaCha20-Poly1305":
+                title = f"ChaCha20-Poly1305 cipher suites accepted ({len(suites)} suite(s): {', '.join(suites)})"
+            else:
+                label = "-".join(str(x) for x in (enc, bits, mode) if x is not None)
+                title = f"Cipher suites {label}: bulk cipher {enc} ({len(suites)} suite(s): {', '.join(suites)})"
             ctx.emit(Observation(asset_id=ep.id, category="symmetric", algorithm=enc, method=method, evidence_kind="confirmed_observed", location=loc,
                                  usage_state=usage, api=api, params=params, title=title,
-                                 detail={"suites": suites, "kex": fam["d"]["kex"], "mac": fam["d"]["mac"]}, attrs={"protocol": "tls"}))
+                                 detail={"suites": suites, "kex": fam["d"]["kex"], "mac": fam["d"]["mac"]},
+                                 attrs={"protocol": "tls"}))
         elif kind == "rsakex":
             ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm="RSA", method=method, evidence_kind="confirmed_observed", location=loc,
                                  usage_state=usage, role="key_establishment", api="tls.suites.rsa_kex",
@@ -679,7 +834,7 @@ def _emit_suite_families(ctx, ep, fams: dict, loc, method):
             ctx.emit(Observation(asset_id=ep.id, category="hash", algorithm=mac, method=method, evidence_kind="confirmed_observed", location=loc,
                                  usage_state=usage, api=f"tls.suites.mac.{mac}", title=f"Record MAC uses HMAC-{mac} ({len(suites)} suite(s): {', '.join(suites)})",
                                  detail={"suites": suites},
-                                 attrs={"protocol": "tls", "classical_flags": [(sev, text)]}))
+                                 attrs={"protocol": "tls", "hmac": True, "classical_flags": [(sev, text)]}))
 
 
 # ---------------- SSH ------------------------------------------------------------------------
@@ -863,10 +1018,13 @@ def ssh_observations(ctx: Ctx, ep, R: dict, loc: str):
                              "passive_collection_possible": True}, limitations=lim, detail={"algorithm_name": name}, **common))
     if first_supported:
         algo, params, flags = ssh_algo(first_supported, "kex")
+        ssh_hybrid = bool((kb.get(algo) or {}).get("pqc")) or any(
+            (kb.get(ssh_algo(n, "kex")[0]) or {}).get("pqc") for n in k["kex"] if not n.startswith(("ext-info", "kex-strict")))
         ctx.emit(Observation(asset_id=ep.id, category="key_establishment", algorithm=algo, api="ssh.reference_negotiated_kex", params=params,
                              title=f"SSH key exchange a modern OpenSSH client would negotiate: {first_supported}", method=M, evidence_kind="inferred",
                              location=loc, usage_state="configured", detail={"reference_client_order": SSH_REFERENCE_CLIENT_KEX[:5]},
-                             attrs={"protocol": "ssh", "classical_flags": flags, "stack_pqc_capable": stack_cap, "passive_collection_possible": True},
+                             attrs={"protocol": "ssh", "classical_flags": flags, "stack_pqc_capable": stack_cap, "passive_collection_possible": True,
+                                    "endpoint_hybrid_observed": ssh_hybrid},
                              limitations=["computed from the server's KEXINIT and a reference client preference list; not an observed negotiation"]))
     for name in k["host_key"]:
         algo, params, flags = ssh_algo(name, "host_key")

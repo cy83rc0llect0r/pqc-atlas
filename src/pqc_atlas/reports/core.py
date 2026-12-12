@@ -24,7 +24,7 @@ READINESS_CLASSES = {
     "classical": "Classical public-key cryptography in use; no PQC support or use found",
     "not_ready": "Concrete blockers exist (legacy/broken protocols, vendor- or code-change-blocked, stack lacks a PQC offering, or PQC explicitly disabled)",
     "cannot_be_assessed": "Asset could not be assessed (inaccessible / not assessed / failed / excluded / unknown); NO conclusion is drawn",
-    "incomplete_evidence": "Assessment was partial, only ambiguous/unknown algorithms were found, or the handshake probably reached a default vhost or another operator's server (default or hostname-mismatched certificate), so PQC observations may not describe the intended service; no conclusion about PQC readiness",
+    "incomplete_evidence": "Assessment was partial, only ambiguous/unknown algorithms were found, or the handshake probably reached a default vhost or another operator's server (default or wrong-name certificate), so PQC observations may not describe the intended service; no conclusion about PQC readiness",
     "no_public_key_crypto_observed": "No public-key cryptography was observed; not evidence of quantum safety, not a ready state",
 }
 
@@ -112,6 +112,11 @@ def filter_rows(rows: list[dict], text: str | None = None, **flt) -> list[dict]:
 IDENTITY_FINDINGS = ("CERT-DEFAULT-FAKE", "CERT-HOSTNAME-MISMATCH")
 
 
+# Certificate-validity/chain hygiene findings: urgent CLASSICAL fixes, but they do not block
+# PQ key exchange (unlike a legacy protocol version), so they are not PQC-readiness blockers.
+CERT_HYGIENE_FINDINGS = ("CERT-EXPIRED", "CERT-NOT-YET-VALID", "CERT-EXPIRING-SOON", "CERT-UNTRUSTED-CHAIN")
+
+
 def _bucket(f) -> str | None:
     """Per-finding public-key bucket, or None if the finding has no bearing on PQC readiness (symmetric/hash/protocol hygiene)."""
     if f.algorithm in IDENTITY_FINDINGS:
@@ -130,7 +135,8 @@ def _bucket(f) -> str | None:
         if rd in ("classical_blocked_vendor", "classical_blocked_code_change", "classical_requires_stack_upgrade", "classical_fix_required"):
             return "not_ready" if rd != "classical_blocked_vendor" else "classical"
         return "classical"
-    if f.pqc_state == "protocol_version" and rd == "classical_fix_required" and f.algorithm not in ("TLS-VERIFY-DISABLED",):
+    if f.pqc_state == "protocol_version" and rd == "classical_fix_required" \
+            and f.algorithm not in ("TLS-VERIFY-DISABLED",) + CERT_HYGIENE_FINDINGS:
         return "not_ready"      # legacy TLS/SSH versions and plaintext paths cannot carry PQ key exchange; verification-disabled is hygiene only
     if f.pqc_state == "unknown" or f.algorithm == "UNKNOWN":
         return "unresolved"

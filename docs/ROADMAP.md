@@ -11,7 +11,7 @@ Ordered by how much each item reduces a *documented blind spot*, not by feature 
 | 5 | Live cloud collectors (AWS/GCP/Azure) incl. key-usage attribution from audit logs (CloudTrail etc.) | cloud_usage_attribution | Read-only roles; stays optional |
 | 6 | Cross-module call-graph analysis for Java/Go/JS | source_dataflow_depth | Needs language toolchains; keep optional |
 | 7 | Disassembly-assisted static-link detection | binary_analysis_depth | |
-| 8 | Coordinator/worker service, authN/Z (RBAC), central store (PostgreSQL) | scale/multi-team | Preserve file/SQLite mode for air-gap |
+| 8 | Central store (PostgreSQL) and coordinator/worker service for scale-out beyond one hub replica | scale | Multi-user accounts exist today (one sealed SQLite workspace per user); preserve file/SQLite mode for air-gap |
 | 9 | Push connectors (SIEM, CMDB, ticketing, vuln-management) | integration | Keep file exchange as baseline |
 | 10 | Policy-as-code (org-specific "required algorithms by data class") and exceptions workflow | governance | |
 | 11 | KB maintenance pipeline: signed KB updates, library PQ-capability matrix from vendor advisories | KB staleness | |

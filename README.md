@@ -8,7 +8,7 @@
 
 Find every place your estate uses cryptography, see what is **quantum-vulnerable**, and get an evidence-backed **migration roadmap** — without touching a single system.
 
-[![CI](https://github.com/cy83rc0llect0r/PQS-Atlas/actions/workflows/ci.yml/badge.svg)](https://github.com/cy83rc0llect0r/PQS-Atlas/actions/workflows/ci.yml)
+[![CI](https://github.com/cy83rc0llect0r/pqc-atlas/actions/workflows/ci.yml/badge.svg)](https://github.com/cy83rc0llect0r/pqc-atlas/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Made with Python](https://img.shields.io/badge/made%20with-Python-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -16,14 +16,14 @@ Find every place your estate uses cryptography, see what is **quantum-vulnerable
 [![Offline](https://img.shields.io/badge/works-offline-informational)](#-security-model)
 [![No LLM required](https://img.shields.io/badge/LLM-optional-lightgrey)](#-optional-plain-language-report)
 [![CBOM](https://img.shields.io/badge/export-CycloneDX%20CBOM%20%7C%20SARIF-orange)](#-exports)
-[![GitHub stars](https://img.shields.io/github/stars/cy83rc0llect0r/PQS-Atlas?style=social)](https://github.com/cy83rc0llect0r/PQS-Atlas/stargazers)
-[![GitHub forks](https://img.shields.io/github/forks/cy83rc0llect0r/PQS-Atlas?style=social)](https://github.com/cy83rc0llect0r/PQS-Atlas/forks)
-[![GitHub issues](https://img.shields.io/github/issues/cy83rc0llect0r/PQS-Atlas)](https://github.com/cy83rc0llect0r/PQS-Atlas/issues)
-[![GitHub pull requests](https://img.shields.io/github/issues-pr/cy83rc0llect0r/PQS-Atlas)](https://github.com/cy83rc0llect0r/PQS-Atlas/pulls)
+[![GitHub stars](https://img.shields.io/github/stars/cy83rc0llect0r/pqc-atlas?style=social)](https://github.com/cy83rc0llect0r/pqc-atlas/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/cy83rc0llect0r/pqc-atlas?style=social)](https://github.com/cy83rc0llect0r/pqc-atlas/forks)
+[![GitHub issues](https://img.shields.io/github/issues/cy83rc0llect0r/pqc-atlas)](https://github.com/cy83rc0llect0r/pqc-atlas/issues)
+[![GitHub pull requests](https://img.shields.io/github/issues-pr/cy83rc0llect0r/pqc-atlas)](https://github.com/cy83rc0llect0r/pqc-atlas/pulls)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
-[![Last commit](https://img.shields.io/github/last-commit/cy83rc0llect0r/PQS-Atlas)](https://github.com/cy83rc0llect0r/PQS-Atlas/commits/main)
+[![Last commit](https://img.shields.io/github/last-commit/cy83rc0llect0r/pqc-atlas)](https://github.com/cy83rc0llect0r/pqc-atlas/commits/main)
 
-**[Quick start](#-quick-start-2-minutes)** · **[Features](#-features)** · **[Documentation](#-documentation)** · **[Issues](https://github.com/cy83rc0llect0r/PQS-Atlas/issues)** · **[Contributing](CONTRIBUTING.md)** · **[Security policy](SECURITY.md)** · **[Changelog](CHANGELOG.md)**
+**[Quick start](#-quick-start-2-minutes)** · **[Features](#-features)** · **[Documentation](#-documentation)** · **[Issues](https://github.com/cy83rc0llect0r/pqc-atlas/issues)** · **[Contributing](CONTRIBUTING.md)** · **[Security policy](SECURITY.md)** · **[Changelog](CHANGELOG.md)**
 
 <img src="docs/img/overview.png" alt="PQC Atlas overview dashboard" width="900">
 
@@ -59,7 +59,7 @@ Most open-source PQC tools scan *source code*. PQC Atlas is built for the part t
 <table>
 <tr>
 <td width="50%"><img src="docs/img/assets.png" alt="Asset inventory"><br><sub><b>Asset inventory</b> — ports, coverage and findings per asset</sub></td>
-<td width="50%"><img src="docs/img/findings.png" alt="Findings grouped by asset"><br><sub><b>Findings</b> — grouped per asset, with evidence and uncertainty</sub></td>
+<td width="50%"><img src="docs/img/findings.png" alt="Findings grouped by root cause"><br><sub><b>Findings</b> — one card per root cause, with evidence, where to fix and how to verify</sub></td>
 </tr>
 <tr>
 <td><img src="docs/img/coverage.png" alt="Coverage view"><br><sub><b>Coverage</b> — what was checked, what was not, and how to close the gap</sub></td>
@@ -73,8 +73,8 @@ Requirements: **Python 3.11+** and **git**. Nothing else — SSH support (`param
 
 ```bash
 # 1. Get the code
-git clone https://github.com/cy83rc0llect0r/PQS-Atlas.git
-cd PQS-Atlas
+git clone https://github.com/cy83rc0llect0r/pqc-atlas.git
+cd pqc-atlas
 
 # 2. Create a virtual environment (recommended)
 python3 -m venv .venv
@@ -199,7 +199,10 @@ They are complementary: use a code scanner for your repositories and PQC Atlas f
 
 | Doc | Contents |
 |---|---|
-| [PLATFORM](docs/PLATFORM.md) | Web workspace, ports, SSH, LLM report |
+| [KUBERNETES](docs/KUBERNETES.md) | Run the multi-user hub on Kubernetes or OpenShift with the Helm chart |
+| [MCP](docs/MCP.md) | MCP server (HTTP with API key, stdio): assess one asset, fetch the report ZIP |
+| [TESTING_GUIDE](docs/TESTING_GUIDE.md) | Step-by-step browser walkthrough (single- and multi-user) |
+| [PLATFORM](docs/PLATFORM.md) | Web workspace, multi-user administration, ports, SSH, LLM report |
 | [CONNECTORS](docs/CONNECTORS.md) | Connector setup |
 | [ARCHITECTURE](docs/ARCHITECTURE.md) | Design and pipeline |
 | [DEPLOYMENT](docs/DEPLOYMENT.md) | Install, containers, integrations |
@@ -213,7 +216,7 @@ They are complementary: use a code scanner for your repositories and PQC Atlas f
 ## 🧪 Development
 
 ```bash
-git clone https://github.com/cy83rc0llect0r/PQS-Atlas.git && cd PQS-Atlas
+git clone https://github.com/cy83rc0llect0r/pqc-atlas.git && cd pqc-atlas
 python -m pip install -e ".[yaml,test]"
 python -m pytest
 ```
@@ -224,16 +227,12 @@ Issues and pull requests are welcome — new connectors, asset types, rule updat
 
 ## ⭐ Support the project
 
-* **Star this repo** — [cy83rc0llect0r/PQS-Atlas](https://github.com/cy83rc0llect0r/PQS-Atlas), it helps others find it.
-* **Report a bug** — [open a bug issue](https://github.com/cy83rc0llect0r/PQS-Atlas/issues/new?template=bug_report.yml) (never paste API keys or real exports; redact domains and IPs).
-* **Request a feature** — [open a feature request](https://github.com/cy83rc0llect0r/PQS-Atlas/issues/new?template=feature_request.yml).
-* **Request a connector** — [open a connector request](https://github.com/cy83rc0llect0r/PQS-Atlas/issues/new?template=connector_request.yml) with a link to the provider's API documentation.
+* **Star this repo** — [cy83rc0llect0r/pqc-atlas](https://github.com/cy83rc0llect0r/pqc-atlas), it helps others find it.
+* **Report a bug** — [open a bug issue](https://github.com/cy83rc0llect0r/pqc-atlas/issues/new?template=bug_report.yml) (never paste API keys or real exports; redact domains and IPs).
+* **Request a feature** — [open a feature request](https://github.com/cy83rc0llect0r/pqc-atlas/issues/new?template=feature_request.yml).
+* **Request a connector** — [open a connector request](https://github.com/cy83rc0llect0r/pqc-atlas/issues/new?template=connector_request.yml) with a link to the provider's API documentation.
 * **Found something that should be a finding?** Open an issue — the rules are in [CONTRIBUTING.md](CONTRIBUTING.md); for vulnerabilities, follow [SECURITY.md](SECURITY.md) instead.
 
 ## 📄 License
 
 [MIT](LICENSE)
-
----
-
-<sub>**Keywords:** post-quantum cryptography, PQC, quantum-safe, quantum readiness, cryptographic inventory, CBOM, cryptographic bill of materials, crypto-agility, harvest now decrypt later, ML-KEM, ML-DSA, SLH-DSA, FIPS 203, FIPS 204, FIPS 205, TLS scanner, SSH audit, Cloudflare, ArvanCloud, CDN TLS audit, certificate inventory, cryptographic discovery, PQC migration.</sub>

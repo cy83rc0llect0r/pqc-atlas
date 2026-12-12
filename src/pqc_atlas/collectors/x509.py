@@ -202,6 +202,17 @@ def parse_certificate(der: bytes) -> ParsedCert:
     return c
 
 
+def validity_window(c: "ParsedCert") -> tuple[datetime | None, datetime | None]:
+    """(not_before, not_after) as aware datetimes, or (None, None) when unparseable."""
+    out = []
+    for s in (c.not_before, c.not_after):
+        try:
+            out.append(datetime.fromisoformat(s.replace("Z", "+00:00")))
+        except (ValueError, AttributeError):
+            out.append(None)
+    return out[0], out[1]
+
+
 PEM_CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.S)
 
 

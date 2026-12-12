@@ -11,7 +11,7 @@
 
 ```bash
 pip install .                    # or: pip install -e .[yaml,test]
-pqc_atlas --version
+pqc-atlas --version
 python3 -m pytest               # 139 tests, ~20 s
 ```
 
@@ -42,7 +42,7 @@ Run one scanner per network zone with an `allowed_networks` for that zone only, 
 ## Containers and Kubernetes
 
 ```bash
-docker build -f deploy/Dockerfile -t registry.example.internal/pqc_atlas:1.0.0 .
+docker build -t registry.example.internal/pqc-atlas:1.0.0 .
 # live-K8s mode needs a pinned, verified kubectl:  --build-arg KUBECTL=build-ctx/kubectl
 kubectl apply -f deploy/kubernetes/rbac-readonly.yaml
 kubectl apply -f deploy/kubernetes/cronjob.yaml        # edit image + scope first

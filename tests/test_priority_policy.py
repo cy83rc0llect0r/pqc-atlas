@@ -112,9 +112,12 @@ def test_actionability_never_alters_the_tier():
         assert f.priority["tier"] == expect
 
 
-def test_leaf_certificate_actionability_is_unknown_no_ca_capability_claim():
+def test_leaf_certificate_actionability_is_yours_no_ca_capability_claim():
+    """The organisation's own leaf certificate is actionable by you (reissue/replace) - it never
+    lands under 'track the third party'. No claim is made about CA PQ-issuance capability."""
     f = build("RSA-2048", {"validity_years": 0.5, "not_after": "2027-06-01", "chain_source": "ssl-module", "trust_status": "confirmed_trusted"})
-    assert f.priority["actionability"] == "unknown"
+    assert f.priority["actionability"] == "yes_replace_or_reissue"
+    assert "issuing CA" not in " ".join(r["action"] for r in f.recommendations)
 
 
 def test_kex_actionability_config_change_when_stack_offers_hybrid():
@@ -127,9 +130,12 @@ def test_kex_actionability_config_change_when_stack_offers_hybrid():
 
 
 # ---------------------------------------------------------------- Rule C: HNDL and unknown retention
-def test_unknown_hndl_external_is_p3_with_needs_context_not_p2():
+def test_unknown_hndl_is_a_p4_observation_with_needs_context_never_p2():
+    """The negotiated classical curve itself is not a defect: with an UNKNOWN confidentiality
+    lifetime the key-establishment observation is P4 (informational, needs-context flag), never
+    a ranked finding and never P2 by exposure alone."""
     f = kex()
-    assert f.priority["tier"] == "P3"
+    assert f.priority["tier"] == "P4"
     assert f.priority.get("needs_context") is True
     assert "needs context" in f.priority["reasons"][0]
     assert any("retention" in r["action"].lower() for r in f.recommendations)
@@ -207,29 +213,33 @@ def test_inferred_quantum_evidence_is_partially_confirmed_capped_at_p3():
     assert any("capped at P3" in r for r in f.priority["reasons"])
 
 
-def test_confirmed_classical_critical_still_reaches_p0_external_p1_internal():
-    # RSA/SHA-1 certificate signature: classical CRITICAL (SHA-1 broken). The same finding's quantum side
-    # is 'inferred' (partially confirmed) - the QUANTUM track is capped at P3, but the classical track is
-    # NOT capped by weak quantum evidence: it still reaches P0/P1.
+def test_confirmed_classical_critical_reaches_p1_under_the_severity_rules():
+    # RSA/SHA-1 certificate signature: the sha1-md5-certificate-signature rule is P1 (the old
+    # P0-external-for-any-critical mapping is gone; P0 is reserved for the documented rules).
+    # The same finding's quantum side is 'inferred' (partially confirmed) - the QUANTUM track is
+    # capped at P3, but the rule hit is NOT capped by weak quantum evidence.
     ext = build("RSA-2048", {"validity_years": 15.0, "not_after": "2040-01-01"}, kind="inferred",
                 params={"hash": "SHA-1"})
-    assert ext.classical_risk.level == "critical" and ext.priority["tier"] == "P0" and ext.priority["track"] == "classical_hygiene"
+    assert ext.classical_risk.level == "critical" and ext.priority["tier"] == "P1" and ext.priority["track"] == "classical_hygiene"
     internal = build("RSA-2048", {"validity_years": 15.0, "not_after": "2040-01-01"}, kind="inferred",
                      exposure="internal", params={"hash": "SHA-1"})
     assert internal.priority["tier"] == "P1"
-    # weak CLASSICAL evidence still caps the classical track by its own (unchanged) rule:
+    # heuristic evidence still caps the finding at P3 (a heuristic may be a false positive):
     heur = build("RSA-2048", {"validity_years": 15.0, "not_after": "2040-01-01"}, kind="heuristic",
                  params={"hash": "SHA-1"})
     assert heur.priority["tier"] == "P3"
 
 
-def test_confirmed_classical_high_gets_p1_p2():
-    # RSA-1024 key: classical HIGH (below 2048-bit minimum). Weak classical evidence (declared) still
-    # caps the classical track at P3 by its own rule.
+def test_weak_classical_key_rule_is_not_capped_for_declared_evidence():
+    # RSA-1024 key: the weak-classical-key rule is P1. Declared evidence (an explicit config or
+    # code statement) keeps the rule tier; only heuristic evidence caps at P3.
     ext = build("RSA-1024", {"validity_years": 15.0, "not_after": "2040-01-01"}, kind="declared", usage="used_in_code",
                 cat="signature", loc="app.example.test/a.py:1")
     assert ext.classical_risk.level == "high"
-    assert ext.priority["tier"] == "P3"
+    assert ext.priority["tier"] == "P1"
+    heur = build("RSA-1024", {"validity_years": 15.0, "not_after": "2040-01-01"}, kind="heuristic", usage="used_in_code",
+                 cat="signature", loc="app.example.test/a.py:1")
+    assert heur.priority["tier"] == "P3"
 
 
 # ---------------------------------------------------------------- business-critical modifier
@@ -250,11 +260,15 @@ def test_business_critical_never_produces_p1_on_quantum_track():
     assert f.priority["tier"] in ("P2", "P3")
 
 
-def test_classical_business_critical_bump_unchanged():
-    # classical CRITICAL internal + business critical: P1 -> bumped to P0 (floor P0, unchanged rule)
+def test_classical_tier_is_rule_driven_not_criticality_driven():
+    # business criticality is a displayed dimension and no longer modifies the tier: a SHA-1
+    # certificate signature is P1 by rule, with or without criticality context
     f = build("RSA-2048", {"validity_years": 15.0, "not_after": "2040-01-01"}, exposure="internal",
               ctx={"criticality": "critical"}, params={"hash": "SHA-1"})
-    assert f.priority["tier"] == "P0" and f.priority["track"] == "classical_hygiene"
+    assert f.priority["tier"] == "P1" and f.priority["track"] == "classical_hygiene"
+    no_ctx = build("RSA-2048", {"validity_years": 15.0, "not_after": "2040-01-01"}, exposure="internal",
+                   params={"hash": "SHA-1"})
+    assert no_ctx.priority["tier"] == f.priority["tier"]
 
 
 # ---------------------------------------------------------------- Rule E preserved
@@ -333,14 +347,17 @@ def test_snapshot_tiers_fixed_set():
          "was P2 (long-lived trust role alone); now P3: trust-path relevance unverified", {}),
         ("RSA-2048", {**CA15, "trust_status": "confirmed_trusted"}, {}, "external", "P2", "quantum_migration",
          "unchanged P2, but now requires confirmed trust + horizon", {}),
-        ("RSA-2048", {"protocol": "tls"}, {}, "external", "P3", "quantum_migration",
-         "was P2 (unknown HNDL + external); now P3 + needs-context", {}),
+        ("RSA-2048", {"protocol": "tls"}, {}, "external", "P4", "quantum_migration",
+         "was P2 (unknown HNDL + external); then P3 + needs-context; now a P4 observation with the needs-context flag (the negotiated classical curve is not a defect)", {}),
         ("RSA-2048", {"protocol": "tls"}, {"retention_years": 25}, "external", "P1", "quantum_migration", "unchanged", {}),
         ("RSA-2048", {"protocol": "tls"}, {"retention_years": 7}, "external", "P2", "quantum_migration", "unchanged", {}),
         ("RSA-2048", {"protocol": "tls"}, {"retention_years": 7}, "internal", "P3", "quantum_migration", "unchanged", {}),
-        ("RSA-2048", {"validity_years": 15.0, "not_after": "2040-01-01"}, {}, "external", "P0", "classical_hygiene",
-         "unchanged: classical critical (SHA-1); the quantum track is capped (inferred evidence) but the classical track is not",
+        ("RSA-2048", {"validity_years": 15.0, "not_after": "2040-01-01"}, {}, "external", "P1", "classical_hygiene",
+         "was P0 (any classical critical external); now P1 by the sha1-md5-certificate-signature rule - P0 is reserved for the documented P0 rules",
          {"kind": "inferred", "params": {"hash": "SHA-1"}}),
+        ("RSA-2048", {"validity_years": 15.0, "not_after": "2040-01-01"}, {}, "internal", "P1", "classical_hygiene",
+         "unchanged P1; the quantum track is capped (inferred evidence) but the rule hit is not",
+         {"kind": "inferred", "params": {"hash": "SHA-1"}, "exposure": "internal"}),
         ("RSA-2048", {**CA15, "trust_status": "confirmed_trusted"}, {"criticality": "critical"}, "external", "P2", "quantum_migration",
          "was P1 (criticality bump to P1); now floors at P2", {}),
         ("X25519MLKEM768", {}, {}, "external", "P4", "quantum_migration", "unchanged (positive observation)", {}),

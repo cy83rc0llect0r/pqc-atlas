@@ -2,13 +2,60 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use UTC.
 
+## Unreleased - live runs, durable background work
+
+- Reports: internal ids (`issuing_ca`, `root_ca`, `intermediate_ca`, `confirmed_trusted`, ...) and `EC-KEYTYPE` no longer print in titles, impact text or the certificate table; a foreign certificate's signature-planning card folds into the hostname-mismatch finding (no duplicate card, no "deferred" wording).
+
+- **Run page:** no more literal "null" under the progress bar at the start and end of a run (null children are now dropped by every DOM append/replace).
+- **Report text:** "EC-KEYTYPE" prints as "EC"; the "also plan the signature/key migration" note no longer prints garbled algorithm names ("Certificate key", "Default key") or repeats; a certificate presented under a name it does not cover shows "unknown: verify DNS first" as owner in Appendix B instead of "you".
+
+- **Group reports include certificates.** A group's run now contains every descendant of its assets (host, endpoint, certificate). Before, certificates two levels down were dropped, so Appendix B said "no certificate was recorded" and certificate findings were missing.
+- **Report wording.** The HTML cap marker no longer prints a literal `<strong>` tag; impact lines read as sentences.
+
+- **MCP server.** `POST /mcp` (HTTP, Bearer API key) and `pqc-atlas mcp` (stdio). Tools: `assess_asset` (one host, assessed immediately), `get_assessment_status`, `get_assessment_result` (summary plus a ZIP of every report format). Keys are created in the web UI. See `docs/MCP.md`.
+- **Shared hubs refuse private scan targets** (loopback, link-local, private ranges, names resolving to them) unless `PQC_ATLAS_ALLOW_PRIVATE_TARGETS=1`; the Kubernetes manifest adds an egress NetworkPolicy.
+- **Finding drawer** no longer slides under the top bar.
+- **One run indicator.** The top bar shows a single "N runs in progress" chip; a popover lists every run with open, cancel and answer actions and a "just finished" section. Ten runs no longer mean ten banners.
+- **Run page redesign.** Live percentage, elapsed time, ETA, rate and finding count, a step timeline, a live log that follows new lines, result tiles when done, and a clear card when a run asks for approval or an answer.
+- **Runs survive the browser.** Every long job runs on the server; closing the tab or navigating away never stops it, and a new session re-attaches to it. Subdomain lookup for bulk add now runs inside the server job instead of the browser.
+- **Restart recovery.** A run that was active when the hub stopped is recorded in the history as "interrupted" instead of silently vanishing.
+- **Live updates (SSE).** The stream announces a reconnect delay, pages notice an ended session, and refreshes are coalesced so a busy scan does not cause refresh storms. Every active run is always in the feed, however many newer runs finished.
+- **Reports page.** Generation is a background job; downloads and the zip only serve already generated files and never generate in the request.
+- **Findings CSV export.** One row per affected endpoint (host, port) with severity, title, owner, effort, evidence, where and how to fix, how to verify and rule; the current filter is applied.
+
 ## [Unreleased]
+
+### Added (hub: findings by root cause, coverage overview)
+- **Findings by root cause** is the default Findings view: the same cards as the report (stable `PQA-nnn` ids, plain titles, where-to-fix for CDN-fronted endpoints, before-you-change-anything, evidence, remediation, verification, affected endpoints), severity chips, search, group filter and CSV export. The per-asset triage view stays as *By asset*. API: `GET /api/findings/causes[?group=]`, computed from the report model so hub and report cannot disagree.
+- **Coverage overview**: stacked bar (fully / partly / not reached) and the not-reached causes with "what to do", using the report's single endpoint-count definition.
+
+### Changed (hub UI)
+- **Settings** is now tabbed (Assessment, Report writer, Asset types, Account) with a row layout, real toggle switches, aligned fields and a filterable asset-type table. **CDN ranges (edge attribution)** is a status table (provider, ranges, in effect / stale / off, source) with one "Update ranges" panel (refresh published list, fetch from URL, paste).
+
+- **Add assets** is a two-column form (list on the left; ports, group and options on the right) with a live value count, an **Upload files** tab (it had no entry point), and a group chooser that **creates a group on the spot**: search, pick, or type a new name and press *Create*. Overview no longer shows a focus ring around the page area, and the sidebar no longer grows its own scrollbar on short windows.
+
+### Security (multi-user isolation)
+- Multi-user mode has **no default workspace**: a request that reaches a workspace without an authenticated user fails closed (401) instead of falling back to a shared one.
+- The live-event stream (`/api/events`) ends when the session is signed out, the account is disabled or the token is revoked.
+- `GET /api/groups/<id>/report` no longer starts a report job (a state-changing GET); unknown groups return 404 instead of 500 on report downloads.
+- New end-to-end tests (`tests/test_tenant_isolation.py`) prove over HTTP that another user, and an administrator, cannot read, change or learn anything about a user's assets, findings, groups, reports, jobs, tokens or events.
+
+### Fixed (deployment)
+- `.dockerignore` added so a local `ws/` (database, vault key) can never be copied into an image; the Dockerfile no longer needs build-time files at runtime.
+- Kubernetes manifests: names used `pqc_atlas` (invalid for Kubernetes) and the scanner image entry point did not exist; both corrected. The hub manifest gains an Ingress, a writable `/tmp` for the read-only root filesystem, readiness on `/api/ready`, Secure cookies and a first-administrator Secret.
+
+### Fixed (hub)
+- **Background jobs ran in the wrong workspace in multi-user mode**: job closures read `app.ws` on their own thread and got the default workspace instead of the starting user's. Jobs now bind their owner's context.
+- A group typed in *Add assets* that did not exist was silently ignored; it is now created.
+
+### Fixed (reports)
+- Consolidated findings (TLS 1.0+1.1, placeholder certificates absorb hostname mismatch, superseded draft hybrid groups dropped), CDN-aware "where to fix", one shared coverage count, readable print layout (no near-empty pages, body >= 11 pt), compact appendices.
 
 ### Added (Kubernetes deployment)
 - **`/api/health`** — an unauthenticated, data-free endpoint for liveness/readiness probes (`{"ok": true, "mode": ...}`); it sits before the auth gate and exposes nothing.
 - **`PQC_ATLAS_ALLOWED_HOSTS`** — comma-separated hostnames the hub accepts in the Host header when running behind an Ingress/Service (the DNS-rebinding gate rejected everything non-loopback before, which made any proxied deployment impossible). Wildcards are never accepted; loopback always passes.
 - **SIGTERM handling** — Kubernetes sends SIGTERM on pod shutdown: the hub now stops accepting, cancels running jobs so their history is recorded, and exits cleanly. In-flight scans are still lost (they are threads); finished results are already committed.
-- **`deploy/k8s/hub.yaml`** — a ready manifest: Deployment (replicas: 1, Recreate — SQLite allows one writer), PVC (block storage only; WAL needs real file locking, NFS breaks it), liveness/readiness probes, non-root security context, passphrase from a Secret, and a `Dockerfile`.
+- **Helm chart** (`deploy/helm/pqc-atlas`) for the multi-user hub: one replica (SQLite), block storage, existing Secrets only, optional Ingress and egress NetworkPolicy, OpenShift-compatible security context. See `docs/KUBERNETES.md`.
 
 ### Fixed
 
@@ -82,7 +129,7 @@ Initial public release.
 
 <!--
 Once a 1.0.0 tag/release exists, add the reference links at the bottom (Keep a Changelog style):
-[Unreleased]: https://github.com/cy83rc0llect0r/PQS-Atlas/compare/1.0.0...HEAD
-[1.0.0]: https://github.com/cy83rc0llect0r/PQS-Atlas/releases/tag/1.0.0
+[Unreleased]: https://github.com/cy83rc0llect0r/pqc-atlas/compare/1.0.0...HEAD
+[1.0.0]: https://github.com/cy83rc0llect0r/pqc-atlas/releases/tag/1.0.0
 -->
 

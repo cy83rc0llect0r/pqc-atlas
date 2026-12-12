@@ -21,7 +21,7 @@ Open the printed URL once; the token becomes a cookie. Single user, local, no lo
 | Export | CSV (findings, inventory, coverage, CMDB), JSON, SARIF, CycloneDX CBOM, SIEM JSONL, Markdown, HTML report |
 
 ## Modes: single-user (default) or multi-user
-`pqc-atlas serve` defaults to **single-user local mode**: one workspace, the printed URL token, zero dependencies, offline. `--multi-user` (or `PQC_ATLAS_MULTI_USER=1`) selects **multi-user mode**: user accounts with a login page, a one-time admin-setup link printed at startup, sessions revoked on logout, and **one sealed workspace per user** — a user's assets, findings, evidence, vault and runs live in their own directory, so no user can see any other user's data; this is isolation by construction (separate databases, separate vault keys), not row filters. Personal API tokens (Settings) authenticate scripts and the planned MCP server via `Authorization: Bearer <token>`; only their SHA-256 hash is stored.
+`pqc-atlas serve` defaults to **single-user local mode**: one workspace, the printed URL token, zero dependencies, offline. `--multi-user` (or `PQC_ATLAS_MULTI_USER=1`) selects **multi-user mode**: user accounts with a login page, a one-time admin-setup link printed at startup, sessions revoked on logout, and **one sealed workspace per user** — a user's assets, findings, evidence, vault and runs live in their own directory, so no user can see any other user's data; this is isolation by construction (separate databases, separate vault keys), not row filters. API keys (Account and security) authenticate scripts and the [MCP server](MCP.md) via `Authorization: Bearer <token>`; only their SHA-256 hash is stored.
 
 ## Assess, and being asked mid-run
 **Assets -> select -> Assess** (or **Connections -> Connect / Refresh**) starts a job. Steps run in order: authorised network probes, connection refreshes, and probes of origin addresses discovered behind a CDN. When a step needs something, the run **pauses and asks**: an API key (stored encrypted, then the step retries; a rejected key is replaced, not duplicated), authorisation to probe addresses it just found, or whether to add hosts a CDN zone revealed (DNS-only and origin addresses, private ones too — private addresses are normal scan targets when this machine can route to them, for example over a VPN; the answer is remembered so the next refresh does not ask again). Answer, and it continues; **Skip** marks the step skipped and the asset stays a reported gap.
@@ -53,7 +53,7 @@ Encryption is stdlib-only (no AES in the standard library): HMAC-SHA256 counter-
 Binds 127.0.0.1; per-start token; Host must be loopback (DNS rebinding); mutating requests need same-origin Origin and JSON (CSRF); strict CSP and no HTML-string rendering in the UI (XSS); size limits; archive extraction rejects traversal, links and devices; errors never include tracebacks. No TLS and no accounts: do not expose it beyond localhost without an authenticated reverse proxy.
 
 ## Not implemented / honest limits
-Multi-user/RBAC, live AWS/Azure/GCP API collection (import exports instead), PDF generation (use the browser's Print -> Save as PDF), runtime instrumentation. Sotoon has a live connector, but it is untested against the real service. Assets from uploads of single files are always *partially assessed* (the running system was not observed).
+Fine-grained RBAC beyond administrator/user, live AWS/Azure/GCP API collection (import exports instead), PDF generation (use the browser's Print -> Save as PDF), runtime instrumentation. Sotoon has a live connector, but it is untested against the real service. Assets from uploads of single files are always *partially assessed* (the running system was not observed).
 
 
 ## Ports, roll-up, deletion
@@ -72,8 +72,22 @@ Settings > Plain-language report: choose OpenAI or Anthropic, the model (sent ex
 
 Assets can be organised into named groups; assessment and reports work **per group**.
 
-- **Creating groups**: hub → *Groups* → create (name: letters, digits, spaces and `. _ -`, 1–64 chars, case-insensitively unique; Persian works). CLI: `pqc-atlas group --data ./ws create "Name"`.
+- **Creating groups**: hub → *Groups* → create (name: letters, digits, spaces and `. _ -`, 1–64 chars, case-insensitively unique; any Unicode letters work). CLI: `pqc-atlas group --data ./ws create "Name"`.
 - **Assigning assets**: the Groups/Assets pages and `pqc-atlas group --data ./ws assign "Name" <ids...|file|filter:query>`. Each asset belongs to at most one group; assets without a group are the built-in **Ungrouped** group (selectable, cannot be renamed or deleted). Moving never deletes assets or findings.
 - **Assessing selected groups**: the assessment dialog takes a list of groups (never a default; at least one required). Only the selected groups' assets are probed — other groups receive no probe and no stored-data change. Each ticked group produces its own run (own id, timing, results) with per-group progress; a failed group does not cancel the others; a second assessment of a running group is rejected.
 - **Per-group reports**: generated from the group's *latest run* into its own folder under `ws/reports/<group>-<id>/` (report.md, summary.md, report.html, inventory.csv, coverage.csv, findings.sarif, cbom.cdx.json, findings.siem.jsonl, cmdb.csv, run.json). The report covers **only the assets the run actually assessed** (the snapshot); if group membership changed since, the report says so and never silently mixes in newer assets. A never-assessed group has no report — the hub and CLI say "not assessed yet".
 - **Limitations (honest)**: one group per asset; there is **no combined all-groups report**; diff compares runs of the same group only.
+
+## Multi-user administration
+
+In `--multi-user` mode the first administrator is created from the one-time setup link printed at start, or unattended from
+`PQC_ATLAS_ADMIN_USER` plus `PQC_ATLAS_ADMIN_PASSWORD` (or `PQC_ATLAS_ADMIN_PASSWORD_FILE`), only while the hub has no users.
+Administrators add, disable and reset users under **Administration** (users and audit log); the hub always keeps at least one
+active administrator. Every user has a sealed workspace; administrators manage accounts, not other users' data.
+
+- Five wrong passwords for the same user and address lock that pair for five minutes (HTTP 429). Disabled users lose sessions and tokens at once.
+- Changing a password signs out the user's other sessions. Sign-ins, user changes and password changes are in the audit log (never secrets).
+- Behind a TLS-terminating proxy set `PQC_ATLAS_ALLOWED_HOSTS` (the hostnames users type) and `PQC_ATLAS_COOKIE_SECURE=1`
+  (Secure cookie plus HSTS). State-changing requests are accepted only when their Origin matches the Host they arrived on.
+- `/api/health` (liveness) and `/api/ready` (data directory answers) need no credentials and return no data.
+- The hub keeps SQLite files per user, so run a single replica.

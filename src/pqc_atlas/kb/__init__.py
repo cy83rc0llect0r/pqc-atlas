@@ -227,15 +227,21 @@ def max_level(*levels: str) -> str:
 def decompose_cipher_suite(name: str) -> dict:
     """Decompose an IANA or OpenSSL cipher-suite name into kex/auth/enc/mac. Never guesses unknown parts."""
     n = name.strip()
-    out: dict[str, Any] = {"name": n, "kex": None, "auth": None, "enc": None, "enc_params": {}, "mac": None, "tls13": False}
+    out: dict[str, Any] = {"name": n, "kex": None, "auth": None, "enc": None, "enc_params": {}, "mac": None, "tls13": False,
+                          "export": False}
     if n.startswith("TLS_"):
         body = n[4:]
         if "_WITH_" in body:
             kexauth, rest = body.split("_WITH_", 1)
+            if "_EXPORT" in kexauth:
+                out["export"] = True
+                kexauth = kexauth.replace("_EXPORT", "")
             if kexauth.startswith("ECDHE_"):
                 out["kex"], out["auth"] = "ECDHE", kexauth[6:]
             elif kexauth.startswith("DHE_"):
                 out["kex"], out["auth"] = "DHE", kexauth[4:]
+            elif kexauth == "DH_anon":
+                out["kex"] = "DH_anon"           # anonymous: no authentication at all
             elif kexauth == "RSA":
                 out["kex"], out["auth"] = "RSA", "RSA"
             else:
@@ -246,9 +252,14 @@ def decompose_cipher_suite(name: str) -> dict:
         out["enc"], out["enc_params"], out["mac"] = _parse_enc_mac(rest)
     else:  # OpenSSL style  ECDHE-RSA-AES128-GCM-SHA256
         parts = n.split("-")
+        if parts and parts[0] == "EXP":
+            out["export"] = True
+            parts = parts[1:]
         if parts and parts[0] in ("ECDHE", "DHE", "ECDH", "DH"):
             out["kex"] = parts[0]
             out["auth"] = parts[1] if len(parts) > 1 and parts[1] in ("RSA", "ECDSA", "DSS") else None
+            if parts[0] == "DH" and (len(parts) < 2 or parts[1] == "anon"):
+                out["kex"] = "DH_anon"
         elif parts and parts[0] == "RSA":
             out["kex"] = out["auth"] = "RSA"
         out["enc"], out["enc_params"], out["mac"] = _parse_enc_mac("_".join(parts))
@@ -265,8 +276,12 @@ def _parse_enc_mac(rest: str) -> tuple[str | None, dict, str | None]:
         enc = "ChaCha20-Poly1305"
     elif "3DES" in r or "DES_EDE" in r:
         enc = "3DES"
+    elif "DES40" in r or "_DES_" in r or r.endswith("DES"):
+        enc, p = "DES", {"key_bits": 40 if "40" in r else 56}
     elif "RC4" in r:
-        enc = "RC4"
+        enc, p = "RC4", {"key_bits": 40 if "40" in r else 128}
+    elif "RC2" in r:
+        enc, p = "RC2", {"key_bits": 40 if "40" in r else 128}
     elif "NULL" in r:
         enc = "NULL-CIPHER"
     elif "CAMELLIA" in r:

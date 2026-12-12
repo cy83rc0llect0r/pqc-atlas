@@ -1118,3 +1118,51 @@ def recent_changes(ws: Workspace, limit: int = 200) -> list[dict]:
             name = r["name"] if r else ""
         out.append({"ts": e["ts"], "entity": e["entity"], "kind": e["kind"], "actor": e["actor"], "name": name, "field": e["field"], "old": e["old"], "new": e["new"], "note": (e["note"] or "")[:200]})
     return out
+
+
+# ---------------------------------------------------------------- findings by root cause + coverage summary (same model as the report)
+_RC_CACHE: dict = {}
+_RC_LOCK = __import__("threading").Lock()
+
+
+def root_cause_view(ws: Workspace, group: str = "") -> dict:
+    """The report's own finding cards (one per root cause, PQA-001...), the severity counts and the coverage
+    summary, computed from the workspace with the SAME report model (reports/model.py) the PDF/HTML/Markdown use -
+    so the hub and the report show the same findings, titles, counts and order. Cached per workspace revision."""
+    import time as _t
+    base = (str(ws.dir), group or "")
+    hit = _RC_CACHE.get(base)
+    # one computation per workspace revision, shared by every tab and request; never stale (a new revision recomputes)
+    if hit and hit[0] == ws.rev:
+        return hit[2]
+    with _RC_LOCK:
+        hit = _RC_CACHE.get(base)
+        if hit and hit[0] == ws.rev:
+            return hit[2]
+        rev_at = ws.rev
+        out = _root_cause_build(ws, group)
+        if len(_RC_CACHE) > 32:
+            _RC_CACHE.clear()
+        _RC_CACHE[base] = (rev_at, _t.monotonic(), out)
+        return out
+
+
+def _root_cause_build(ws: Workspace, group: str) -> dict:
+    from dataclasses import asdict
+    from ..reports import model as RM
+    from . import groups as G
+    if group:
+        g = G.resolve_group(ws, group)
+        meta = G.latest_run_for_group(ws, g["id"])
+        run = G.workspace_run_for_group(ws, g["id"], meta) if meta else None
+    else:
+        run = current_run(ws, include_closed=False)
+    if run is None or not run.assets:
+        out = {"cards": [], "tiers": {}, "coverage": {"probed": 0, "assessed": 0, "partial": 0, "not_reached": 0}, "causes": [], "assessed_group": bool(run)}
+    else:
+        m = RM.build_model(run)
+        cards = RM.build_cards(m)
+        tiers = {t: sum(1 for c in cards if c.tier == t) for t in ("P0", "P1", "P2", "P3")}
+        out = {"cards": [asdict(c) for c in cards], "tiers": tiers, "coverage": RM.coverage_counts(run), "causes": m.causes,
+               "verified": [{"title": t, "endpoints": n, "caveats": cav} for t, n, cav in RM.verified_observations(m)], "assessed_group": True}
+    return out

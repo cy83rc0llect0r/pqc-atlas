@@ -37,9 +37,9 @@ def _add_host(w: Workspace, name: str, group: str | None = None) -> str:
 def test_group_name_validation_and_normalisation(ws):
     g = G.create_group(ws, "  Production  Servers  ")
     assert g["name"] == "Production Servers"                      # trimmed, whitespace collapsed
-    # Persian names work (NFKC + Unicode letters)
-    fa = G.create_group(ws, "گروه آزمایشی")
-    assert fa["name"] == "گروه آزمایشی"
+    # non-Latin names work (NFKC + Unicode letters)
+    el = G.create_group(ws, "ομάδα δοκιμής")
+    assert el["name"] == "ομάδα δοκιμής"
     # case-insensitive uniqueness after normalisation
     with pytest.raises(G.GroupError):
         G.create_group(ws, "production servers")
@@ -300,7 +300,7 @@ def test_group_header_md_html_parity(ws):
     import html as _html
     h = _html.unescape((d / "report.html").read_text())
     for needle in ("Group: Parity Group - this report covers ONLY this group",
-                   "1 asset(s) in the run's scope, 1 assessed",
+                   "1 endpoint(s) probed, 1 fully assessed",
                    "time window 2026-12-10T10:00:00Z to 2026-12-10T10:05:00Z"):
         assert needle in md, f"missing from MD: {needle}"
         assert needle in h, f"missing from HTML: {needle}"

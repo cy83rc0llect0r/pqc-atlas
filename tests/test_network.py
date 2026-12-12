@@ -321,8 +321,10 @@ def test_sha1_mac_suites_group_into_one_family():
     for s in ("TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", "TLS_RSA_WITH_AES_256_CBC_SHA", "TLS_RSA_WITH_AES_128_CBC_SHA"):
         _collect_suite_fam(fams, s)
     assert ("mac", "SHA-1") in fams and len(fams[("mac", "SHA-1")]["suites"]) == 3
-    # the CBC bulk ciphers split by key size (AES-128 vs AES-256: different Grover margin), never mixed
-    assert ("cipher", "AES", 256, "CBC") in fams and ("cipher", "AES", 128, "CBC") in fams
+    # ALL CBC suites land in ONE family (one finding: "CBC-mode cipher suites accepted"),
+    # regardless of cipher or key size; the suites are the evidence
+    cbc = fams.get(("cbc",))
+    assert cbc and {s for s in cbc["suites"]} == {"TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", "TLS_RSA_WITH_AES_256_CBC_SHA", "TLS_RSA_WITH_AES_128_CBC_SHA"}
     # a GCM suite lands in its own family, not with the CBC ones
     _collect_suite_fam(fams, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")
     assert ("cipher", "AES", 256, "GCM") in fams

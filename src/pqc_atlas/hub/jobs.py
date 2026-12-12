@@ -140,7 +140,49 @@ def _private_targets(hosts: list, cidrs: list) -> list[str]:
     return out
 
 
+# A hub that serves several users must not let one of them probe the machines it runs on or the cluster around it
+# (loopback, link-local such as cloud metadata addresses, private ranges). serve() turns this on in multi-user mode;
+# the operator can allow private targets with PQC_ATLAS_ALLOW_PRIVATE_TARGETS=1 (for example when the hub sits in the
+# network that should be assessed). Single-user local mode is unaffected.
+BLOCK_PRIVATE_TARGETS = False
+
+
+def _non_public(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+
+
+def refuse_private_targets(hosts: list, cidrs: list) -> None:
+    """Raise ValueError naming the first target that is, or resolves to, a non-public address."""
+    import socket
+    for c in cidrs:
+        try:
+            net = ipaddress.ip_network(str(c), strict=False)
+        except ValueError:
+            continue
+        if net.is_private or net.is_loopback or net.is_link_local or net.is_reserved:
+            raise ValueError(f"{c} is a private or internal range: this hub does not probe those (the operator can allow it)")
+    for h in hosts:
+        name = str(h).strip("[]")
+        addrs = [name]
+        try:
+            ipaddress.ip_address(name)
+        except ValueError:
+            try:
+                addrs = [i[4][0] for i in socket.getaddrinfo(name, None)]
+            except OSError:
+                addrs = []                                  # does not resolve: the probe will report it as unreachable
+        for a in addrs:
+            if _non_public(a):
+                raise ValueError(f"{h} is, or resolves to, a private or internal address: this hub does not probe those (the operator can allow it)")
+
+
 def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, rate: int = 10, excluded: list | None = None, label: str = "", groups: list | None = None, on_target=None, group: dict | None = None) -> dict:
+    if BLOCK_PRIVATE_TARGETS:
+        refuse_private_targets(hosts + [h for g in (groups or []) for h in g["hosts"]], cidrs)
     tg = []
     proto = "auto"
     tg += [{"cidr": c, "ports": ports, "protocol": proto} for c in cidrs]
@@ -234,15 +276,70 @@ class Job:
         self._ev.set()
 
 
+class _Registry(dict):
+    """The live job table. Registering a job also records it as 'in flight' in the workspace, so a hub restart
+    (a pod rescheduled, a deploy) can say honestly that the run was interrupted instead of silently forgetting it."""
+
+    def __init__(self, owner):
+        super().__init__()
+        self._owner = owner
+
+    def __setitem__(self, key, job):
+        super().__setitem__(key, job)
+        self._owner._inflight_add(job)
+
+
 class Jobs:
     def __init__(self, ws, vault: Vault):
-        self.ws, self.vault, self.jobs = ws, vault, {}
+        self.ws, self.vault = ws, vault
+        self._inflight_lock = threading.Lock()
+        self.jobs = _Registry(self)
+        self.bind_thread = None        # set by the server: makes a worker thread resolve app.ws/app.vault to THIS user's context
+        self._recover_interrupted()
+
+    def _inflight_add(self, job):
+        try:
+            with self._inflight_lock:
+                cur = [x for x in self.ws.get_setting("job_inflight", []) if x.get("id") != job.id]
+                cur.append({"id": job.id, "title": job.title, "created": job.created})
+                self.ws.set_setting("job_inflight", cur[-50:])
+        except Exception:  # noqa: BLE001  bookkeeping must never break a run
+            pass
+
+    def _inflight_done(self, job_id: str):
+        try:
+            with self._inflight_lock:
+                self.ws.set_setting("job_inflight", [x for x in self.ws.get_setting("job_inflight", []) if x.get("id") != job_id])
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _recover_interrupted(self):
+        """Runs that were in flight when the hub stopped are recorded as interrupted (visible under Activity), never lost.
+        Their results up to the last committed batch are already in the workspace."""
+        try:
+            left = list(self.ws.get_setting("job_inflight", []))
+            if not left:
+                return
+            h = list(self.ws.get_setting("job_history", []))
+            for x in left:
+                h.append({"id": x["id"], "status": "interrupted", "created": x.get("created"), "finished": now_iso(),
+                          "steps": [{"label": x.get("title") or "Run", "status": "failed", "detail": "The hub restarted while this run was in progress. Results already ingested are kept; start the run again to finish it."}],
+                          "log": [], "report": None})
+            self.ws.set_setting("job_history", h[-60:])
+            self.ws.set_setting("job_inflight", [])
+        except Exception:  # noqa: BLE001
+            pass
 
     def get(self, jid: str) -> Job | None:
         return self.jobs.get(jid)
 
     def recent(self) -> list[dict]:
-        return [j.view() for j in sorted(self.jobs.values(), key=lambda j: j.created, reverse=True)[:15]]
+        """Every active run (however many, however old) plus the newest finished ones: an active run can never fall
+        off the list because newer short runs pushed it out."""
+        every = sorted(self.jobs.values(), key=lambda j: j.created, reverse=True)
+        active = [j for j in every if j.status in ("running", "waiting_input")]
+        done = [j for j in every if j.status not in ("running", "waiting_input")][:15]
+        return [j.view() for j in sorted(active + done, key=lambda j: j.created, reverse=True)]
 
     def _remember(self, job: Job):
         """Keep a short, secret-free record of finished runs so a failure can still be found after leaving the page or restarting."""
@@ -250,6 +347,10 @@ class Jobs:
             h = list(self.ws.get_setting("job_history", []))
             h.append({"id": job.id, "status": job.status, "created": job.created, "finished": job.finished, "steps": job.steps, "log": job.log[-30:], "report": job.report})
             self.ws.set_setting("job_history", h[-60:])
+            self._inflight_done(job.id)
+            fin = [j for j in self.jobs.values() if j.status not in ("running", "waiting_input")]
+            for old in sorted(fin, key=lambda j: j.created)[:-100]:           # finished runs stay in memory only for the newest 100 (history keeps the rest)
+                self.jobs.pop(old.id, None)
         except Exception:  # noqa: BLE001
             pass
 
@@ -357,12 +458,12 @@ class Jobs:
         self._scan_batches(job, st, by, t["groups"], t["cidrs"], cidr_ports, int(req.get("rate") or 10), req.get("excluded"),
                             f"group {g['name']}", group=g)
 
-    def start_bulk_add(self, items: list, group: str = "") -> Job:
+    def start_bulk_add(self, items: list, group: str = "", lookup: dict | None = None) -> Job:
         """A pasted list (of any size) becomes a background run: assets land in batches with live progress, instead of
         one long request with nothing updating - even for a handful of hosts the progress is visible."""
         job = Job(f"Add {plural(len(items), 'asset')}")
         self.jobs[job.id] = job
-        threading.Thread(target=self._bulk_add, args=(job, items, group), daemon=True).start()
+        threading.Thread(target=self._bulk_add, args=(job, items, group, lookup), daemon=True).start()
         return job
 
     def start_bg(self, title: str, fn, label: str = "") -> Job:
@@ -375,6 +476,8 @@ class Jobs:
         self.jobs[job.id] = job
 
         def runner():
+            if self.bind_thread:
+                self.bind_thread()
             try:
                 st = job.step(label or title)
                 st["status"] = "running"
@@ -404,9 +507,29 @@ class Jobs:
         threading.Thread(target=runner, daemon=True).start()
         return job
 
-    def _bulk_add(self, job: Job, items: list, group: str = ""):
-        st = job.step(f"Add {plural(len(items), 'asset')}")
+    def _bulk_add(self, job: Job, items: list, group: str = "", lookup: dict | None = None):
+        st = None
         try:
+            if lookup:                               # subdomain expansion runs HERE, on the server: closing the tab or leaving the page cannot lose it
+                ls = job.step("Look up subdomains")
+                ls["status"] = "running"
+                found: list = []
+                for d in lookup["domains"]:
+                    job.throw_if_cancelled()
+                    ls["detail"] = f"Looking up {d} in public certificate logs"
+                    try:
+                        names = lookup["find"](d)
+                    except Exception as e:  # noqa: BLE001  a failed lookup never blocks adding the names that were typed
+                        job.note(f"lookup failed for {d}: {e}")
+                        names = []
+                    job.note(f"{d}: {len(names)} subdomain{'' if len(names) == 1 else 's'} found")
+                    found.extend(names)
+                ports = lookup.get("ports") or ""
+                text = "\n".join(f"{n}:{ports}" if ports and not re.search(r":\d", n) else n for n in sorted(set(found)))
+                have = {i.get("name") for i in items}
+                items = items + [i for i in I.items_from_hostlist(text) if i.get("name") not in have]
+                ls["status"], ls["detail"] = "done", f"{plural(len(set(found)), 'subdomain')} found"
+            st = job.step(f"Add {plural(len(items), 'asset')}")
             st["status"] = "running"
             src = "src-manual"
             if not self.ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
@@ -414,6 +537,15 @@ class Jobs:
             total, new, known = len(items), 0, 0
             size = max(1, min(DECLARE_BATCH, -(-total // 20)))         # ~20 progress steps however big the list is
             from . import groups as _G
+            if group:                                # a group typed in the Add form that does not exist yet is created, not silently ignored
+                try:
+                    _G.resolve_group(self.ws, group)
+                except _G.GroupError:
+                    try:
+                        _G.create_group(self.ws, group)
+                        job.note(f"group '{group}' created")
+                    except _G.GroupError as e:
+                        job.note(f"group not created: {e}")
             for i in range(0, total, size):
                 job.throw_if_cancelled()
                 r = I._declare(self.ws, items[i:i + size], src, "pasted list")

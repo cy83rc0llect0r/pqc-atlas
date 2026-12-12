@@ -3,7 +3,7 @@
 Design (implemented as specified; deviations listed in the module docs of each function):
 - Each asset belongs to at most ONE group (assets.group_id). group_id NULL is the built-in
   "Ungrouped" group: a real, selectable group that cannot be renamed or deleted.
-- Names: user-chosen, 1-64 chars, Unicode letters/digits/space and . _ - allowed (Persian works),
+- Names: user-chosen, 1-64 chars, Unicode letters/digits/space and . _ - allowed (any script),
   no path separators or control characters, trimmed, NFKC-normalised; unique per workspace
   case-insensitively (name_key = casefolded). Stable internal id; renaming keeps the id.
 - Deleting a group moves its assets to "Ungrouped"; it never deletes assets. Runs keep a snapshot
@@ -14,8 +14,10 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 
+from ..coverage import PLATFORM_BLIND_SPOTS
 from .db import Workspace
 from .service import now_iso
 
@@ -222,6 +224,19 @@ def reports_dir(ws: Workspace, gid: str) -> Path:
     return Path(ws.dir) / "reports" / safe_folder_name(g["name"], g["id"])
 
 
+def report_files(ws: Workspace, gid: str) -> dict:
+    """What has already been generated for the group: file names, sizes and when. Never generates anything."""
+    try:
+        d = reports_dir(ws, gid)
+    except GroupError:
+        return {"files": [], "generated": ""}
+    if not d.is_dir():
+        return {"files": [], "generated": ""}
+    files = [{"name": f.name, "size": f.stat().st_size, "mtime": datetime.fromtimestamp(f.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+             for f in sorted(d.iterdir()) if f.is_file() and not f.name.startswith(".")]
+    return {"files": files, "generated": max((f["mtime"] for f in files), default="")}
+
+
 # ---------------------------------------------------------------- per-group reports
 def _group_run(ws: Workspace, gid: str) -> "object | None":
     """The group's latest run, unserialised from the stored blob (the snapshot the run actually
@@ -239,34 +254,28 @@ def _group_run(ws: Workspace, gid: str) -> "object | None":
     return RunResult.from_dict(_W.unpack(r["blob"]))
 
 
-def generate_group_report(ws: Workspace, gid: str) -> dict:
-    """Generate ALL report formats for the group, into the group's own folder.
-
-    The report is built from the WORKSPACE scoped to the group's assets (the hub's data model is
-    incremental: runs carry only what that pass discovered, so the run blob alone is not a full
-    snapshot). The group's latest run provides the time window and the asset-id snapshot for the
-    honest membership-change notice: if assets moved in or out of the group since that run, the
-    report SAYS so and never silently mixes them in. A never-assessed group has no report - this
-    raises GroupError with the honest message."""
+def workspace_run_for_group(ws: Workspace, gid: str, run_meta: dict) -> "object":
+    """A RunResult built from the WORKSPACE scoped to the group's assets (members plus their certificates and
+    ports), re-assessed with the CURRENT rules. The single construction used by the group reports AND by the
+    hub's live 'by root cause' and coverage views, so the hub and the report can never disagree."""
     import json
     from .. import pipeline
     from ..model import Asset
-    from ..reports import exports, render
     from ..run import RunResult, finding_from_dict
 
     g = get_group(ws, gid)
-    run_meta = latest_run_for_group(ws, gid)
-    if run_meta is None:
-        raise GroupError(f"group '{g['name']}' has not been assessed yet: there is no report to generate")
-
-    # the group's members (top-level) + their descendants (certificates, ports): everything that
-    # belongs to this group in the workspace right now
     ids = set(group_asset_ids(ws, gid))
-    desc = {r["id"] for r in ws.q("SELECT id, parent_id FROM assets WHERE parent_id IS NOT NULL AND archived=0") if r["parent_id"] in ids}
-    members = ids | desc
-
-    # build a RunResult from the workspace, scoped to the group (the same construction current_run
-    # uses, so every report format and the re-assessment work unchanged)
+    # ALL descendants, however deep: host -> endpoint -> certificate. Stopping at the first level dropped every
+    # certificate (and its findings) from group reports.
+    kids: dict = {}
+    for r in ws.q("SELECT id, parent_id FROM assets WHERE parent_id IS NOT NULL AND archived=0"):
+        kids.setdefault(r["parent_id"], []).append(r["id"])
+    members, todo = set(ids), list(ids)
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            if c not in members:
+                members.add(c)
+                todo.append(c)
     r = RunResult(run_id=run_meta["id"], started=run_meta["started"], finished=run_meta["finished"],
                   scope_name=f"group:{g['name']}",
                   scope={"hndl_horizon_years": ws.get_setting("hndl_horizon_years", 10), "policy_profile": "nist-ir-8547",
@@ -285,10 +294,27 @@ def generate_group_report(ws: Workspace, gid: str) -> dict:
         if f.asset_id in r.assets:
             r.findings[row["id"]] = f
     r.coverage = [json.loads(x["rec_json"]) for x in ws.q("SELECT rec_json FROM coverage_records") if json.loads(x["rec_json"]).get("asset_id") in members]
-    r.blind_spots = []
-
-    # re-assess with the CURRENT rules (the same recomputation the workspace report does)
+    r.blind_spots = list(PLATFORM_BLIND_SPOTS)
     pipeline.finalize_findings(r.findings, r.assets)
+    return r
+
+
+def generate_group_report(ws: Workspace, gid: str) -> dict:
+    """Generate ALL report formats for the group, into the group's own folder.
+
+    The report is built from the WORKSPACE scoped to the group's assets (the hub's data model is
+    incremental: runs carry only what that pass discovered, so the run blob alone is not a full
+    snapshot). The group's latest run provides the time window and the asset-id snapshot for the
+    honest membership-change notice: if assets moved in or out of the group since that run, the
+    report SAYS so and never silently mixes them in. A never-assessed group has no report - this
+    raises GroupError with the honest message."""
+    from ..reports import exports, render
+
+    g = get_group(ws, gid)
+    run_meta = latest_run_for_group(ws, gid)
+    if run_meta is None:
+        raise GroupError(f"group '{g['name']}' has not been assessed yet: there is no report to generate")
+    r = workspace_run_for_group(ws, gid, run_meta)
 
     # membership-change notice: the run's snapshot (in the run blob's scope) vs the group's current membership
     snap_ids = set(_run_snapshot_ids(ws, gid))
@@ -302,8 +328,9 @@ def generate_group_report(ws: Workspace, gid: str) -> dict:
     out_dir = reports_dir(ws, gid)
     out_dir.mkdir(parents=True, exist_ok=True)
     written = []
-    for fname, text in (("report.md", render.markdown(r)), ("summary.md", render.summary_markdown(r)),
-                        ("report.html", render.html_report(r)), ("inventory.csv", exports.inventory_csv(r)),
+    cls = str(ws.get_setting("report_classification", "Confidential"))
+    for fname, text in (("report.md", render.markdown(r, classification=cls)), ("summary.md", render.summary_markdown(r, classification=cls)),
+                        ("report.html", render.html_report(r, classification=cls)), ("inventory.csv", exports.inventory_csv(r)),
                         ("coverage.csv", exports.coverage_csv(r)), ("findings.sarif", exports.sarif(r)),
                         ("cbom.cdx.json", exports.cbom(r)), ("findings.siem.jsonl", exports.siem_jsonl(r)),
                         ("cmdb.csv", exports.cmdb_csv(r)), ("run.json", exports.to_json(r))):

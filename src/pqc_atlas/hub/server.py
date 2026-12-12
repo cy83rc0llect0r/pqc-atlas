@@ -39,6 +39,22 @@ MAX_UPLOAD = 200 * 1024 * 1024
 LOOPBACK = {"127.0.0.1", "localhost", "[::1]"}
 
 
+def _truthy(name: str) -> bool:
+    import os
+    return os.environ.get(name, "").lower() in ("1", "true", "yes")
+
+
+def _session_cookie(sid: str, clear: bool = False) -> str:
+    """The login cookie. Secure is set when the deployer says the hub is served over TLS
+    (PQC_ATLAS_COOKIE_SECURE=1, e.g. behind an Ingress that terminates TLS); never otherwise, so plain
+    http://localhost keeps working."""
+    c = f"cs_session={'' if clear else sid}; HttpOnly; SameSite=Strict; Path=/"
+    c += "; Max-Age=0" if clear else "; Max-Age=604800"
+    if _truthy("PQC_ATLAS_COOKIE_SECURE"):
+        c += "; Secure"
+    return c
+
+
 class ApiError(Exception):
     def __init__(self, code: int, msg: str):
         super().__init__(msg)
@@ -75,10 +91,12 @@ class App:
         self.bootstrap_token = None                          # multi-user mode: one-time admin setup, cleared after use
         self._local = threading.local()                      # per-thread Ctx binding (each request thread serves one user)
         self._ctxs: dict = {}
+        self._ctx_lock = threading.Lock()                    # two requests of one user must never build two workspaces/job tables
         ctx = Ctx(ws, vault)
         S.rollup(ws)                                        # tidy results stored by earlier versions
         self._ctxs["local"] = ctx
         self._default = ctx
+        ctx.jobs.bind_thread = lambda c=ctx: self.bind(c)
 
     # -- per-request context ------------------------------------------------------------------------------
     def bind(self, ctx: Ctx):
@@ -86,19 +104,31 @@ class App:
 
     @property
     def ctx(self) -> Ctx:
-        return getattr(self._local, "ctx", None) or self._default
+        bound = getattr(self._local, "ctx", None)
+        if bound is not None:
+            return bound
+        if self.accounts is not None:
+            # Multi-user: there is NO default workspace to fall back to. A code path that reaches a workspace
+            # without an authenticated user bound to the thread fails closed instead of reading someone's data.
+            raise ApiError(401, "login required")
+        return self._default
 
     def ctx_for(self, uid: str) -> Ctx:
         """The authenticated user's Ctx, built once and cached. In multi-user mode each user's workspace is
         its own directory under the data root; nothing is ever shared between users."""
-        if uid in self._ctxs:
-            return self._ctxs[uid]
-        ws = Workspace(self.user_root / uid)
-        vault = Vault(ws, self.passphrase)
-        ctx = Ctx(ws, vault)
-        S.rollup(ws)
-        self._ctxs[uid] = ctx
-        return ctx
+        ctx = self._ctxs.get(uid)
+        if ctx is not None:
+            return ctx
+        with self._ctx_lock:
+            ctx = self._ctxs.get(uid)
+            if ctx is None:
+                ws = Workspace(self.user_root / uid)
+                vault = Vault(ws, self.passphrase)
+                ctx = Ctx(ws, vault)
+                ctx.jobs.bind_thread = lambda c=ctx: self.bind(c)     # background jobs run on their own threads: without this their app.ws is the DEFAULT workspace, not this user's
+                S.rollup(ws)
+                self._ctxs[uid] = ctx
+            return ctx
 
     # legacy attribute surface: handlers keep using app.ws / app.vault / app.jobs; each request thread sees
     # only the Ctx bound for the user it is serving (default = the single local-mode workspace)
@@ -127,7 +157,15 @@ class App:
         if path == "/api/auth/state":                    # pre-login: which mode is this hub in?
             return self.auth_state()
         if path == "/api/auth/tokens":
-            return self.auth_tokens(getattr(self._local, "user", {}).get("id", "") if self.accounts else "", "GET", None, None)
+            return self.auth_tokens((getattr(self._local, "user", None) or {}).get("id", "") if self.accounts else "", "GET", None, None)
+        if path == "/api/auth/sessions":
+            if self.accounts is None:
+                raise ApiError(400, "sessions exist only in multi-user mode")
+            return {"sessions": self.accounts.list_sessions((getattr(self._local, "user", None) or {}).get("id", ""))}
+        if path == "/api/admin/users":
+            return self.admin_users("GET", None, None)
+        if path == "/api/admin/audit":
+            return self.admin_audit()
         if path == "/api/capabilities":
             try:
                 import paramiko  # noqa: F401
@@ -143,13 +181,17 @@ class App:
             return {"config": LLM.config(ws), "providers": LLM.PROVIDERS, "reports": LLM.reports(ws)}
         if path == "/api/settings":
             return {"inaccessible_is_failure": ws.get_setting("inaccessible_is_failure", True), "hndl_horizon_years": ws.get_setting("hndl_horizon_years", 10),
-                    "scan_parallel": ws.get_setting("scan_parallel", 3), "scan_retries": ws.get_setting("scan_retries", 3)}
+                    "scan_parallel": ws.get_setting("scan_parallel", 3), "scan_retries": ws.get_setting("scan_retries", 3),
+                    "report_classification": ws.get_setting("report_classification", "Confidential")}
         if path == "/api/summary":
             return S.dashboard(ws) | {"version": __version__, "vault_mode": self.vault.mode}
         if path == "/api/assets":
             return S.list_assets(ws, q("q"), q("type"), q("coverage"), q("exposure"), q("owner"), q("team"), q("cdn"), int(q("limit", "500")), int(q("offset", "0")), q("children") == "1", q("group"))
         if path == "/api/groups":
-            return {"groups": G.list_groups(ws)}
+            gs = G.list_groups(ws)
+            for g in gs:
+                g["report"] = G.report_files(ws, g["id"])
+            return {"groups": gs}
         m = re.fullmatch(r"/api/groups/([\w.:-]+)", path)
         if m:
             try:
@@ -158,37 +200,34 @@ class App:
                 return {"group": g, "last_run": run, "assessed": bool(run)}
             except G.GroupError as e:
                 raise ApiError(404, str(e)) from None
-        m = re.fullmatch(r"/api/groups/([\w.:-]+)/report", path)
-        if m:
-            # report generation is slow (all formats): run as a background job with progress
-            gid = m[1]
-            def gen(job, st):
-                st["detail"] = "Rendering every report format for the group"
-                return G.generate_group_report(self.ws, gid)
-            j = self.jobs.start_bg(f"Generate group report", gen, "Generate")
-            return {"job_id": j.id}
         m = re.fullmatch(r"/api/groups/([\w.:-]+)/report/archive", path)
         if m:
             # all report formats for the group as ONE zip (stakeholders get a single file)
             import io as _io
             import zipfile as _zf
             try:
-                info = G.generate_group_report(self.ws, m[1])
+                g = G.get_group(self.ws, m[1])
+                d = G.reports_dir(self.ws, m[1])
             except G.GroupError as e:
                 raise ApiError(404, str(e)) from None
-            g = G.get_group(self.ws, m[1])
+            names = [f["name"] for f in G.report_files(self.ws, m[1])["files"]]
+            if not names:                                    # downloading never generates (that is slow, and runs as a background job)
+                raise ApiError(404, "no report yet for this group: generate it first")
             buf = _io.BytesIO()
             with _zf.ZipFile(buf, "w", _zf.ZIP_DEFLATED) as z:
-                for fname in info["files"]:
-                    z.write(G.reports_dir(self.ws, m[1]) / fname, arcname=f"{g['name']}/{fname}")
+                for fname in names:
+                    z.write(d / fname, arcname=f"{g['name']}/{fname}")
             return "application/zip", buf.getvalue()
         m = re.fullmatch(r"/api/groups/([\w.:-]+)/report/([\w.\-]+)", path)
         if m:
             # serve the generated file from the group's folder (no regeneration on download);
             # the Reports page generates/refreshes via the POST /report endpoint
-            d = G.reports_dir(self.ws, m[1])
+            try:
+                d = G.reports_dir(self.ws, m[1])
+            except G.GroupError as e:
+                raise ApiError(404, str(e)) from None
             f = d / m[2]
-            if not f.is_file():
+            if m[2].startswith(".") or not f.is_file():
                 raise ApiError(404, "no report yet for this group: open Reports, pick the group and generate it first")
             return mimetypes.guess_type(f.name)[0] or "application/octet-stream", f.read_bytes()
         m = re.fullmatch(r"/api/assets/([\w.:-]+)", path)
@@ -199,6 +238,11 @@ class App:
                 raise ApiError(404, "unknown asset") from None
         if path == "/api/types":
             return {"types": ws.list_types()}
+        if path == "/api/findings/causes":
+            try:
+                return S.root_cause_view(ws, q("group"))
+            except G.GroupError as e:
+                raise ApiError(404, str(e)) from None
         if path == "/api/findings":
             return S.list_findings(ws, q("q"), q("status"), q("priority"), q("track"), q("asset"), q("owner"), q("team"), q("confidence"), q("usage_state"),
                                   int(q("limit", "500")), int(q("offset", "0")), q("closed") == "1", page_by_group=True,
@@ -320,12 +364,77 @@ class App:
         return {"user": user, "sid": sid}
 
     def auth_login(self, username: str, password: str) -> dict:
+        from .accounts import LoginLocked
         if self.accounts is None:
             raise ApiError(400, "this hub is in single-user mode: open the URL printed at startup")
-        user = self.accounts.verify_login(username, password)
+        ip = getattr(self._local, "ip", "")
+        try:
+            user = self.accounts.verify_login(username, password, ip)
+        except LoginLocked as e:
+            self.accounts.audit(str(username)[:60], "login.locked", ip=ip)
+            raise ApiError(429, str(e)) from None
         if not user:
+            self.accounts.audit(str(username)[:60], "login.failed", ip=ip)
             raise ApiError(401, "wrong username or password")
+        self.accounts.audit(user["username"], "login.ok", ip=ip)
         return {"user": user, "sid": self.accounts.open_session(user["id"])}
+
+    # -- user administration (multi-user mode, administrators only) -------------------------------------------
+    def _admin(self) -> dict:
+        if self.accounts is None:
+            raise ApiError(400, "user administration exists only in multi-user mode")
+        u = getattr(self._local, "user", None) or {}
+        if not u.get("is_admin"):
+            raise ApiError(403, "administrator rights required")
+        return u
+
+    def admin_users(self, method: str, uid: str | None, body: dict | None) -> dict:
+        from .accounts import LastAdmin
+        me = self._admin()
+        ip = getattr(self._local, "ip", "")
+        body = body or {}
+        try:
+            if method == "GET":
+                return {"users": self.accounts.list_users(), "me": me["id"]}
+            if method == "POST":
+                u = self.accounts.create_user(str(body.get("username") or ""), str(body.get("password") or ""), bool(body.get("is_admin")))
+                self.accounts.audit(me["username"], "user.create", u["username"], ip, "admin" if u["is_admin"] else "user")
+                return {"user": u}
+            # PATCH
+            target = self.accounts.get_user(uid or "")
+            if not target:
+                raise ApiError(404, "unknown user")
+            if "password" in body:
+                self.accounts.set_password(target["id"], str(body["password"]))
+                self.accounts.audit(me["username"], "user.password_reset", target["username"], ip)
+            if "is_admin" in body or "disabled" in body:
+                if target["id"] == me["id"] and body.get("disabled"):
+                    raise ApiError(400, "you cannot disable your own account")
+                target = self.accounts.update_user(target["id"], is_admin=body.get("is_admin"), disabled=body.get("disabled"))
+                self.accounts.audit(me["username"], "user.update", target["username"], ip,
+                                    f"admin={bool(target['is_admin'])} disabled={bool(target['disabled'])}")
+            return {"user": self.accounts.get_user(target["id"])}
+        except LastAdmin as e:
+            raise ApiError(409, str(e)) from None
+        except KeyError:
+            raise ApiError(404, "unknown user") from None
+        except ValueError as e:
+            raise ApiError(400, str(e)) from None
+
+    def admin_audit(self) -> dict:
+        self._admin()
+        return {"events": self.accounts.list_audit(300)}
+
+    def auth_password(self, body: dict, sid: str) -> dict:
+        if self.accounts is None:
+            raise ApiError(400, "passwords exist only in multi-user mode")
+        u = getattr(self._local, "user", None) or {}
+        try:
+            self.accounts.change_own_password(u.get("id", ""), str(body.get("old") or ""), str(body.get("new") or ""), keep_session=sid or "")
+        except ValueError as e:
+            raise ApiError(400, str(e)) from None
+        self.accounts.audit(u.get("username", ""), "password.change", ip=getattr(self._local, "ip", ""))
+        return {"ok": True}
 
     def auth_tokens(self, uid: str, method: str, body: dict | None, tid: str | None) -> dict:
         if self.accounts is None:
@@ -339,18 +448,23 @@ class App:
         raise ApiError(404, "unknown token")
 
     def post(self, path: str, body: dict | None, raw: bytes | None, headers):
-        ws = self.ws
         body = body or {}
+        # the pre-login routes run before any user (and so any workspace) is bound to the thread
         if path == "/api/auth/login":
             r = self.auth_login(str(body.get("username") or ""), str(body.get("password") or ""))
-            return {"user": r["user"], "sid": r["sid"], "set_cookie": f"cs_session={r['sid']}; HttpOnly; SameSite=Strict; Path=/"}
+            return {"user": r["user"], "sid": r["sid"], "set_cookie": _session_cookie(r["sid"])}
         if path == "/api/auth/bootstrap":
             r = self.auth_bootstrap(str(body.get("setup") or ""), str(body.get("username") or ""), str(body.get("password") or ""))
-            return {"user": r["user"], "sid": r["sid"], "set_cookie": f"cs_session={r['sid']}; HttpOnly; SameSite=Strict; Path=/"}
+            return {"user": r["user"], "sid": r["sid"], "set_cookie": _session_cookie(r["sid"])}
         if path == "/api/auth/logout":
             return {"ok": True}
+        ws = self.ws
+        if path == "/api/auth/password":
+            return self.auth_password(body, getattr(self._local, "sid", ""))
+        if path == "/api/admin/users":
+            return self.admin_users("POST", None, body)
         if path == "/api/auth/tokens":
-            return self.auth_tokens(getattr(self._local, "user", {}).get("id", "") if self.accounts else "", "POST", body, None)
+            return self.auth_tokens((getattr(self._local, "user", None) or {}).get("id", "") if self.accounts else "", "POST", body, None)
         if path == "/api/upload":
             fn = re.sub(r"[\r\n\x00/\\]", "_", headers.get("X-Filename", "upload"))[:200] or "upload"
             if not raw:
@@ -450,7 +564,20 @@ class App:
             if not ws.one("SELECT 1 FROM sources WHERE id=?", (src,)):
                 ws.x("INSERT INTO sources(id,kind,name,created) VALUES(?,?,?,?)", (src, "manual", "Manual entry", S.now_iso()))
             grp = body.get("group") or ""
-            return {"job_id": self.jobs.start_bulk_add(items, grp).id, "recognised": len(items)}
+            lookup = None
+            if body.get("subdomains"):
+                from . import subdomains as SD
+                import ipaddress
+
+                def _is_ip(x: str) -> bool:
+                    try:
+                        ipaddress.ip_address(x)
+                        return True
+                    except ValueError:
+                        return False
+                doms = sorted({SD.clean_domain(str(i.get("name", ""))) for i in items} - {""})
+                lookup = {"domains": [d for d in doms if not _is_ip(d)], "ports": str(body.get("ports") or "").replace(" ", ""), "find": SD.find}
+            return {"job_id": self.jobs.start_bulk_add(items, grp, lookup).id, "recognised": len(items)}
         if path == "/api/subdomains":
             # crt.sh lookup, up to its 30s timeout: runs in a background job, never in the request thread
             from . import subdomains as SD
@@ -588,6 +715,9 @@ class App:
             for k in ("hndl_horizon_years",):
                 if k in body:
                     ws.set_setting(k, int(body[k]))
+            if "report_classification" in body:
+                label = str(body["report_classification"]).strip()[:40] or "Confidential"
+                ws.set_setting("report_classification", label)
             if "inaccessible_is_failure" in body:
                 ws.set_setting("inaccessible_is_failure", bool(body["inaccessible_is_failure"]))
                 S.reapply_inaccessible_policy(ws)     # stored endpoints and host statuses are re-derived now, not at the next ingest
@@ -625,6 +755,9 @@ class App:
 
     def patch(self, path: str, body: dict):
         ws = self.ws
+        m = re.fullmatch(r"/api/admin/users/([\w-]+)", path)
+        if m:
+            return self.admin_users("PATCH", m[1], body)
         m = re.fullmatch(r"/api/groups/([\w.:-]+)", path)
         if m:
             try:
@@ -681,7 +814,7 @@ class App:
         if m:
             if self.accounts is None:
                 raise ApiError(400, "API tokens exist only in multi-user mode")
-            if not self.accounts.delete_token(getattr(self._local, "user", {}).get("id", ""), m[1]):
+            if not self.accounts.delete_token((getattr(self._local, "user", None) or {}).get("id", ""), m[1]):
                 raise ApiError(404, "unknown token")
             return {"ok": True}
         m = re.fullmatch(r"/api/cdn-ranges/([\w-]+)(?:/(url|manual|bundled))?", path)
@@ -837,10 +970,17 @@ def make_handler(app: App, port_getter):
             return self._resolve_user()[0] is not None
 
         def _origin_ok(self) -> bool:
+            """CSRF defence for state-changing requests. The Origin must be THIS site: same host:port as the
+            Host header the request arrived on (which _host_ok already restricted to loopback or the hosts the
+            deployer named), so it works behind an Ingress under a real hostname and still refuses a foreign
+            page. Local mode additionally keeps the loopback+port rule."""
             o = self.headers.get("Origin")
             if o is None:
                 return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
             u = urlparse(o)
+            host = (self.headers.get("Host") or "").lower()
+            if u.netloc.lower() == host and self._host_ok():
+                return True
             return u.hostname in ("127.0.0.1", "localhost", "::1") and (u.port or 80) == port_getter()
 
         def _send(self, code: int, body: bytes, ctype="application/json", extra: dict | None = None):
@@ -851,6 +991,9 @@ def make_handler(app: App, port_getter):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+            if _truthy("PQC_ATLAS_COOKIE_SECURE"):
+                self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
             self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
@@ -870,10 +1013,15 @@ def make_handler(app: App, port_getter):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
+            self.wfile.write(b"retry: 3000\n\n")                              # reconnect delay for the browser after a dropped stream
             self.wfile.flush()
             last, beat = None, 0
             try:
+                checks = 0
                 while True:
+                    checks += 1
+                    if checks % 20 == 0 and self._resolve_user()[0] is None:      # signed out, disabled or token revoked: end the stream
+                        return
                     snap = json.dumps({"jobs": app.jobs.recent(), "rev": app.ws.rev}, default=str)
                     if snap != last:
                         self.wfile.write(f"data: {snap}\n\n".encode())      # EventSource delivers this as one message
@@ -892,6 +1040,12 @@ def make_handler(app: App, port_getter):
         def _handle(self, method: str):
             u = urlparse(self.path)
             qs = parse_qs(u.query)
+            # keep-alive: one thread serves SEVERAL requests (possibly of different users behind a proxy), so no
+            # per-user binding may survive into the next request
+            app._local.ctx = None
+            app._local.user = None
+            app._local.sid = ""
+            app._local.ip = self.client_address[0]
             try:
                 if not self._host_ok():
                     return self._json(403, {"error": "bad Host header"})
@@ -900,6 +1054,15 @@ def make_handler(app: App, port_getter):
                 # deliberately before the auth gate, and says nothing about users, assets or findings.
                 if path == "/api/health":
                     return self._json(200, {"ok": True, "mode": "multi" if app.accounts is not None else "local"})
+                if path == "/api/ready":
+                    # readiness: the data directory answers a query. Data-free, no credentials.
+                    try:
+                        (app.accounts.list_audit(1) if app.accounts is not None else app.ws.q("SELECT 1"))
+                    except Exception:  # noqa: BLE001
+                        return self._json(503, {"ok": False})
+                    return self._json(200, {"ok": True})
+                if path == "/mcp":
+                    return self._mcp(method)
                 # local mode, FIRST visit: exchange the URL token for a cookie, then drop it from the URL.
                 # This must run before static serving - the printed URL is "/" with ?token=..., which is a static path.
                 if "token" in qs and method == "GET" and app.accounts is None:
@@ -914,19 +1077,24 @@ def make_handler(app: App, port_getter):
                         app._local.user = user
                     return self._static(path)
                 if app.accounts is not None and method == "GET" and path == "/api/auth/state":
+                    app._local.user = user_pre = self._resolve_user()[0]
                     return self._json(200, app.auth_state())             # pre-login: which mode / setup needed
                 user, sid, _ = self._resolve_user()
                 pre_login = (app.accounts is not None and method in ("POST", "PUT", "PATCH", "DELETE")
                              and path in ("/api/auth/login", "/api/auth/bootstrap", "/api/auth/logout"))
                 if not user and not pre_login:
                     return self._json(401, {"error": "login required"})
+                app._local.ip = self.client_address[0]
+                app._local.sid = sid or ""
                 if user:                                                # bind this request thread to the user's own ctx
                     app.bind(app.ctx_for(user["id"]))
                     app._local.user = user
                 if path == "/api/auth/logout" and method == "POST":     # revoke the session server-side, clear the cookie
                     if sid and app.accounts is not None:
                         app.accounts.close_session(sid)
-                    return self._json(200, {"ok": True, **({"set_cookie": "cs_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"} if app.accounts is not None else {})})
+                    if sid and app.accounts is not None:
+                        app.accounts.audit((user or {}).get("username", ""), "logout", ip=self.client_address[0])
+                    return self._json(200, {"ok": True}, {"Set-Cookie": _session_cookie("", clear=True)} if app.accounts is not None else None)
                 if method == "GET" and path == "/api/events":            # live job updates without polling
                     return self._sse()
                 if method != "GET" and not self._origin_ok():
@@ -965,6 +1133,43 @@ def make_handler(app: App, port_getter):
             except Exception as e:  # noqa: BLE001  never leak a traceback or request content
                 return self._json(500, {"error": f"internal error ({type(e).__name__})"})
 
+        def _mcp(self, method: str):
+            """MCP over HTTP (JSON-RPC in a POST body, JSON back). Only an API key in the Authorization header opens
+            it - never a browser cookie - so a web page can never drive it. The request thread is bound to the key
+            owner's own workspace, exactly like the web API."""
+            from . import mcp as M
+            if method != "POST":
+                return self._send(405, b'{"error":"POST JSON-RPC to /mcp"}', "application/json", {"Allow": "POST"})
+            tok = self._bearer()
+            user = None
+            if tok:
+                if app.accounts is None:
+                    if hmac.compare_digest(tok.encode(), app.token.encode()):
+                        user = {"id": "local", "username": "local", "is_admin": True}
+                else:
+                    user = app.accounts.token_user(tok)
+            if not user:
+                return self._send(401, b'{"error":"API key required: Authorization: Bearer <key>"}', "application/json", {"WWW-Authenticate": 'Bearer realm="pqc-atlas"'})
+            if self.headers.get("Origin") is not None and not self._origin_ok():
+                return self._json(403, {"error": "cross-origin request refused"})
+            if app.accounts is not None:
+                app.bind(app.ctx_for(user["id"]))
+            app._local.user = user
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_JSON:
+                return self._json(413, {"error": "body too large"})
+            try:
+                msg = json.loads(self.rfile.read(n) or b"{}")
+            except json.JSONDecodeError:
+                return self._json(400, M._err(None, -32700, "parse error"))
+            ip = self.client_address[0]
+            audit = (lambda actor, act, tgt, det: app.accounts.audit(user["username"], act, tgt, ip, det)) if app.accounts is not None else None
+            tools = M.McpTools(app, user["username"], audit)
+            out = [r for r in (M.handle(m, tools) for m in msg) if r] if isinstance(msg, list) else M.handle(msg, tools)
+            if not out:
+                return self._send(202, b"", "application/json")
+            return self._json(200, out)
+
         def _static(self, path: str):
             rel = "index.html" if path in ("/", "") else path.lstrip("/")
             p = (STATIC / rel).resolve()
@@ -980,7 +1185,30 @@ def make_handler(app: App, port_getter):
     return H
 
 
+def _seed_admin_from_env(app: "App") -> str:
+    """Unattended first start (Kubernetes): PQC_ATLAS_ADMIN_USER plus PQC_ATLAS_ADMIN_PASSWORD (or
+    PQC_ATLAS_ADMIN_PASSWORD_FILE, a mounted Secret) create the first administrator once, only while the hub
+    has no users. The password is never printed or logged. -> the username created, else ''."""
+    import os
+    user = os.environ.get("PQC_ATLAS_ADMIN_USER", "").strip()
+    pw = os.environ.get("PQC_ATLAS_ADMIN_PASSWORD", "")
+    pwf = os.environ.get("PQC_ATLAS_ADMIN_PASSWORD_FILE", "")
+    if pwf and not pw:
+        try:
+            pw = Path(pwf).read_text().strip()
+        except OSError:
+            return ""
+    if not user or not pw or app.accounts.has_users:
+        return ""
+    u = app.accounts.create_user(user, pw, is_admin=True)
+    app.ctx_for(u["id"])
+    app.accounts.audit("system", "user.create", u["username"], "", "first administrator from environment")
+    app.bootstrap_token = None
+    return u["username"]
+
+
 def serve(data_dir: str, host: str = "127.0.0.1", port: int = 8765, passphrase: str | None = None, token: str | None = None, open_browser: bool = False, multi_user: bool = False):
+    J.BLOCK_PRIVATE_TARGETS = bool(multi_user) and not _truthy("PQC_ATLAS_ALLOW_PRIVATE_TARGETS")
     from .accounts import Accounts
     root = Path(data_dir)
     accounts, user_root, bootstrap = None, None, None
@@ -994,9 +1222,16 @@ def serve(data_dir: str, host: str = "127.0.0.1", port: int = 8765, passphrase: 
         vault = Vault(ws, passphrase)
         app = App(ws, vault, token or secrets.token_urlsafe(24), accounts=accounts, user_root=user_root, passphrase=passphrase)
         app.bootstrap_token = secrets.token_urlsafe(24)
+        seeded = _seed_admin_from_env(app)
         url = f"http://{host}:{port}/?setup={app.bootstrap_token}"
-        print(f"pqc_atlas hub (multi-user): {root}\nUsers: {user_root} (one sealed workspace per user)\n"
-              f"Create the first administrator: {url}\nThis link works once, then login is at /#/login. Ctrl-C to stop.", flush=True)
+        if seeded:
+            print(f"pqc_atlas hub (multi-user): {root}\nUsers: {user_root} (one sealed workspace per user)\n"
+                  f"Administrator '{seeded}' created from the environment; log in at /#/login. Ctrl-C to stop.", flush=True)
+        elif accounts.has_users:
+            print(f"pqc_atlas hub (multi-user): {root}\nUsers: {user_root} (one sealed workspace per user)\nLogin is at /#/login. Ctrl-C to stop.", flush=True)
+        else:
+            print(f"pqc_atlas hub (multi-user): {root}\nUsers: {user_root} (one sealed workspace per user)\n"
+                  f"Create the first administrator: {url}\nThis link works once, then login is at /#/login. Ctrl-C to stop.", flush=True)
         if host not in ("127.0.0.1", "localhost", "::1"):
             print("WARNING: bound to a non-loopback address. Put it behind TLS (there is no built-in TLS).", flush=True)
         if open_browser:
@@ -1054,12 +1289,4 @@ def _serve_loop(app: App, host: str, port: int) -> int:
         app.accounts.close()
     else:
         app.ws.close()
-    return 0
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.server_close()
-        ws.close()
     return 0

@@ -5,8 +5,8 @@ Thanks for helping make crypto inventory honest. Issues and pull requests are we
 ## Set up
 
 ```bash
-git clone https://github.com/cy83rc0llect0r/PQS-Atlas.git
-cd PQS-Atlas
+git clone https://github.com/cy83rc0llect0r/pqc-atlas.git
+cd pqc-atlas
 python3 -m venv .venv
 source .venv/bin/activate          # Windows (PowerShell): .venv\Scripts\Activate.ps1
 python -m pip install -e ".[yaml,test]"

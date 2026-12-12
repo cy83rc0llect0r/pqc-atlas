@@ -244,20 +244,27 @@ def _signature_trust(f: Finding, s: Settings) -> tuple[bool, list[str], str]:
 
 def _actionability(f: Finding, owner: str, track: str = "") -> str:
     """Who can act and how - separate from the tier; the tier NEVER changes because of it.
-    yes_config_change        - enable/upgrade a hybrid group or library on this server (config or library upgrade)
-    yes_replace_or_reissue    - own PKI, own code signing, own firmware, own SSH host keys: reissue/replace
+    yes_config_change        - enable/upgrade a hybrid group or library, or fix a classical weakness, on this server
+    yes_replace_or_reissue    - the organisation's own certificate, key material, PKI or code signing:
+                                reissue/replace. Anything on the organisation's own server or certificate
+                                is actionable by you - it never lands under "track the third party".
     no_third_party           - public CA chain or vendor-managed service: track the owner's migration plan
     none_yet_no_deployable_standard - only when a deployable alternative provably does not exist
                               (never auto-assigned: the tool cannot prove a negative; manual/context use only)
     unknown                  - not determined. No claim is made about whether public CAs can issue
                               post-quantum certificates (not verified from a primary source)."""
-    if f.quantum_class != "shor_vulnerable":
-        # a CLASSICAL weakness (deprecated protocol, broken cipher) is fixed by a configuration change
-        # on that server - it is actionable even though it is not a PQC-migration item
-        if track == "classical_hygiene" and f.classical_risk.level in ("high", "critical"):
-            return "yes_config_change"
-        return "unknown"
     purposes = f.purpose.split("|")
+    if "signature" in purposes and f.quantum_class == "shor_vulnerable":
+        # the organisation's own certificate, key material or signing identity is actionable by you
+        # (reissue/replace - defect: own weak keys never land under "track the third party");
+        # a public CA chain or vendor-managed identity is the third party's to migrate
+        return "no_third_party" if owner in ("issuing_ca", "third_party") else "yes_replace_or_reissue"
+    if track == "classical_hygiene":
+        # a classical weakness (deprecated protocol, broken cipher, expired/wrong certificate) is fixed
+        # by a change on that server - actionable even though it is not a PQC-migration item
+        return "yes_config_change"
+    if f.quantum_class != "shor_vulnerable":
+        return "unknown"
     if any(p in ("key_establishment", "encryption") for p in purposes):
         rl = f.migration_readiness.level
         if rl in ("classical_upgradable", "classical_requires_stack_upgrade", "classical_blocked_code_change"):
@@ -265,13 +272,6 @@ def _actionability(f: Finding, owner: str, track: str = "") -> str:
         if rl == "classical_blocked_vendor":
             return "no_third_party"
         return "unknown"
-    if "signature" in purposes:
-        if owner in ("issuing_ca", "third_party"):
-            return "no_third_party"
-        tags = set(f.attrs.get("trust_tags") or [])
-        if tags & {"code_signing", "firmware_signing", "secure_boot", "device_identity"} or tags & {"root_ca", "intermediate_ca"}:
-            return "yes_replace_or_reissue"
-        return "unknown"       # e.g. a leaf certificate: reissue depends on the CA's PQC offering (unknown)
     return "unknown"
 
 
@@ -444,6 +444,10 @@ def _readiness(f: Finding) -> Rating:
             return Rating("classical_fix_required", ["the endpoint presents a default placeholder certificate; its identity cannot be authenticated"])
         if f.algorithm == "CERT-HOSTNAME-MISMATCH":
             return Rating("classical_fix_required", ["the presented certificate does not cover the requested hostname"])
+        if f.algorithm in ("CERT-EXPIRED", "CERT-NOT-YET-VALID", "CERT-EXPIRING-SOON"):
+            return Rating("classical_fix_required", ["the certificate's validity window is broken or ending: renew before it blocks the service"])
+        if f.algorithm == "CERT-UNTRUSTED-CHAIN":
+            return Rating("classical_fix_required", ["the presented chain does not validate: every verifying client rejects the handshake"])
         if f.classical_risk.level in ("high", "critical"):
             return Rating("classical_fix_required", ["deprecated/broken protocol version: disable irrespective of quantum migration"])
         return Rating("not_applicable", ["protocol-version finding; readiness is carried by key-establishment/signature findings"])
@@ -469,39 +473,314 @@ def _confidence(f: Finding) -> str:
 
 TIERS = ["P0", "P1", "P2", "P3", "P4"]
 
+# P0-P4 = Critical/High/Medium/Low/Info. The single source of truth for severity: docs/RISK_METHODOLOGY.md
+# and the report appendix are GENERATED from this table (tests enforce they stay in sync).
+SEVERITY_LABELS = {"P0": "Critical", "P1": "High", "P2": "Medium", "P3": "Low", "P4": "Info"}
 
-def _bump(tier: str, n: int, floor: str = "P0") -> str:
-    i = max(TIERS.index(floor), TIERS.index(tier) - n)
-    return TIERS[i]
+# Each rule states its (external, internal) tier. "external_only": True means the condition itself
+# requires external reachability (the internal tier is never applied). EVERY finding ends up with
+# exactly one rule from this table (out["rule"]): the quantum rules and the fallback rules are
+# evaluated by the Rule C / Rule D / fallback logic below rather than by a predicate, but their
+# tiers come from THIS table so the documentation can never drift from the engine.
+SEVERITY_RULES = [
+    {"id": "expired-certificate", "label": "Expired certificate",
+     "condition": "the certificate's validity window ended before the scan date", "tiers": ("P0", "P1")},
+    {"id": "not-yet-valid-certificate", "label": "Certificate not yet valid",
+     "condition": "the certificate's validity window starts after the scan date", "tiers": ("P0", "P1")},
+    {"id": "null-anon-export-cipher", "label": "NULL / anonymous / EXPORT cipher suite accepted",
+     "condition": "the server accepts a suite with no encryption (NULL), no authentication (anonymous DH), "
+                  "or deliberately weakened EXPORT-grade cryptography", "tiers": ("P0", "P1")},
+    {"id": "sslv2-sslv3", "label": "SSLv2 / SSLv3 accepted",
+     "condition": "the server accepts a cryptographically broken protocol version", "tiers": ("P0", "P1")},
+    {"id": "hostname-mismatch", "label": "Hostname mismatch",
+     "condition": "the presented certificate does not cover the scanned hostname", "tiers": ("P1", "P1")},
+    {"id": "self-signed-placeholder", "label": "Placeholder / self-signed certificate",
+     "condition": "a self-signed non-CA (default/placeholder) certificate is served", "tiers": ("P1", "P1")},
+    {"id": "untrusted-chain", "label": "Untrusted or incomplete chain",
+     "condition": "the presented chain failed certificate verification for a reason the leaf certificate does "
+                  "not already explain (unknown issuer, incomplete chain); the verify_error is recorded as evidence",
+     "tiers": ("P1", "P1")},
+    {"id": "expires-14-days", "label": "Expires within 14 days",
+     "condition": "the certificate's remaining validity is 14 days or less", "tiers": ("P1", "P1")},
+    {"id": "weak-classical-key", "label": "Classical key below minimum strength",
+     "condition": "RSA < 2048 bits, finite-field DH < 2048 bits, EC curve < 224 bits, DSA < 2048 bits, "
+                  "or a symmetric key below 128 bits", "tiers": ("P1", "P1")},
+    {"id": "sha1-md5-certificate-signature", "label": "SHA-1 / MD5 certificate signature",
+     "condition": "a leaf or intermediate certificate is signed with SHA-1 or MD5 "
+                  "(a trust anchor's self-signature is hygiene only, not this rule)", "tiers": ("P1", "P1")},
+    {"id": "rc4-3des", "label": "RC4, DES or 3DES accepted",
+     "condition": "the server accepts a broken (RC4, DES) or deprecated (3DES) bulk cipher", "tiers": ("P1", "P1")},
+    {"id": "hmac-md5", "label": "HMAC-MD5",
+     "condition": "HMAC-MD5 is used as a record/connection MAC: MD5 is broken and HMAC-MD5 must not be used",
+     "tiers": ("P1", "P1")},
+    {"id": "tls10-tls11", "label": "TLS 1.0 / TLS 1.1 enabled",
+     "condition": "the server accepts a deprecated protocol version (RFC 8996)", "tiers": ("P2", "P2")},
+    {"id": "expires-30-days", "label": "Expires within 30 days",
+     "condition": "the certificate's remaining validity is 15-30 days", "tiers": ("P2", "P2")},
+    {"id": "static-rsa-key-transport", "label": "Static RSA key transport",
+     "condition": "cipher suites without forward secrecy (static RSA key transport) are accepted", "tiers": ("P2", "P2")},
+    {"id": "no-hybrid-external", "label": "No hybrid key exchange on an external endpoint",
+     "condition": "an externally reachable endpoint negotiates classical key establishment only "
+                  "(no hybrid/PQ group observed on that endpoint)", "tiers": ("P2", "P2"), "external_only": True},
+    {"id": "hndl-high-key-establishment", "label": "HNDL-high quantum-vulnerable key establishment",
+     "condition": "quantum-vulnerable key establishment protecting data with a long confidentiality requirement "
+                  "(Rule C: P1 external, P2 internal; P1 internal only with top-class data sensitivity)",
+     "tiers": ("P1", "P2")},
+    {"id": "hndl-medium-key-establishment", "label": "HNDL-medium quantum-vulnerable key establishment",
+     "condition": "quantum-vulnerable key establishment with an evidence-backed medium confidentiality lifetime "
+                  "(Rule C: P2 external, P3 internal)", "tiers": ("P2", "P3")},
+    {"id": "hndl-low-key-establishment", "label": "Short confidentiality lifetime",
+     "condition": "quantum-vulnerable key establishment with an evidence-backed SHORT confidentiality lifetime "
+                  "(Rule C: P3)", "tiers": ("P3", "P3")},
+    {"id": "hndl-unknown-key-establishment", "label": "Unknown confidentiality lifetime (observation)",
+     "condition": "quantum-vulnerable key establishment whose confidentiality lifetime is UNKNOWN: an informational "
+                  "observation carrying the needs-context flag (record retention/sensitivity to rank it), not a "
+                  "ranked finding - the negotiated classical curve itself is not a defect", "tiers": ("P4", "P4")},
+    {"id": "long-lived-quantum-signature", "label": "Long-lived quantum-vulnerable signature / trust anchor",
+     "condition": "a Shor-vulnerable signature/trust anchor that is long-lived, reaches past the policy profile's "
+                  "deprecation date, and has CONFIRMED active trust (Rule D)", "tiers": ("P2", "P2")},
+    {"id": "cbc-suites", "label": "CBC-mode cipher suites",
+     "condition": "MAC-then-encrypt CBC suites are accepted (padding-oracle class attacks); prefer AEAD suites",
+     "tiers": ("P3", "P3")},
+    {"id": "hmac-sha1", "label": "HMAC-SHA-1",
+     "condition": "HMAC-SHA-1 is used as a record/connection MAC", "tiers": ("P3", "P3")},
+    {"id": "quantum-signature-no-urgent-driver", "label": "Quantum-vulnerable signature, no urgent driver",
+     "condition": "a Shor-vulnerable signature/trust component that does not meet the long-lived + "
+                  "horizon-reaching + confirmed-trust criteria (Rule D)", "tiers": ("P3", "P3")},
+    {"id": "other-classical-weakness", "label": "Other classical weakness (high/critical)",
+     "condition": "any other classical high/critical weakness not covered by a specific rule above "
+                  "(fallback: the reason text states the weakness)", "tiers": ("P1", "P1")},
+    {"id": "minor-classical-weakness", "label": "Minor classical weakness (medium/low)",
+     "condition": "any other classical medium/low weakness not covered by a specific rule above "
+                  "(fallback: the reason text states the weakness)", "tiers": ("P3", "P3")},
+    {"id": "unresolved-algorithm", "label": "Unresolved algorithm",
+     "condition": "the algorithm could not be classified: analyst triage required", "tiers": ("P3", "P3")},
+    {"id": "component-without-pqc-offering", "label": "Component without PQC offering",
+     "condition": "a library/component whose version has no known PQC offering", "tiers": ("P3", "P3")},
+    {"id": "component-capability-unknown", "label": "Component PQC capability unknown",
+     "condition": "the component's PQC capability could not be determined", "tiers": ("P4", "P4")},
+    {"id": "pqc-non-nist-standard", "label": "PQC in use, not a NIST final standard",
+     "condition": "a post-quantum/hybrid algorithm is in use but is not a NIST final standard", "tiers": ("P3", "P3")},
+    {"id": "positive-observation", "label": "Positive observation",
+     "condition": "PQ/hybrid observed in use or a strong primitive: the expected, good outcome, recorded as "
+                  "proof of what was checked - never a statement that the asset is secure overall",
+     "tiers": ("P4", "P4")},
+    {"id": "informational-observation", "label": "Informational observation",
+     "condition": "no actionable risk dimension identified (this is not a statement of PQC safety)",
+     "tiers": ("P4", "P4")},
+]
+
+SEVERITY_RULES_BY_ID = {r["id"]: r for r in SEVERITY_RULES}
+RULE_ORDER = {r["id"]: i for i, r in enumerate(SEVERITY_RULES)}   # report ordering: severity, then rule order
+_QUANTUM_RULES = {"no-hybrid-external", "hndl-high-key-establishment", "hndl-medium-key-establishment",
+                  "hndl-low-key-establishment", "hndl-unknown-key-establishment", "long-lived-quantum-signature",
+                  "quantum-signature-no-urgent-driver", "unresolved-algorithm",
+                  "component-without-pqc-offering", "component-capability-unknown",
+                  "pqc-non-nist-standard", "positive-observation"}
+
+
+def severity_rules_markdown() -> str:
+    """The rules section used verbatim in docs/RISK_METHODOLOGY.md and checked by tests, so the
+    documented rules can never drift from the code's table."""
+    rows = ["| Rule | Condition | External | Internal |", "|---|---|---|---|"]
+    for r in SEVERITY_RULES:
+        int_tier = "—" if r.get("external_only") else r["tiers"][1]
+        rows.append(f"| **{r['label']}** (`{r['id']}`) | {r['condition']} | {r['tiers'][0]} | {int_tier} |")
+    rows.append("")
+    rows.append("Heuristic evidence caps a finding at P3 (a heuristic may be a false positive). Business "
+                "criticality is a displayed dimension and does not modify the tier. Every finding carries "
+                "exactly one rule from this table; reports order findings by severity, then by this "
+                "table's rule order, then by affected-endpoint count.")
+    return "\n".join(rows)
+
+
+# ------------------------------------------------------------------ rule predicates (structured fields only)
+
+def _r_expired(f: Finding):
+    return f.algorithm == "CERT-EXPIRED", "the certificate's validity window ended before the scan date"
+
+
+def _r_not_yet_valid(f: Finding):
+    return f.algorithm == "CERT-NOT-YET-VALID", "the certificate's validity window starts after the scan date"
+
+
+def _r_weak_suite(f: Finding):
+    cls = f.attrs.get("weak_suite_class")
+    if cls in ("null", "anon", "export"):
+        return True, {"null": "a NULL cipher suite is accepted: the connection has no confidentiality",
+                      "anon": "an anonymous (unauthenticated) suite is accepted: the handshake can be man-in-the-middled",
+                      "export": "an EXPORT-grade suite is accepted: deliberately weakened cryptography"}[cls]
+    return f.algorithm == "NULL-CIPHER", "a NULL cipher suite is accepted: the connection has no confidentiality"
+
+
+def _r_sslv23(f: Finding):
+    if f.attrs.get("protocol_version") in ("SSLv2", "SSLv3") or f.algorithm in ("SSLv2", "SSLv3"):
+        return True, "the server accepts a cryptographically broken protocol version"
+    return False, ""
+
+
+def _r_hostname_mismatch(f: Finding):
+    return f.algorithm == "CERT-HOSTNAME-MISMATCH", "the presented certificate does not cover the scanned hostname"
+
+
+def _r_placeholder(f: Finding):
+    return f.algorithm == "CERT-DEFAULT-FAKE", "a self-signed non-CA (default/placeholder) certificate is served"
+
+
+def _r_untrusted_chain(f: Finding):
+    return f.algorithm == "CERT-UNTRUSTED-CHAIN", "the presented chain failed certificate verification"
+
+
+def _r_expires_14(f: Finding):
+    days = f.attrs.get("days_remaining")
+    if f.algorithm == "CERT-EXPIRING-SOON" and isinstance(days, int) and 0 <= days <= 14:
+        return True, f"the certificate expires in {days} day(s)"
+    return False, ""
+
+
+def _r_expires_30(f: Finding):
+    days = f.attrs.get("days_remaining")
+    if f.algorithm == "CERT-EXPIRING-SOON" and isinstance(days, int) and 14 < days <= 30:
+        return True, f"the certificate expires in {days} day(s)"
+    return False, ""
+
+
+def weak_classical_key(f: Finding) -> tuple[bool, str]:
+    """A classical key below today's minimum strength. Shared by the severity rule and the
+    recommendation builder so the two can never disagree."""
+    bits = f.params.get("key_bits")
+    if f.algorithm == "RSA" and isinstance(bits, int) and bits < 2048:
+        return True, f"RSA-{bits} is below the 2048-bit minimum"
+    if f.algorithm == "DH" and isinstance(bits, int) and bits < 2048:
+        return True, f"finite-field DH {bits} bits is below the 2048-bit minimum"
+    if f.algorithm in ("ECDSA", "ECDH", "EC-KEYTYPE") and isinstance(bits, int) and bits < 224:
+        return True, f"EC curve strength {bits} bits is below 224"
+    if f.algorithm == "DSA" and isinstance(bits, int) and bits < 2048:
+        return True, f"DSA {bits} bits is below the 2048-bit minimum"
+    if f.algorithm == "AES" and isinstance(bits, int) and bits < 128:
+        return True, "AES key below 128 bits"
+    return False, ""
+
+
+def _r_sha1_md5_cert_sig(f: Finding):
+    if f.category not in ("certificate", "trust_store") or "signature" not in f.purpose.split("|"):
+        return False, ""
+    h = f.params.get("hash")
+    if h not in ("SHA-1", "MD5", "MD2", "MD4"):
+        return False, ""
+    tags = set(f.attrs.get("trust_tags") or [])
+    if "root_ca" in tags and f.attrs.get("self_signed"):
+        return False, ""   # a trust anchor's self-signature is not path-validated: hygiene, not this rule
+    return True, f"the certificate signature uses {h} (leaf/intermediate certificates are path-validated)"
+
+
+def _r_rc4_3des(f: Finding):
+    if f.algorithm in ("RC4", "3DES", "DES"):
+        return True, f"{f.algorithm} is a broken or deprecated bulk cipher accepted/offered by the server"
+    return False, ""
+
+
+def _r_tls10_11(f: Finding):
+    if f.attrs.get("protocol_version") in ("TLSv1.0", "TLSv1.1"):
+        return True, f"{f.attrs['protocol_version']} is deprecated (RFC 8996)"
+    return False, ""
+
+
+def _r_static_rsa(f: Finding):
+    if f.attrs.get("static_rsa_key_transport"):
+        return True, "static RSA key transport: no forward secrecy; recorded sessions are exposed if the key ever leaks"
+    return False, ""
+
+
+def _r_no_hybrid_external(f: Finding):
+    if f.exposure.level != "external" or f.pqc_state != "classical_public_key":
+        return False, ""
+    if "key_establishment" not in f.purpose.split("|"):
+        return False, ""
+    if f.attrs.get("endpoint_hybrid_observed") is not False:
+        return False, ""   # only findings that carry the structured observation
+    if f.usage_state not in ("observed_in_use", "configured"):
+        return False, ""
+    return True, "no hybrid/PQ key exchange observed on this externally reachable endpoint; the negotiated key establishment is quantum-vulnerable (HNDL)"
+
+
+def _r_cbc(f: Finding):
+    if f.category == "symmetric" and f.params.get("mode") == "CBC":
+        return True, "CBC-mode cipher suites: MAC-then-encrypt is vulnerable to padding-oracle class attacks; prefer AEAD suites"
+    return False, ""
+
+
+def _r_hmac_sha1(f: Finding):
+    if (f.algorithm == "HMAC" and f.params.get("hash") == "SHA-1") or (f.algorithm == "SHA-1" and f.attrs.get("hmac")):
+        return True, "HMAC-SHA-1 used as a record/connection MAC (not a collision use)"
+    return False, ""
+
+
+def _r_hmac_md5(f: Finding):
+    if (f.algorithm == "HMAC" and f.params.get("hash") == "MD5") or (f.algorithm == "MD5" and f.attrs.get("hmac")):
+        return True, "HMAC-MD5 used as a record/connection MAC: MD5 is broken and HMAC-MD5 must not be used"
+    return False, ""
+
+
+_RULE_MATCHES = {
+    "expired-certificate": _r_expired,
+    "not-yet-valid-certificate": _r_not_yet_valid,
+    "null-anon-export-cipher": _r_weak_suite,
+    "sslv2-sslv3": _r_sslv23,
+    "hostname-mismatch": _r_hostname_mismatch,
+    "self-signed-placeholder": _r_placeholder,
+    "untrusted-chain": _r_untrusted_chain,
+    "expires-14-days": _r_expires_14,
+    "expires-30-days": _r_expires_30,
+    "weak-classical-key": weak_classical_key,
+    "sha1-md5-certificate-signature": _r_sha1_md5_cert_sig,
+    "rc4-3des": _r_rc4_3des,
+    "tls10-tls11": _r_tls10_11,
+    "static-rsa-key-transport": _r_static_rsa,
+    "no-hybrid-external": _r_no_hybrid_external,
+    "cbc-suites": _r_cbc,
+    "hmac-sha1": _r_hmac_sha1,
+    "hmac-md5": _r_hmac_md5,
+}
 
 
 def _priority(f: Finding) -> dict:
+    """Rule-driven severity (SEVERITY_RULES is the single documented table) combined with the
+    quantum track (Rule C / Rule D / components / unresolved), whose behaviour is unchanged.
+    The final tier is the most urgent matched rule; the winning candidate's track decides the
+    remediation track and its rule id is recorded (out["rule"]) so reports can order findings by
+    severity, then by the table's rule order. Business criticality is a displayed dimension and
+    does NOT modify the tier; heuristic evidence caps a finding at P3 (a heuristic may be a false
+    positive). Every outcome carries a rule from the table."""
     ext = f.exposure.level == "external"
-    crit = f.business_criticality in ("high", "critical")
-    # classical track ---------------------------------------------------------
-    cl = f.classical_risk.level
-    classical_tier = None
-    if cl == "critical":
-        classical_tier = "P0" if ext else "P1"
-    elif cl == "high":
-        classical_tier = "P1" if ext else "P2"
-    elif cl == "medium":
-        classical_tier = "P3"
-    # quantum track -------------------------------------------------------------------
+    cand: list[tuple[str, str, list[str], str]] = []   # (tier, track, reasons, rule_id)
+
+    # --- condition rules (the documented table) ------------------------------------------------
+    for rule in SEVERITY_RULES:
+        pred = _RULE_MATCHES.get(rule["id"])
+        if pred is None:
+            continue          # quantum / fallback rules are produced by the branches below
+        ok, why = pred(f)
+        if ok:
+            track = "quantum_migration" if rule["id"] in _QUANTUM_RULES else "classical_hygiene"
+            cand.append((rule["tiers"][0 if ext else 1], track, [why], rule["id"]))
+
+    # --- quantum track (Rule C / Rule D / components / unresolved) ------------------------------
     qtier = None
+    qrule = ""
     qreasons: list[str] = []
-    quantum_unconfirmed = False   # True when the quantum risk is NOT confirmed (weak evidence, unverified trust,
-                                  # or unknown HNDL): business criticality must not lift such a finding to P2
+    quantum_unconfirmed = False   # True when the quantum risk is NOT confirmed (weak evidence, unverified
+                                  # trust, or unknown HNDL): such findings stay at P3 pending context
     if f.pqc_state == "unknown" or f.algorithm == kb.UNKNOWN:
-        qtier = "P3"
+        qtier, qrule = "P3", "unresolved-algorithm"
         qreasons.append("unresolved algorithm: analyst triage required")
     elif f.pqc_state == "component":
         cap = f.attrs.get("pqc_capability")
         if cap == "not_capable":
-            qtier = "P3"
+            qtier, qrule = "P3", "component-without-pqc-offering"
             qreasons.append("component without PQC offering")
         elif cap == "unknown":
-            qtier = "P4"
+            qtier, qrule = "P4", "component-capability-unknown"
     elif f.quantum_class == "shor_vulnerable":
         purposes = f.purpose.split("|")
         conf = any(p in ("key_establishment", "encryption") for p in purposes) and "signature" not in purposes
@@ -511,6 +790,7 @@ def _priority(f: Finding) -> dict:
             # sensitivity never implies medium or high HNDL risk.
             hl = f.hndl.level
             if hl in ("high", "critical"):
+                qrule = "hndl-high-key-establishment"
                 if ext:
                     qtier = "P1"
                     qreasons.append("quantum-vulnerable key establishment/encryption with long confidentiality requirement (HNDL high) on an externally exposed asset; the data is collectable today")
@@ -521,40 +801,54 @@ def _priority(f: Finding) -> dict:
                 else:
                     qtier = "P2"
                     qreasons.append("internal quantum-vulnerable key establishment with long confidentiality requirement (HNDL high); P1 requires top-class data sensitivity (secret or critical)")
-            elif hl == "medium" and ext:
-                qtier = "P2"
-                qreasons.append("quantum-vulnerable key establishment on an externally exposed asset; confidentiality lifetime medium (evidence-backed)")
             elif hl == "medium":
-                qtier = "P3"
-                qreasons.append("internal quantum-vulnerable key establishment; confidentiality lifetime medium (evidence-backed)")
+                qrule = "hndl-medium-key-establishment"
+                if ext:
+                    qtier = "P2"
+                    qreasons.append("quantum-vulnerable key establishment on an externally exposed asset; confidentiality lifetime medium (evidence-backed)")
+                else:
+                    qtier = "P3"
+                    qreasons.append("internal quantum-vulnerable key establishment; confidentiality lifetime medium (evidence-backed)")
             elif hl == "low":
+                qrule = "hndl-low-key-establishment"
                 qtier = "P3"
                 qreasons.append("short confidentiality lifetime")
             else:
-                # unknown (or none without context): never P2 by default - flagged for context instead
-                qtier = "P3"
+                # unknown (or none without context): an informational OBSERVATION, not a ranked
+                # finding - the negotiated classical curve itself is not a defect. It carries the
+                # needs-context flag so recording retention/sensitivity can rank it later.
+                qrule = "hndl-unknown-key-establishment"
+                qtier = "P4"
                 quantum_unconfirmed = True
-                qreasons.append("quantum-vulnerable key establishment; confidentiality lifetime unknown - record the data's retention period and sensitivity to refine this priority (needs context)")
+                qreasons.append("classical key establishment observed (quantum-vulnerable; confidentiality lifetime unknown) - "
+                                "record the data's retention period and sensitivity to rank its harvest-now-decrypt-later priority (needs context)")
         else:
             # Rule D: quantum risk level was set by _signature_trust (high only for long-lived,
             # horizon-reaching, CONFIRMED-trust components; everything else stays medium -> P3)
             if f.quantum_risk.level == "high":
+                qrule = "long-lived-quantum-signature"
                 qtier = "P2"
                 qreasons.append("long-lived quantum-vulnerable signature/trust anchor: " + "; ".join(f.quantum_risk.reasons[1:]))
             else:
+                qrule = "quantum-signature-no-urgent-driver"
                 qtier = "P3"
-                quantum_unconfirmed = True   # trust/long-lived test not met: criticality must not lift it
+                quantum_unconfirmed = True   # trust/long-lived test not met
                 extra = "; ".join(f.quantum_risk.reasons[1:])
                 qreasons.append((extra + "; plan with the PKI roadmap") if extra else "quantum-vulnerable signature/authentication; plan with the PKI roadmap")
         if f.migration_readiness.level.startswith("classical_blocked"):
             # difficulty is recorded in the reasons, never used to hide a finding
             qreasons.append("migration blocked by " + f.migration_readiness.level.replace("classical_blocked_", ""))
     elif f.pqc_state in ("pqc", "hybrid"):
-        qtier = "P4"
-        if f.migration_readiness.level.endswith("_nonstandard"):
+        if (kb.get(f.algorithm) or {}).get("std_status") in ("experimental", "non_nist", "unknown"):
+            # structured check (KB standardisation status), never a readiness-level suffix match.
+            # IETF hybrid DRAFTS (X25519MLKEM768 & co: FIPS 203 components) are the recommended
+            # deployment and stay positive observations - only pre-standard/non-NIST algorithms are P3.
+            qrule = "pqc-non-nist-standard"
             qtier = "P3"
             qreasons.append("PQC in use but algorithm is not a NIST final standard")
         else:
+            qrule = "positive-observation"
+            qtier = "P4"
             # a positive observation still needs an explanation: never an empty "why"
             kind = "a hybrid key exchange that combines classical and post-quantum cryptography" if f.pqc_state == "hybrid" else "a post-quantum algorithm"
             if "key_establishment" in f.purpose.split("|"):
@@ -565,48 +859,47 @@ def _priority(f: Finding) -> dict:
                                "This is the expected, good outcome; it is recorded here as proof of what was checked, not as a problem.")
         if f.usage_state != "observed_in_use":
             qreasons.append("PQC presence not confirmed as negotiated/used")
-    # per-track evidence caps ----------------------------------------------------------------
-    # Weak CLASSICAL evidence caps only the classical track; weak QUANTUM evidence caps only the quantum
-    # track. A confirmed classical critical finding therefore still reaches P0/P1 even when the same
-    # finding's quantum side is weakly evidenced. "Partially confirmed" maps onto the existing
-    # vocabulary as 'inferred' (algorithm observed, exact role/trust-path unverified). The cap only
-    # DEMOTES urgent tiers (P0-P2) to P3; positive observations (P4) are not risks and are never demoted.
-    classical_capped = False
-    if classical_tier and f.evidence_quality in ("heuristic", "declared"):
-        classical_tier = "P3"
-        classical_capped = True
-    quantum_capped = bool(quantum_unconfirmed)
-    if qtier and f.evidence_quality in ("heuristic", "declared", "inferred") and TIERS.index(qtier) < TIERS.index("P3"):
-        qreasons.append(f"quantum evidence '{f.evidence_quality}' (algorithm observed, role/trust-path unverified): capped at P3 until verified")
-        qtier = "P3"
-        quantum_capped = True
-    # per-track business-critical modifier ----------------------------------------------------------------
-    # Classical: bump one tier, floor P0 (unchanged; never lifts a capped track). Quantum: lifts only a
-    # CONFIRMED P3 to P2 - criticality alone never produces a P1 (P1 comes only from the HNDL-high rule),
-    # never lifts an unverified/needs-context finding, and never touches positive observations (P4).
-    if crit:
-        if classical_tier and not classical_capped and classical_tier != "P0":
-            classical_tier = _bump(classical_tier, 1, "P0")
-        if qtier == "P3" and not quantum_capped:
-            qreasons.append(f"business criticality {f.business_criticality}: raised P3->P2 (confirmed quantum risk on a critical asset; never to P1 by criticality alone)")
-            qtier = "P2"
-    # choose ------------------------------------------------------------------------------------
-    cand = [(t, tr) for t, tr in ((classical_tier, "classical_hygiene"), (qtier, "quantum_migration")) if t]
-    capped = any(t == "P1" and f.algorithm in ("CERT-DEFAULT-FAKE", "CERT-HOSTNAME-MISMATCH") for t, _tr in cand)
-    if capped:
-        # a placeholder or hostname-mismatched certificate is a misconfiguration to fix, not an
-        # immediately exploitable weakness: capped at P2 regardless of exposure (never P1)
-        cand = [("P2" if t == "P1" else t, tr) for t, tr in cand]
+    if qtier:
+        cand.append((qtier, "quantum_migration", qreasons, qrule))
+
+    # --- fallbacks when no rule matched (their tiers come from the same table) --------------------
     if not cand:
+        cl = f.classical_risk.level
+        if cl in ("critical", "high"):
+            r = SEVERITY_RULES_BY_ID["other-classical-weakness"]
+            cand.append((r["tiers"][0 if ext else 1], "classical_hygiene",
+                         [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"], r["id"]))
+        elif cl in ("medium", "low"):
+            r = SEVERITY_RULES_BY_ID["minor-classical-weakness"]
+            cand.append((r["tiers"][0 if ext else 1], "classical_hygiene",
+                         [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"], r["id"]))
+
+    if not cand:
+        r = SEVERITY_RULES_BY_ID["informational-observation"]
         reasons = ["no actionable risk dimension identified (this is not a statement of PQC safety)"]
         why = str(f.attrs.get("why") or "").strip()
         if why:
             reasons = [why] + reasons
-        return {"tier": "P4", "track": "informational", "reasons": reasons, "actionability": "unknown"}
-    tier, track = min(cand, key=lambda x: TIERS.index(x[0]))
-    cap_reason = "capped at P2: a wrong or placeholder certificate is a misconfiguration to fix, not an immediately exploitable weakness"
-    reasons = qreasons if track == "quantum_migration" else ([cap_reason] if capped else []) + [f"classical weakness: {'; '.join(f.classical_risk.reasons)}"] + (["externally exposed"] if ext else [])
-    out = {"tier": tier, "track": track, "reasons": reasons, "actionability": _actionability(f, f.attrs.get("remediation_owner") or _remediation_owner(f), track)}
+        return {"tier": "P4", "track": "informational", "reasons": reasons, "actionability": "unknown",
+                "rule": r["id"]}
+
+    # --- evidence caps ------------------------------------------------------------------------------
+    # A heuristic may be a false positive: it caps ANY finding at P3. The quantum track keeps its
+    # stricter cap (heuristic/declared/inferred cap urgent quantum tiers at P3 until verified).
+    if f.evidence_quality == "heuristic":
+        cand = [(("P3", tr, rs + [f"heuristic evidence: capped at P3 (a heuristic may be a false positive)"], rid))
+                if TIERS.index(t) < TIERS.index("P3") else (t, tr, rs, rid) for t, tr, rs, rid in cand]
+    if qtier and f.evidence_quality in ("heuristic", "declared", "inferred") and TIERS.index(qtier) < TIERS.index("P3"):
+        cand = [(("P3", tr, rs + [f"quantum evidence '{f.evidence_quality}' (algorithm observed, role/trust-path unverified): capped at P3 until verified"], rid))
+                if tr == "quantum_migration" else (t, tr, rs, rid) for t, tr, rs, rid in cand]
+        quantum_unconfirmed = True
+
+    # --- choose the most urgent candidate (severity first; ties keep the table's rule order) --------
+    tier, track, reasons, rule_id = min(cand, key=lambda x: (TIERS.index(x[0]), RULE_ORDER.get(x[3], 999)))
+    if track == "classical_hygiene" and ext:
+        reasons = reasons + ["externally exposed"]
+    out = {"tier": tier, "track": track, "reasons": reasons, "rule": rule_id,
+           "actionability": _actionability(f, f.attrs.get("remediation_owner") or _remediation_owner(f), track)}
     if track == "quantum_migration" and f.hndl.level == "unknown" and f.quantum_class == "shor_vulnerable" \
             and any(p in ("key_establishment", "encryption") for p in f.purpose.split("|")) and "signature" not in f.purpose.split("|"):
         out["needs_context"] = True
@@ -615,21 +908,152 @@ def _priority(f: Finding) -> dict:
 
 # --- recommendations -----------------------------------------------------------------------------
 
+# Concrete, per-weakness fix steps with a verification command that must FAIL once the fix is in
+# place. `<endpoint>` is a placeholder the reader fills with the affected host:port - the command
+# itself is the standard openssl s_client probe. No generic "fix this weakness" text exists.
+_PROTO_VERIFY = {
+    "SSLv2": "-ssl2", "SSLv3": "-ssl3", "TLSv1.0": "-tls1", "TLSv1.1": "-tls1_1",
+}
+
+
+def _concrete_classical_fix(f: Finding) -> dict | None:
+    """One concrete remediation per weakness type (never a generic 'fix this'), each with a
+    verification command that must fail after the change. Internal rule/KB ids NEVER appear in
+    the text: pseudo-findings (which have a KB label) use their KB migration text as the
+    instruction, and the dedicated CERT-* recommendations live in recommend() itself."""
+    algo, p, a = f.algorithm, f.params, f.attrs
+    if algo.startswith("CERT-"):
+        return None          # expired/not-yet-valid/expiring/untrusted/mismatch/placeholder have
+                              # their own dedicated, concrete recommendations in recommend()
+    pv = a.get("protocol_version") or algo
+    if pv in _PROTO_VERIFY:
+        return dict(action=f"Disable {pv} in the server or CDN TLS settings; set the minimum supported version to TLS 1.2",
+                    target="TLS 1.2 minimum (prefer TLS 1.3)",
+                    dependencies=["TLS terminator or CDN configuration", "client compatibility review"],
+                    compatibility=["legacy clients may stop connecting; inventory them first"],
+                    verification=[f"`openssl s_client -connect <endpoint> {_PROTO_VERIFY[pv]}` must FAIL after the change; re-scan to confirm"],
+                    track="classical_hygiene")
+    if algo == "RC4":
+        return dict(action="Disable all RC4 cipher suites (RFC 7465 prohibits RC4 in TLS)",
+                    target="AEAD suites only (AES-GCM, ChaCha20-Poly1305)",
+                    dependencies=["TLS terminator configuration"],
+                    compatibility=["legacy clients without AEAD support fall back or fail; inventory them first"],
+                    verification=["`openssl s_client -connect <endpoint> -cipher RC4` must FAIL after the change; re-scan to confirm"],
+                    track="classical_hygiene")
+    if algo in ("3DES", "DES"):
+        return dict(action=f"Disable {algo} cipher suites (64/56-bit block and key sizes are deprecated)",
+                    target="AEAD suites only (AES-GCM, ChaCha20-Poly1305)",
+                    dependencies=["TLS terminator configuration"],
+                    compatibility=["legacy clients without AEAD support fall back or fail; inventory them first"],
+                    verification=[f"`openssl s_client -connect <endpoint> -cipher {'3DES' if algo == '3DES' else 'DES'}` must FAIL after the change; re-scan to confirm"],
+                    track="classical_hygiene")
+    if algo == "NULL-CIPHER" or a.get("weak_suite_class") == "null":
+        return dict(action="Never accept NULL cipher suites: enable authenticated encryption on the terminator",
+                    target="AEAD suites only (AES-GCM, ChaCha20-Poly1305)",
+                    dependencies=["TLS terminator configuration"],
+                    compatibility=["traffic is currently unencrypted; fixing this changes the security posture immediately"],
+                    verification=["`openssl s_client -connect <endpoint> -cipher NULL` must FAIL after the change; re-scan to confirm"],
+                    track="classical_hygiene")
+    if a.get("weak_suite_class") == "anon":
+        return dict(action="Never accept anonymous (unauthenticated) suites: require certificate authentication",
+                    target="ECDHE suites with certificate authentication only",
+                    dependencies=["TLS terminator configuration", "a server certificate"],
+                    compatibility=["clients currently connect without any authentication (trivially intercepted)"],
+                    verification=["re-scan: no DH_anon suite can be negotiated"],
+                    track="classical_hygiene")
+    if a.get("weak_suite_class") == "export":
+        return dict(action="Never accept EXPORT-grade suites: disable them on the terminator",
+                    target="AEAD suites only (AES-GCM, ChaCha20-Poly1305)",
+                    dependencies=["TLS terminator configuration"],
+                    compatibility=["none: EXPORT suites are deliberately weakened cryptography"],
+                    verification=["re-scan: no EXPORT suite can be negotiated"],
+                    track="classical_hygiene")
+    if (algo == "HMAC" and p.get("hash") == "MD5") or (algo == "MD5" and a.get("hmac")):
+        return dict(action="Disable cipher suites that use an MD5 MAC (e.g. TLS_RSA_WITH_NULL_MD5); use HMAC-SHA-256 or AEAD",
+                    target="HMAC-SHA-256 or AEAD",
+                    dependencies=["TLS/SSH terminator configuration"],
+                    compatibility=["drop-in for most protocol stacks"],
+                    verification=["`openssl s_client -connect <endpoint> -cipher MD5` must FAIL after the change; re-scan to confirm"],
+                    track="classical_hygiene")
+    if (algo == "HMAC" and p.get("hash") == "SHA-1") or (algo == "SHA-1" and a.get("hmac")):
+        return dict(action="Disable cipher suites that use an HMAC-SHA-1 MAC; use HMAC-SHA-256 or AEAD",
+                    target="HMAC-SHA-256 or AEAD",
+                    dependencies=["TLS/SSH terminator configuration"],
+                    compatibility=["drop-in for most protocol stacks"],
+                    verification=["re-scan: no HMAC-SHA-1 advertised or negotiated"],
+                    track="classical_hygiene")
+    if p.get("hash") in ("SHA-1", "MD5", "MD2", "MD4") and "signature" in purposes_of(f):
+        return dict(action=f"Replace the {p['hash']}-based signature with SHA-256 or stronger",
+                    target="SHA-256 / SHA-384 based signatures",
+                    dependencies=["signing configuration or code change"],
+                    compatibility=["verify all relying parties accept the stronger hash"],
+                    verification=["re-scan: no SHA-1/MD5-based signature is produced"],
+                    track="classical_hygiene")
+    if algo in ("MD5", "SHA-1", "MD2", "MD4") and f.category == "hash" and not a.get("hmac"):
+        return dict(action=f"Replace this {algo} usage with SHA-256",
+                    target="SHA-256 or stronger",
+                    dependencies=["code or configuration change"],
+                    compatibility=["drop-in for most uses; check signature contexts first"],
+                    verification=["re-scan: the usage is gone"],
+                    track="classical_hygiene")
+    if f.classical_risk.level in ("high", "critical"):
+        entry = kb.get(algo) or {}
+        target = entry.get("migration") or "a currently recommended algorithm/parameter set"
+        if entry.get("label") or target.split(" ")[0].lower().rstrip(";,") in _IMPERATIVE:
+            # pseudo-findings and imperative KB migration texts ARE the instruction:
+            # never wrap them in "Replace <internal-id> with ..."
+            action = target.rstrip(".")
+        else:
+            action = f"Replace {algo} with {target}".rstrip(".")
+        return dict(action=action,
+                    target=target,
+                    dependencies=["change window", "client compatibility review"],
+                    compatibility=["legacy clients may stop connecting; inventory them first"],
+                    verification=["re-run the assessment and confirm the finding is resolved (compare runs with `pqc-atlas diff`)"],
+                    track="classical_hygiene")
+    return None
+
+
+# KB migration texts that already read as an instruction (used as the action verbatim)
+_IMPERATIVE = ("use", "enable", "disable", "replace", "reissue", "renew", "move", "migrate", "serve",
+               "check", "set", "prefer", "adopt", "remove", "plan", "fix", "correct", "never", "rotate", "re-encrypt")
+
+
+def purposes_of(f: Finding) -> list[str]:
+    return f.purpose.split("|")
+
+
 def recommend(f: Finding) -> list[dict]:
     recs: list[dict] = []
     st = f.pqc_state
     algo = f.algorithm
     cat = f.category
     purposes = f.purpose.split("|")
-    ver_generic = ["Re-run pqc_atlas against the asset and confirm the finding is resolved (compare runs with `pqc-atlas diff`)."]
+    ver_generic = ["Re-run pqc-atlas against the asset and confirm the finding is resolved (compare runs with `pqc-atlas diff`)."]
 
-    if f.classical_risk.level in ("high", "critical") and algo not in ("CERT-HOSTNAME-MISMATCH", "CERT-DEFAULT-FAKE"):
-        recs.append(dict(
-            action="Fix this classical weakness now",
-            target=(kb.get(algo) or {}).get("migration") or "Use a currently recommended algorithm/parameter set",
-            dependencies=["change window", "client compatibility review"],
-            compatibility=["legacy clients may stop connecting; inventory them first"],
-            verification=ver_generic, track="classical_hygiene"))
+    weak_key, weak_why = weak_classical_key(f)
+    if weak_key:
+        # the URGENT fix for a weak classical key is a classical reissue - not a PQC migration.
+        # The PQC migration stays as the separate quantum_migration item below.
+        recs.insert(0, dict(action=f"Reissue with RSA >= 2048 or ECDSA P-256 now: {weak_why}. "
+                                  "This is a classical weakness, independent of quantum migration",
+                            target="RSA-2048+ or ECDSA P-256 certificate/key",
+                            dependencies=["certificate reissuance or key rotation procedure"],
+                            compatibility=["clients must trust the reissued certificate; RSA-2048 and ECDSA P-256 are universally supported"],
+                            verification=["re-scan: the presented certificate/key uses RSA >= 2048 or ECDSA P-256"],
+                            track="classical_hygiene"))
+    if algo not in ("CERT-HOSTNAME-MISMATCH", "CERT-DEFAULT-FAKE") and not weak_key:
+        concrete = _concrete_classical_fix(f)
+        if concrete:
+            recs.append(concrete)
+    if f.category == "symmetric" and f.params.get("mode") == "CBC":
+        # CBC findings recommend disabling CBC in favour of AEAD - never "consider AES-256"
+        recs.insert(0, dict(action="Disable CBC-mode cipher suites in favour of AEAD suites (AES-GCM, ChaCha20-Poly1305)",
+                            target="AEAD suites only: AES-128-GCM/AES-256-GCM, ChaCha20-Poly1305",
+                            dependencies=["TLS terminator or SSH server configuration"],
+                            compatibility=["legacy clients without AEAD support fall back or fail; inventory them first"],
+                            verification=["re-scan: no CBC suites offered or negotiated"],
+                            track="classical_hygiene"))
     if f.attrs.get("static_rsa_key_transport"):
         # the real fix is classical hygiene (disable the static-RSA suites); the hybrid PQ key
         # establishment stays as the separate second action below
@@ -734,7 +1158,9 @@ def recommend(f: Finding) -> list[dict]:
         recs.append(dict(action="Replace with a SHA-256-based primitive at the next maintenance window (the weakness is theoretical, not urgent; not a PQC item)",
                          target="HMAC-SHA-256 / SHA-256-based construction", dependencies=["maintenance window"],
                          compatibility=["drop-in for most protocol stacks"], verification=ver_generic, track="optional_hardening"))
-    elif st == "symmetric_primitive" and f.quantum_class == "grover_reduced_margin" and f.classical_risk.level not in ("high", "critical"):
+    elif st == "symmetric_primitive" and f.quantum_class == "grover_reduced_margin" and f.classical_risk.level not in ("high", "critical") \
+            and f.params.get("mode") != "CBC":
+        # CBC findings get the dedicated disable-CBC recommendation above instead
         recs.append(dict(action="Consider AES-256 for data with long confidentiality requirements (no PQC replacement needed)",
                          target="AES-256-GCM", dependencies=["key management able to issue 256-bit keys"],
                          compatibility=["re-encryption of existing data is needed to change the data key size"],
@@ -745,7 +1171,7 @@ def recommend(f: Finding) -> list[dict]:
                          verification=["add alias to the knowledge base or resolve dynamic value"], track="verification"))
     if algo == "CERT-HOSTNAME-MISMATCH":
         recs.append(dict(action=("Check DNS/CDN configuration and confirm the target is in scope: the presented certificate does not cover "
-                                 "the scanned hostname (the group block lists which names were presented); a name-verifying client rejects this handshake"),
+                                 "the scanned hostname (the evidence lists the names that were presented); a name-verifying client rejects this handshake"),
                          target="Correct DNS record / CDN SNI configuration / scope definition",
                          dependencies=["DNS or CDN administration access", "scope review with the asset owner"],
                          compatibility=["if the target is genuinely out of scope, remove it from the scan instead"],
@@ -757,6 +1183,34 @@ def recommend(f: Finding) -> list[dict]:
                          dependencies=["certificate issuance or the correct Kubernetes secret", "ingress/load-balancer configuration"],
                          compatibility=["clients currently see certificate errors; replacing the certificate changes nothing for them"],
                          verification=["re-scan: the endpoint presents a certificate that covers its hostname and chains to a trusted CA"],
+                         track="classical_hygiene"))
+    if algo == "CERT-EXPIRED":
+        recs.append(dict(action="Renew the certificate now: it expired, so every verifying client rejects the handshake",
+                         target="A renewed certificate for this hostname from your CA",
+                         dependencies=["certificate renewal procedure"],
+                         compatibility=["clients already see errors; renewal restores service"],
+                         verification=["re-scan: the certificate's validity window covers the scan date"],
+                         track="classical_hygiene"))
+    if algo == "CERT-NOT-YET-VALID":
+        recs.append(dict(action="Check the issuing host's clock and reissue with correct validity dates: the certificate is not valid yet, so every verifying client rejects the handshake",
+                         target="A certificate whose validity window covers the current date",
+                         dependencies=["NTP/clock check on the issuing host", "certificate reissuance"],
+                         compatibility=["clients see errors until the start date; this is usually a rollover or clock-skew mistake"],
+                         verification=["re-scan: the certificate's validity window covers the scan date"],
+                         track="classical_hygiene"))
+    if algo == "CERT-EXPIRING-SOON":
+        recs.append(dict(action="Renew the certificate before it expires, and automate renewal (the recorded expiry date is in the finding evidence)",
+                         target="A renewed certificate for this hostname from your CA",
+                         dependencies=["certificate renewal procedure", "automated renewal (ACME or a scheduled manual process)"],
+                         compatibility=["renew early to avoid an outage window"],
+                         verification=["re-scan: the certificate's remaining validity is back above 30 days"],
+                         track="classical_hygiene"))
+    if algo == "CERT-UNTRUSTED-CHAIN":
+        recs.append(dict(action="Serve the complete chain from a CA that relying parties trust: the presented chain failed verification (the recorded verify_error states the exact reason)",
+                         target="The full certificate chain (leaf + intermediates) from a trusted CA",
+                         dependencies=["the correct intermediate certificates on the endpoint", "the CA's issuance state"],
+                         compatibility=["some clients trust a partial chain via cached intermediates - never rely on that"],
+                         verification=["re-scan: the chain validates against the trust store (no verify_error)"],
                          track="classical_hygiene"))
     if not recs and f.pqc_state in ("symmetric_primitive", "hash_primitive", "kdf_or_mac", "protocol_version") and f.classical_risk.level == "none":
         recs.append(dict(action="No action needed: this is a positive observation, recorded as proof of what was checked - not a statement that the asset is secure overall",

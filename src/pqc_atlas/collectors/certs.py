@@ -10,6 +10,7 @@ import base64
 import os
 import re
 import struct
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ..model import Asset, Observation, make_asset
@@ -88,15 +89,62 @@ def cert_observations(ctx: Ctx, parent: Asset, der: bytes, location: str, method
     # classical finding and is routed away from the "Leaf certificates" group by the report model.
     if not c.is_ca and c.self_signed:
         attrs["self_signed_leaf"] = True
+        fake_attrs = {"subject": c.subject, "issuer": c.issuer, "serial": c.serial[:16], "san": c.san_dns[:10],
+                      "self_signed_leaf": True, "cert_names": [_readable_cert_name(c.subject, c.serial)] + list(c.san_dns[:5]),
+                      "verify_error": attrs.get("verify_error", "")}
+        if attrs.get("covers_hostname") is False:
+            # a placeholder ABSORBS its hostname mismatch: the scanned hostname is recorded here as
+            # evidence instead of a second, separate hostname-mismatch finding
+            fake_attrs["covers_hostname"] = False
+            fake_attrs["scanned_hostname"] = attrs.get("scanned_hostname", "")
         ctx.emit(Observation(asset_id=parent.id, category="config", algorithm="CERT-DEFAULT-FAKE", method=method, evidence_kind=kind,
                              location=location, usage_state=usage, api="x509.default_fake",
-                             title=f"Default or self-signed certificate served: {_readable_cert_name(c.subject, c.serial)}",
-                             detail={"subject": c.subject, "issuer": c.issuer, "names": list(c.san_dns[:5])},
-                             attrs={"subject": c.subject, "issuer": c.issuer, "serial": c.serial[:16], "san": c.san_dns[:10],
-                                    "self_signed_leaf": True, "cert_names": [_readable_cert_name(c.subject, c.serial)] + list(c.san_dns[:5])},
-                             limitations=limitations or []))
-    cat = "trust_store" if trust_store else "certificate"
+                             title="Default or self-signed certificate served",
+                             detail={"subject": c.subject, "issuer": c.issuer, "names": list(c.san_dns[:5]),
+                                     "verify_error": attrs.get("verify_error", ""), **{k: v for k, v in fake_attrs.items() if k in ("covers_hostname", "scanned_hostname")}},
+                             attrs=fake_attrs, limitations=limitations or []))
+    # certificate validity window: expired / not yet valid / expiring soon are their own findings
+    # (a certificate that cannot be used is urgent regardless of its algorithms). Emitted as CONFIG
+    # findings on the presenting endpoint (never as certificate-family findings, so no report title
+    # can show a rule id as an algorithm), with the real trust-path result and - when verification
+    # failed - the verify_error listed as evidence here instead of a separate untrusted-chain finding.
+    nb, na = x509.validity_window(c)
+    now = datetime.now(timezone.utc)
+    vattrs = dict(subject=c.subject, issuer=c.issuer, serial=c.serial[:16], not_before=c.not_before,
+                  not_after=c.not_after, is_ca=c.is_ca, self_signed=c.self_signed,
+                  trust_status=attrs.get("trust_status", "not_checked"), chain_source=attrs.get("chain_source", ""))
+    if attrs.get("verify_error"):
+        vattrs["verify_error"] = attrs["verify_error"]
+    if attrs.get("trust_basis"):
+        vattrs["trust_basis"] = attrs["trust_basis"]
+    if nb and na:
+        if na < now:
+            days_overdue = max(0, (now - na).days)
+            ctx.emit(Observation(asset_id=parent.id, category="config", algorithm="CERT-EXPIRED", method=method,
+                                 evidence_kind=kind, location=location, usage_state=usage, api="x509.validity",
+                                 title=f"Certificate expired on {na.date().isoformat()} ({days_overdue} days overdue)",
+                                 detail={**vattrs, "expired_on": na.date().isoformat(), "days_overdue": days_overdue},
+                                 attrs={**vattrs, "protocol": "tls", "expired_on": na.date().isoformat(),
+                                        "days_overdue": days_overdue}, limitations=limitations or []))
+        elif nb > now:
+            days_ahead = (nb - now).days
+            ctx.emit(Observation(asset_id=parent.id, category="config", algorithm="CERT-NOT-YET-VALID", method=method,
+                                 evidence_kind=kind, location=location, usage_state=usage, api="x509.validity",
+                                 title=f"Certificate not valid until {nb.date().isoformat()} ({days_ahead} days from the scan)",
+                                 detail={**vattrs, "valid_from": nb.date().isoformat(), "days_until_valid": days_ahead},
+                                 attrs={**vattrs, "protocol": "tls", "valid_from": nb.date().isoformat(),
+                                        "days_until_valid": days_ahead}, limitations=limitations or []))
+        else:
+            days = (na - now).days
+            if days <= 30:
+                ctx.emit(Observation(asset_id=parent.id, category="config", algorithm="CERT-EXPIRING-SOON", method=method,
+                                     evidence_kind=kind, location=location, usage_state=usage, api="x509.validity",
+                                     title=f"Certificate expires {na.date().isoformat()} (in {days} days)",
+                                     detail={**vattrs, "expires_on": na.date().isoformat(), "days_remaining": days},
+                                     attrs={**vattrs, "protocol": "tls", "expires_on": na.date().isoformat(),
+                                            "days_remaining": days}, limitations=limitations or []))
     # certificate signature (issuer's key signed this cert)
+    cat = "trust_store" if trust_store else "certificate"
     sp = dict(c.sig_params)
     ctx.emit(Observation(asset_id=cert_asset.id, category=cat, algorithm=c.sig_algorithm, method=method, evidence_kind=kind, location=location,
                          usage_state=usage, role="signature", params=sp, api="x509.signature",

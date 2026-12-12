@@ -1,0 +1,75 @@
+# PQC Atlas hub. The chart never creates Secrets, Routes or certificates: you create the two Secrets named below
+# yourself (see docs/KUBERNETES.md) and expose the Service the way your cluster does it.
+#
+# Two constraints are fixed on purpose (SQLite): exactly ONE replica, and block storage (not NFS) for the data volume.
+
+image:
+  repository: ""            # REQUIRED, for example registry.example.org/team/pqc-atlas
+  tag: ""                   # default: the chart appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []        # for example [{name: my-registry-pull-secret}]
+
+hub:
+  # REQUIRED. Every hostname users will type to reach the hub (no wildcards). The hub rejects any other Host header.
+  allowedHosts: []
+  # Session cookies are marked Secure: correct whenever TLS is terminated in front of the hub (it should be).
+  cookieSecure: true
+  # A shared hub refuses scan targets that are, or resolve to, private/loopback/link-local addresses, so one user
+  # cannot probe the cluster or the cloud metadata service. Enable only if this hub must assess its own network.
+  allowPrivateTargets: false
+
+# Existing Secrets (you create them; the chart only references them).
+passphraseSecret:           # REQUIRED. Key material for the per-user credential vaults. Losing it makes saved credentials unreadable.
+  name: ""
+  key: PQC_ATLAS_PASSPHRASE
+adminSecret:                # OPTIONAL. First administrator, created once while the hub has no users. Leave name empty to use the
+  name: ""                  # one-time setup link printed in the pod log instead.
+  usernameKey: username
+  passwordKey: password
+
+persistence:
+  size: 5Gi
+  storageClass: ""          # empty = the cluster default (must be block storage)
+  existingClaim: ""         # use a claim you created instead of letting the chart create one
+  accessMode: ReadWriteOnce
+
+# Security context. Defaults suit plain Kubernetes. On OpenShift (restricted SCC) set both to {} / remove runAsUser and
+# fsGroup, so the platform assigns the user id and group itself.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+resources:
+  requests: { cpu: 100m, memory: 256Mi, ephemeral-storage: 256Mi }
+  limits: { memory: 1Gi, ephemeral-storage: 1Gi }
+
+service:
+  type: ClusterIP
+  port: 80
+
+# Optional Ingress. Leave disabled if you expose the Service another way (OpenShift Route, Gateway API, ...).
+# Whatever you use must terminate TLS and allow long-lived connections (live events use Server-Sent Events;
+# assessments can run for minutes): raise proxy read timeouts to an hour.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []                 # defaults to hub.allowedHosts when empty
+  tls: []                   # for example [{secretName: pqc-atlas-tls, hosts: [pqc-atlas.example.org]}]
+
+# Optional egress NetworkPolicy (needs a CNI that enforces it): DNS plus the public Internet, but not private ranges,
+# the node or the metadata service.
+networkPolicy:
+  enabled: false
+
+extraEnv: []                # additional environment variables, as in a container spec
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}

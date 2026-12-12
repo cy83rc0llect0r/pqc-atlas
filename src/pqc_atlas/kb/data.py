@@ -141,7 +141,9 @@ _a("Camellia", "Camellia", "encryption", "symmetric", "grover", "acceptable", "I
 _a("ARIA", "ARIA", "encryption", "symmetric", "grover", "acceptable", "KS X 1213", "standardized")
 _a("SEED", "SEED", "encryption", "symmetric", "grover", "legacy", "KISA", "standardized", notes="128-bit block, 128-bit key; legacy regional cipher.")
 _a("XSalsa20-Poly1305", "Salsa", "encryption", "symmetric", "grover", "acceptable", "NaCl secretbox (non-NIST)", "none", notes="256-bit key; Kubernetes 'secretbox' provider and NaCl.")
-_a("NULL-CIPHER", "NULL", "encryption", "symmetric", "n/a", "broken", notes="No encryption.", migration="Enable authenticated encryption.")
+_a("NULL-CIPHER", "NULL", "encryption", "symmetric", "n/a", "broken",
+   label="a NULL cipher suite (no encryption)",
+   notes="No encryption.", migration="Enable authenticated encryption.")
 _a("XOR-CUSTOM", "custom", "encryption", "symmetric", "n/a", "broken", notes="Home-grown / XOR 'encryption'.", migration="Replace with a vetted AEAD such as AES-256-GCM.")
 
 # ---- hashes -----------------------------------------------------------------------
@@ -190,6 +192,26 @@ _a("CERT-DEFAULT-FAKE", "TLS", "protocol", "protocol", "n/a", "deprecated", "n/a
    notes="A self-signed or default placeholder certificate (for example an ingress controller's fake certificate) is served: "
          "clients get certificate errors and the endpoint's identity is not authenticated.",
    migration="Serve a proper TLS certificate or secret for this endpoint.")
+
+_a("CERT-EXPIRED", "TLS", "protocol", "protocol", "n/a", "broken", "n/a", "none",
+   label="an expired certificate",
+   notes="The certificate's validity window ended before the scan date: every verifying client rejects the handshake, "
+         "so the endpoint is effectively unavailable over verified TLS.",
+   migration="Renew the certificate now and automate renewal before expiry.")
+_a("CERT-NOT-YET-VALID", "TLS", "protocol", "protocol", "n/a", "broken", "n/a", "none",
+   label="a certificate that is not yet valid",
+   notes="The certificate's validity window starts after the scan date: every verifying client rejects the handshake "
+         "until the start date (often a clock-skew or rollover mistake).",
+   migration="Check the issuing host's clock and reissue with correct validity dates.")
+_a("CERT-EXPIRING-SOON", "TLS", "protocol", "protocol", "n/a", "deprecated", "n/a", "none",
+   label="a certificate expiring soon",
+   notes="The certificate expires within the next 30 days: renewal is urgent (within 14 days it is High severity).",
+   migration="Renew the certificate now and automate renewal before expiry.")
+_a("CERT-UNTRUSTED-CHAIN", "TLS", "protocol", "protocol", "n/a", "deprecated", "n/a", "none",
+   label="an untrusted or incomplete certificate chain",
+   notes="The presented chain failed validation against the trust store (or the scope's ca_bundle): clients reject the "
+         "handshake. The recorded verify_error states the exact reason (expired, not yet valid, unknown issuer, incomplete chain).",
+   migration="Serve the full chain from a CA that relying parties trust; fix the stated verification error.")
 
 _a("WEAK-CIPHER-POLICY", "TLS", "protocol", "protocol", "n/a", "acceptable", "n/a", "none",
    notes="A configuration setting that widens the accepted cipher suites/protocol versions to include weak ones (the exact set is device/firmware dependent).",
@@ -246,6 +268,15 @@ TLS_CIPHER_SUITES = {
     0x0033: "TLS_DHE_RSA_WITH_AES_128_CBC_SHA", 0x0039: "TLS_DHE_RSA_WITH_AES_256_CBC_SHA",
     0x000A: "TLS_RSA_WITH_3DES_EDE_CBC_SHA", 0x0005: "TLS_RSA_WITH_RC4_128_SHA", 0x0004: "TLS_RSA_WITH_RC4_128_MD5",
     0xC011: "TLS_ECDHE_RSA_WITH_RC4_128_SHA", 0xC012: "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
+    # NULL (no encryption), anonymous (no authentication) and EXPORT-grade suites: never offered by
+    # mainstream servers, but a probe that does not ASK cannot report acceptance.
+    0x0001: "TLS_RSA_WITH_NULL_MD5", 0x0002: "TLS_RSA_WITH_NULL_SHA", 0x003B: "TLS_RSA_WITH_NULL_SHA256",
+    0x0034: "TLS_DH_anon_WITH_AES_128_CBC_SHA", 0x003A: "TLS_DH_anon_WITH_AES_256_CBC_SHA",
+    0x006B: "TLS_DH_anon_WITH_AES_128_CBC_SHA256", 0x00A6: "TLS_DH_anon_WITH_AES_128_GCM_SHA256",
+    0x001B: "TLS_DH_anon_WITH_3DES_EDE_CBC_SHA",
+    0x0003: "TLS_RSA_EXPORT_WITH_RC4_40_MD5", 0x0006: "TLS_RSA_EXPORT_WITH_RC2_CBC_40_MD5",
+    0x0008: "TLS_RSA_EXPORT_WITH_DES40_CBC_SHA", 0x000B: "TLS_DH_DSS_EXPORT_WITH_DES40_CBC_SHA",
+    0x000E: "TLS_DHE_DSS_EXPORT_WITH_DES40_CBC_SHA",
 }
 
 TLS_SIG_SCHEMES = {
