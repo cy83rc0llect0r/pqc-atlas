@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - name: Lint
         run: helm lint deploy/helm/pqc-atlas --set image.repository=registry.example.org/pqc-atlas --set hub.allowedHosts={pqc-atlas.example.org} --set passphraseSecret.name=pqc-atlas-passphrase
       - name: Render (all optional parts on)
