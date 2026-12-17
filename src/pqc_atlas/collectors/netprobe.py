@@ -12,6 +12,7 @@ import hashlib
 import socket
 import ssl
 import struct
+import threading
 import time
 
 from .. import kb
@@ -149,11 +150,18 @@ def _ldap_starttls_result_code(msg: bytes) -> int:
     return msg[start]
 
 
+# Set when the process is stopping: scan worker threads are joined at interpreter exit, so without this a large
+# range keeps the process alive until every remaining endpoint has been probed.
+SHUTDOWN = threading.Event()
+
+
 def open_conn(ctx: Ctx, host: str, port: int, proto: str):
     s = None
     last: ProbeError | None = None
     for _attempt in range(ctx.scope.retries + 1):
         ctx.limiter.wait()
+        if SHUTDOWN.is_set():
+            raise ProbeError("unreachable", "scan stopped: the process is shutting down")
         try:
             s = socket.create_connection((host, port), timeout=ctx.scope.timeout)
             s.settimeout(ctx.scope.timeout)

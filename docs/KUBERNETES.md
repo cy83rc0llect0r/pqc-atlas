@@ -22,8 +22,8 @@ you create the two Secrets below and expose the Service the way your cluster doe
 From the repository root:
 
 ```bash
-docker build -t REGISTRY/NAMESPACE/pqc-atlas:1.0.0 .
-docker push REGISTRY/NAMESPACE/pqc-atlas:1.0.0
+docker build -t REGISTRY/NAMESPACE/pqc-atlas:1.1.0 .
+docker push REGISTRY/NAMESPACE/pqc-atlas:1.1.0
 ```
 
 The image has no Chrome, so PDF reports are not produced; the HTML report is printable. Live Kubernetes
@@ -52,7 +52,7 @@ Without the admin Secret, the hub prints a one-time setup link in its log on fir
 ```yaml
 image:
   repository: REGISTRY/NAMESPACE/pqc-atlas
-  tag: "1.0.0"
+  tag: "1.1.0"
 # imagePullSecrets: [{ name: my-pull-secret }]   # if the registry needs credentials
 
 hub:

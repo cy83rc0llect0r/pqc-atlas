@@ -1,7 +1,7 @@
-# Build (from the repository root):  docker build -t pqc-atlas:1.0.0 .
+# Build (from the repository root):  docker build -t pqc-atlas:1.1.0 .
 # The image is self-contained and needs no network at runtime. kubectl is only needed for live Kubernetes mode and is
 # intentionally NOT downloaded here: supply a pinned, checksum-verified binary inside the build context with
-#   docker build --build-arg KUBECTL=path/to/kubectl -t pqc-atlas:1.0.0 .
+#   docker build --build-arg KUBECTL=path/to/kubectl -t pqc-atlas:1.1.0 .
 FROM python:3.13-slim AS build
 WORKDIR /src
 COPY . .

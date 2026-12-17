@@ -31,7 +31,7 @@ from . import jobs as J
 from .jobs import _split_host
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "pqc-atlas", "version": "1.0.0"}
+SERVER_INFO = {"name": "pqc-atlas", "version": "1.1.0"}
 MAX_WAIT = 100
 
 TOOLS = [

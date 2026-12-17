@@ -1321,7 +1321,7 @@ async function groupsView() {
         h("p", { class: "muted" }, "Each asset belongs to one group. 'Ungrouped' is built in and cannot be renamed or deleted. Assess a group from the dialog; reports are generated per group."),
         table(["Group", "Assets", "Last assessed", "Status", ""], gs.map((g) => ({ id: g.id, cells: [
           h("span", {}, h("b", {}, g.name), g.builtin ? h("span", { class: "muted small" }, " (built in)") : null),
-          g.asset_count || "—", g.last_assessed ? fmtT(g.last_assessed) : "never assessed", g.assessed ? badge("assessed") : badge("not assessed"),
+          g.asset_count || "—", g.last_assessed ? fmtT(g.last_assessed) : g.asset_count ? "never assessed" : "—", !g.asset_count ? h("span", { class: "muted" }, "No assets") : g.assessed ? badge("assessed") : badge("not assessed"),
           h("span", { class: "noprint" },
             h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); assessDialog([], g); } }, "Assess group"),
             g.builtin ? null : h("button", { class: "lnk", onclick: (e) => { e.stopPropagation(); guard(async () => { if (!confirm(`Delete group '${g.name}'? Its ${g.asset_count} asset(s) move to 'Ungrouped'. Assets are never deleted.`)) return; await api("/api/groups/" + enc(g.id), { method: "DELETE", json: {} }); toast("Deleted"); groupsView(); }); } }, "Delete"),
@@ -1357,12 +1357,12 @@ async function reportsView() {
         watchJobInline(r.job_id, prog, (msg) => { prog.replaceChildren(h("div", { class: "note ok" }, "Reports are ready.")); busy.delete(g.id); draw(); });
       });
       const det = h("details", { class: "grp", open: open.has(g.id), ontoggle: (e) => (e.target.open ? open.add(g.id) : open.delete(g.id)) },
-        h("summary", {}, h("b", {}, g.name), "  ", g.assessed ? badge("assessed", "Assessed " + fmtT(g.last_assessed)) : badge("not_assessed", "Not assessed yet"), "  ",
+        h("summary", {}, h("b", {}, g.name), "  ", !g.asset_count ? h("span", { class: "muted" }, "No assets") : g.assessed ? badge("assessed", "Assessed " + fmtT(g.last_assessed)) : badge("not_assessed", "Not assessed yet"), "  ",
           files.length ? h("span", { class: "muted small" }, `${files.length} files · generated ${fmtT(g.report.generated)}`) : h("span", { class: "muted small" }, "No report generated yet")),
         h("div", {},
           g.assessed ? h("div", { class: "fix", style: "margin:4px 0 12px" }, h("button", { class: "pri", onclick: gen }, files.length ? "Refresh reports" : "Generate reports"),
             files.length ? h("a", { class: "btnlink", href: "/api/groups/" + enc(g.id) + "/report/archive", download: "reports.zip" }, "Download all (.zip)") : null)
-            : h("p", { class: "muted" }, "This group has not been assessed yet: there is no report. Assess it from Assets or Groups first."),
+            : h("p", { class: "muted" }, g.asset_count ? "This group has not been assessed yet: there is no report. Assess it from Assets or Groups first." : "This group has no assets, so there is no report."),
           prog,
           files.length ? h("div", { class: "tablewrap" }, h("table", { class: "cdnt" }, h("thead", {}, h("tr", {}, ["File", "Size", "Generated", ""].map((x) => h("th", {}, x)))),
             h("tbody", {}, FILES.filter(([n]) => have.has(n)).map(([n, l]) => { const f = files.find((x) => x.name === n); return h("tr", {}, h("td", {}, h("b", {}, l), h("div", { class: "muted small mono" }, n)), h("td", { class: "num" }, fmtBytes(f.size)), h("td", {}, fmtT(f.mtime)),

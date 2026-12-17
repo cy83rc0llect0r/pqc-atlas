@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from ..collectors import netprobe
 from .. import __version__
 from ..engine import run_scan
 from ..reports import core, diff, exports, render
@@ -1260,15 +1261,18 @@ def _serve_loop(app: App, host: str, port: int) -> int:
         # k8s sends SIGTERM on pod shutdown: stop accepting, cancel running jobs so their history is
         # recorded honestly, then let the loop exit. In-flight scans are lost (they are threads); finished
         # results are already committed to the database.
+        netprobe.SHUTDOWN.set()
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
     import signal
+    netprobe.SHUTDOWN.clear()
     signal.signal(signal.SIGTERM, _stop)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        netprobe.SHUTDOWN.set()                  # Ctrl-C takes this path too
         for j in list(app.jobs.values()) if hasattr(app, "jobs") else []:
             try:
                 j.cancel()

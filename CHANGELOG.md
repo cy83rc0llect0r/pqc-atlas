@@ -2,7 +2,11 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use UTC.
 
-## Unreleased - live runs, durable background work
+## [Unreleased]
+
+## [1.1.0] - 2026-12-17
+
+### Live runs, durable background work
 
 - Reports: internal ids (`issuing_ca`, `root_ca`, `intermediate_ca`, `confirmed_trusted`, ...) and `EC-KEYTYPE` no longer print in titles, impact text or the certificate table; a foreign certificate's signature-planning card folds into the hostname-mismatch finding (no duplicate card, no "deferred" wording).
 
@@ -23,7 +27,12 @@ All notable changes to this project are documented in this file. The format is b
 - **Reports page.** Generation is a background job; downloads and the zip only serve already generated files and never generate in the request.
 - **Findings CSV export.** One row per affected endpoint (host, port) with severity, title, owner, effort, evidence, where and how to fix, how to verify and rule; the current filter is applied.
 
-## [Unreleased]
+### Fixed
+- Stopping the hub (SIGTERM or Ctrl-C) during a large scan no longer waits for the remaining targets; the aborted scan is not stored as a result.
+- A group with no assets (typically "Ungrouped") is no longer shown as assessed.
+
+### Added (packaging and docs)
+- Package metadata for PyPI, a trusted-publishing workflow, and a README and screenshots that match the current hub.
 
 ### Added (hub: findings by root cause, coverage overview)
 - **Findings by root cause** is the default Findings view: the same cards as the report (stable `PQA-nnn` ids, plain titles, where-to-fix for CDN-fronted endpoints, before-you-change-anything, evidence, remediation, verification, affected endpoints), severity chips, search, group filter and CSV export. The per-asset triage view stays as *By asset*. API: `GET /api/findings/causes[?group=]`, computed from the report model so hub and report cannot disagree.
@@ -127,9 +136,5 @@ Initial public release.
 - Exports: printable HTML, Markdown, CSV (inventory, coverage, CMDB), SARIF 2.1.0, CycloneDX 1.6 CBOM, SIEM JSONL.
 - Optional per-run LLM plain-language report (off by default; no secrets sent).
 
-<!--
-Once a 1.0.0 tag/release exists, add the reference links at the bottom (Keep a Changelog style):
-[Unreleased]: https://github.com/cy83rc0llect0r/pqc-atlas/compare/1.0.0...HEAD
-[1.0.0]: https://github.com/cy83rc0llect0r/pqc-atlas/releases/tag/1.0.0
--->
-
+[Unreleased]: https://github.com/cy83rc0llect0r/pqc-atlas/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/cy83rc0llect0r/pqc-atlas/releases/tag/v1.1.0

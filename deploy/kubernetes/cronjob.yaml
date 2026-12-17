@@ -47,7 +47,7 @@ spec:
           securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
           containers:
             - name: pqc-atlas
-              image: registry.example.internal/pqc-atlas:1.0.0   # build with the Dockerfile in the repository root and push to your own registry
+              image: registry.example.internal/pqc-atlas:1.1.0   # build with the Dockerfile in the repository root and push to your own registry
               args: ["scan", "--scope", "/config/scope.toml", "--out", "/results/latest", "--store", "/results/history.db", "--formats", "json,md,html,all"]
               securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, privileged: false, capabilities: {drop: [ALL]}}
               resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 1Gi}}

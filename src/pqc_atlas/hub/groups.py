@@ -148,7 +148,11 @@ def list_groups(ws: Workspace) -> list[dict]:
         g["last_assessed"] = (run or {}).get("finished") or ""
         # honest status: a run that exists but has no finish time is still RUNNING - never badge
         # "assessed" mid-run
-        if not run:
+        if not g["asset_count"]:                 # nothing in it: an old or unstamped run says nothing about "this group"
+            g["last_assessed"] = ""
+            g["last_run_status"] = "no assets"
+            g["assessed"] = False
+        elif not run:
             g["last_run_status"] = "never assessed"
             g["assessed"] = False
         elif not run.get("finished"):
@@ -188,7 +192,10 @@ def group_asset_ids(ws: Workspace, gid: str) -> list:
 
 # ---------------------------------------------------------------- runs + reports
 def latest_run_for_group(ws: Workspace, gid: str) -> dict | None:
-    """The newest run whose recorded scope covers this group (runs store their group ids)."""
+    """The newest run whose recorded scope covers this group (runs store their group ids). None for a group
+    with no assets: there is nothing it could be an assessment of."""
+    if not group_asset_ids(ws, gid):
+        return None
     if gid == UNGROUPED:
         r = ws.one("SELECT id, started, finished, summary_json, group_ids FROM runs WHERE (group_ids IS NULL OR group_ids='' OR group_ids LIKE '%ungrouped%') ORDER BY id DESC LIMIT 1")
     else:
@@ -311,6 +318,8 @@ def generate_group_report(ws: Workspace, gid: str) -> dict:
     from ..reports import exports, render
 
     g = get_group(ws, gid)
+    if not group_asset_ids(ws, gid):
+        raise GroupError(f"group '{g['name']}' has no assets: there is no report to generate")
     run_meta = latest_run_for_group(ws, gid)
     if run_meta is None:
         raise GroupError(f"group '{g['name']}' has not been assessed yet: there is no report to generate")

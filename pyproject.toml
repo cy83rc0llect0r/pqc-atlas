@@ -1,11 +1,28 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pqc-atlas"
-version = "1.0.0"
+version = "1.1.0"
 description = "Open-source, read-only post-quantum cryptography (PQC) inventory, risk and migration platform for endpoints, SSH hosts and CDN zones. Offline-capable, local web UI, no LLM required."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "cy83rc0llect0r" }]
+keywords = ["post-quantum-cryptography", "pqc", "cbom", "cryptography", "tls", "ssh", "security", "inventory", "quantum"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security :: Cryptography",
+]
 requires-python = ">=3.11"
 dependencies = ["paramiko>=3"]
 

@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Python **3.11+** (standard library only). Optional: `pyyaml` (YAML exports/EncryptionConfiguration; if absent, YAML inputs are recorded as a coverage gap, not skipped), `pytest` for the tests.
+- Python **3.11+**; `paramiko` is the one runtime dependency. Optional: `pyyaml` (YAML exports/EncryptionConfiguration; if absent, YAML inputs are recorded as a coverage gap, not skipped), `pytest` for the tests.
 - No kubectl or oc is needed. The hub reads clusters directly over the API with a token. `paramiko` (installed with the package) is used for the read-only SSH inspection option.
 - For a hybrid/PQ TLS probe to *negotiate* ML-KEM, the Python interpreter running the scanner must be linked to OpenSSL ≥ 3.5; otherwise hybrid endpoints are probed with classical offers and the result says what was offered. (Check: `python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"`.)
 - Tested on Linux. macOS/Windows are unverified for the analysis; live-runtime host inspection is Linux-only.
@@ -12,7 +12,7 @@
 ```bash
 pip install .                    # or: pip install -e .[yaml,test]
 pqc-atlas --version
-python3 -m pytest               # 139 tests, ~20 s
+python3 -m pytest               # needs the [test] extra; takes several minutes
 ```
 
 Air-gapped: build a wheel (`pip wheel . --no-deps`) and copy it with PyYAML's wheel if you want YAML. Nothing is downloaded at runtime.
@@ -42,7 +42,7 @@ Run one scanner per network zone with an `allowed_networks` for that zone only, 
 ## Containers and Kubernetes
 
 ```bash
-docker build -t registry.example.internal/pqc-atlas:1.0.0 .
+docker build -t registry.example.internal/pqc-atlas:1.1.0 .
 # live-K8s mode needs a pinned, verified kubectl:  --build-arg KUBECTL=build-ctx/kubectl
 kubectl apply -f deploy/kubernetes/rbac-readonly.yaml
 kubectl apply -f deploy/kubernetes/cronjob.yaml        # edit image + scope first

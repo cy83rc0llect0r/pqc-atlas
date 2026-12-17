@@ -1,7 +1,7 @@
 # Platform (web workspace) guide
 
 ```
-pip install .            # no third-party dependencies
+pip install .            # installs paramiko, the one dependency
 pqc-atlas serve --data ./pqc-atlas-data            # prints http://127.0.0.1:8765/?token=...
 pqc-atlas serve --data ./pqc-atlas-data --passphrase-env CS_VAULT_PASS   # vault key derived from a passphrase, never stored
 ```
@@ -21,7 +21,7 @@ Open the printed URL once; the token becomes a cookie. Single user, local, no lo
 | Export | CSV (findings, inventory, coverage, CMDB), JSON, SARIF, CycloneDX CBOM, SIEM JSONL, Markdown, HTML report |
 
 ## Modes: single-user (default) or multi-user
-`pqc-atlas serve` defaults to **single-user local mode**: one workspace, the printed URL token, zero dependencies, offline. `--multi-user` (or `PQC_ATLAS_MULTI_USER=1`) selects **multi-user mode**: user accounts with a login page, a one-time admin-setup link printed at startup, sessions revoked on logout, and **one sealed workspace per user** — a user's assets, findings, evidence, vault and runs live in their own directory, so no user can see any other user's data; this is isolation by construction (separate databases, separate vault keys), not row filters. API keys (Account and security) authenticate scripts and the [MCP server](MCP.md) via `Authorization: Bearer <token>`; only their SHA-256 hash is stored.
+`pqc-atlas serve` defaults to **single-user local mode**: one workspace, the printed URL token, offline. `--multi-user` (or `PQC_ATLAS_MULTI_USER=1`) selects **multi-user mode**: user accounts with a login page, a one-time admin-setup link printed at startup, sessions revoked on logout, and **one sealed workspace per user** — a user's assets, findings, evidence, vault and runs live in their own directory, so no user can see any other user's data; this is isolation by construction (separate databases, separate vault keys), not row filters. API keys (Account and security) authenticate scripts and the [MCP server](MCP.md) via `Authorization: Bearer <token>`; only their SHA-256 hash is stored.
 
 ## Assess, and being asked mid-run
 **Assets -> select -> Assess** (or **Connections -> Connect / Refresh**) starts a job. Steps run in order: authorised network probes, connection refreshes, and probes of origin addresses discovered behind a CDN. When a step needs something, the run **pauses and asks**: an API key (stored encrypted, then the step retries; a rejected key is replaced, not duplicated), authorisation to probe addresses it just found, or whether to add hosts a CDN zone revealed (DNS-only and origin addresses, private ones too — private addresses are normal scan targets when this machine can route to them, for example over a VPN; the answer is remembered so the next refresh does not ask again). Answer, and it continues; **Skip** marks the step skipped and the asset stays a reported gap.
@@ -53,7 +53,7 @@ Encryption is stdlib-only (no AES in the standard library): HMAC-SHA256 counter-
 Binds 127.0.0.1; per-start token; Host must be loopback (DNS rebinding); mutating requests need same-origin Origin and JSON (CSRF); strict CSP and no HTML-string rendering in the UI (XSS); size limits; archive extraction rejects traversal, links and devices; errors never include tracebacks. No TLS and no accounts: do not expose it beyond localhost without an authenticated reverse proxy.
 
 ## Not implemented / honest limits
-Fine-grained RBAC beyond administrator/user, live AWS/Azure/GCP API collection (import exports instead), PDF generation (use the browser's Print -> Save as PDF), runtime instrumentation. Sotoon has a live connector, but it is untested against the real service. Assets from uploads of single files are always *partially assessed* (the running system was not observed).
+Fine-grained RBAC beyond administrator/user, live AWS/Azure/GCP API collection (import exports instead), PDF generation without Chrome/Chromium on the hub machine (use the browser's Print -> Save as PDF), runtime instrumentation. Sotoon has a live connector, but it is untested against the real service. Assets from uploads of single files are always *partially assessed* (the running system was not observed).
 
 
 ## Ports, roll-up, deletion

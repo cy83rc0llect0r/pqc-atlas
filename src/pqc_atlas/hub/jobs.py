@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..collectors import netprobe
 from ..audit import AuditLog
 from ..engine import run_scan
 from ..model import now_iso
@@ -201,6 +202,8 @@ def active_scan(ws, authorized_by: str, hosts: list, cidrs: list, ports: list, r
                           "targets": {"network": tg}, **({"cdn_ranges": snaps} if snaps else {})}, Path(ws.dir))
     sc.progress = on_target                              # per-endpoint live progress (called from the probe, also on failure)
     run = run_scan(sc, str(Path(ws.dir) / "audit.jsonl"))
+    if netprobe.SHUTDOWN.is_set():                       # cut short: storing it would report unprobed targets as observed
+        raise Cancelled()
     if group:
         # per-group run: the scope records the group snapshot and the EXACT asset ids this run
         # covers, so reports render from the snapshot and can state membership changes honestly

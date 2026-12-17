@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="src/pqc_atlas/hub/static/logo.svg" width="96" alt="PQC Atlas logo">
+<img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/src/pqc_atlas/hub/static/logo.svg" width="96" alt="PQC Atlas logo">
 
 # PQC Atlas
 
@@ -9,7 +9,7 @@
 Find every place your estate uses cryptography, see what is **quantum-vulnerable**, and get an evidence-backed **migration roadmap** — without touching a single system.
 
 [![CI](https://github.com/cy83rc0llect0r/pqc-atlas/actions/workflows/ci.yml/badge.svg)](https://github.com/cy83rc0llect0r/pqc-atlas/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Made with Python](https://img.shields.io/badge/made%20with-Python-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Read-only](https://img.shields.io/badge/targets-read--only-success)](#-security-model)
@@ -20,12 +20,12 @@ Find every place your estate uses cryptography, see what is **quantum-vulnerable
 [![GitHub forks](https://img.shields.io/github/forks/cy83rc0llect0r/pqc-atlas?style=social)](https://github.com/cy83rc0llect0r/pqc-atlas/forks)
 [![GitHub issues](https://img.shields.io/github/issues/cy83rc0llect0r/pqc-atlas)](https://github.com/cy83rc0llect0r/pqc-atlas/issues)
 [![GitHub pull requests](https://img.shields.io/github/issues-pr/cy83rc0llect0r/pqc-atlas)](https://github.com/cy83rc0llect0r/pqc-atlas/pulls)
-[![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/CONTRIBUTING.md)
 [![Last commit](https://img.shields.io/github/last-commit/cy83rc0llect0r/pqc-atlas)](https://github.com/cy83rc0llect0r/pqc-atlas/commits/main)
 
-**[Quick start](#-quick-start-2-minutes)** · **[Features](#-features)** · **[Documentation](#-documentation)** · **[Issues](https://github.com/cy83rc0llect0r/pqc-atlas/issues)** · **[Contributing](CONTRIBUTING.md)** · **[Security policy](SECURITY.md)** · **[Changelog](CHANGELOG.md)**
+**[Quick start](#-quick-start-2-minutes)** · **[Features](#-features)** · **[Documentation](#-documentation)** · **[Issues](https://github.com/cy83rc0llect0r/pqc-atlas/issues)** · **[Contributing](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/CONTRIBUTING.md)** · **[Security policy](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/SECURITY.md)** · **[Changelog](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/CHANGELOG.md)**
 
-<img src="docs/img/overview.png" alt="PQC Atlas overview dashboard" width="900">
+<img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/overview.png" alt="PQC Atlas overview dashboard" width="900">
 
 </div>
 
@@ -37,7 +37,7 @@ Quantum computers running Shor's algorithm will break RSA, ECC and Diffie-Hellma
 
 > **Where is our cryptography, which parts are vulnerable, and in what order do we fix them?**
 
-**PQC Atlas answers that for what you can reach from the outside and from your CDN account** — IP addresses and ports, domains and subdomains, SSH hosts and CDN edges (ArvanCloud, Cloudflare, Sotoon) — in one local web app (or CLI), with every claim tied to evidence.
+**PQC Atlas answers that for what you can reach from the outside and from your CDN account** — IP addresses and ports, domains and subdomains, SSH hosts and CDN edges (ArvanCloud, Cloudflare, Sotoon) — in one local or multi-user web app (or CLI), with every claim tied to evidence.
 
 Most open-source PQC tools scan *source code*. PQC Atlas is built for the part that code scanners can't see: **what is actually deployed and reachable.**
 
@@ -48,22 +48,30 @@ Most open-source PQC tools scan *source code*. PQC Atlas is built for the part t
 | 🧭 **Cryptographic inventory (CBOM)** | TLS endpoints, SSH hosts, CDN zones, hostnames, origins and edge certificates. 57 built-in asset types plus your own custom types. |
 | 🎯 **Coverage honesty** | Every asset is *assessed*, *partially assessed*, *inaccessible* or *failed*. Partial evidence never becomes "assessed", and **nothing is ever labelled "quantum-safe"** by absence of findings. |
 | ⚖️ **No single magic score** | Classical risk, quantum risk, HNDL exposure, migration readiness, evidence quality and confidence stay separate. |
-| 🔎 **Findings workflow** | Group by asset, filter, assign owner/team, set status, add notes. Every change is kept in an activity history. |
+| 🔎 **Findings workflow** | One card per root cause (where to fix, how to verify), or a per-asset view: filter, assign owner/team, set status, add notes, export CSV. Every change is kept in an activity history. |
+| 🗂️ **Asset groups** | Put assets in named groups, assess only the groups you pick, and get a separate report set for each. |
 | 🛣️ **Migration roadmap** | Advisory, prioritised plan (P1–P4). Nothing is applied for you. |
 | 🔌 **Sources** | IP and port, Domain (+ subdomains), SSH (read-only SFTP), CDN: ArvanCloud, Cloudflare and Sotoon by read-only API key/token. |
-| 🧾 **Reports & exports** | Printable HTML report, Markdown, CSV, SARIF 2.1.0, CycloneDX 1.6 CBOM, SIEM JSONL, CMDB CSV. |
+| 🧾 **Reports & exports** | HTML, Markdown, one-page summary, PDF (needs Chrome or Chromium on the hub machine), CSV, SARIF 2.1.0, CycloneDX 1.6 CBOM, SIEM JSONL, CMDB CSV. |
+| 👥 **Multi-user mode** | Optional logins, one sealed workspace per user, personal API keys. Helm chart for Kubernetes/OpenShift. |
+| 🧠 **MCP server** | Let an AI client assess one asset and fetch the report, over HTTP or stdio. |
+| ⏱️ **Live, durable runs** | Progress, ETA and a live log; a run keeps going on the server when you close the tab. |
 | 🤖 **Optional LLM report** | Tick a box per run to get a plain-language summary. Only counts, asset names and finding titles are sent — **never secrets**. |
 | 🔒 **Encrypted vault** | Credentials stored encrypted, replaceable and deletable. Or keep nothing and enter keys per run. |
 | 📴 **Works offline** | Local web UI on loopback, SQLite storage, no SaaS dependency. |
 
 <table>
 <tr>
-<td width="50%"><img src="docs/img/assets.png" alt="Asset inventory"><br><sub><b>Asset inventory</b> — ports, coverage and findings per asset</sub></td>
-<td width="50%"><img src="docs/img/findings.png" alt="Findings grouped by root cause"><br><sub><b>Findings</b> — one card per root cause, with evidence, where to fix and how to verify</sub></td>
+<td width="50%"><img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/assets.png" alt="Asset inventory"><br><sub><b>Asset inventory</b> — ports, coverage and findings per asset</sub></td>
+<td width="50%"><img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/findings.png" alt="Findings grouped by root cause"><br><sub><b>Findings</b> — one card per root cause, with evidence, where to fix and how to verify</sub></td>
 </tr>
 <tr>
-<td><img src="docs/img/coverage.png" alt="Coverage view"><br><sub><b>Coverage</b> — what was checked, what was not, and how to close the gap</sub></td>
-<td><img src="docs/img/roadmap.png" alt="Migration roadmap"><br><sub><b>Roadmap</b> — prioritised, advisory migration plan</sub></td>
+<td><img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/groups.png" alt="Asset groups"><br><sub><b>Groups</b> — assess and report one group at a time</sub></td>
+<td><img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/reports.png" alt="Reports page"><br><sub><b>Reports</b> — one report set per group</sub></td>
+</tr>
+<tr>
+<td><img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/coverage.png" alt="Coverage view"><br><sub><b>Coverage</b> — what was checked, what was not, and how to close the gap</sub></td>
+<td><img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/roadmap.png" alt="Migration roadmap"><br><sub><b>Roadmap</b> — prioritised, advisory migration plan</sub></td>
 </tr>
 </table>
 
@@ -100,9 +108,10 @@ pqc-atlas serve --data ./workspace --open
 Then in the browser:
 
 1. **Assets → Add assets** — choose *IP and port*, *Domain*, *SSH* or *CDN*.
-2. **Assess** — pick what to probe. If you give no port, you are asked; with no answer, `443` is used. If you give ports, **only those** are probed.
-3. **Connections** — add a CDN account (ArvanCloud, Cloudflare, Sotoon) for what can't be seen from outside. Hosts the zone reveals that are not assets yet (DNS-only and origin addresses, private ones too) are offered right away; private addresses are probed like any other target when this machine can route to them (for example over a VPN).
-4. **Findings → Roadmap → Reports** — triage, assign, export.
+2. **Groups** (optional) — organise assets; each group is assessed and reported on its own.
+3. **Assess** — pick what to probe. If you give no port, you are asked; with no answer, `443` is used. If you give ports, **only those** are probed.
+4. **Connections** — add a CDN account (ArvanCloud, Cloudflare, Sotoon) for what can't be seen from outside. Hosts the zone reveals that are not assets yet (DNS-only and origin addresses, private ones too) are offered right away; private addresses are probed like any other target when this machine can route to them (for example over a VPN).
+5. **Findings → Roadmap → Reports** — triage, assign, export.
 
 Protect the credential vault with a passphrase that is never written to disk:
 
@@ -144,7 +153,7 @@ flowchart TD
 | 🖥️ **SSH** | Host key and `sshd` crypto settings through an allow-listed, read-only SFTP read | Read-only login; you confirm the host-key fingerprint |
 | 🌐 **CDN** | **ArvanCloud**, **Cloudflare** and **Sotoon** via a read-only API key/token: zones, edge TLS settings (incl. HSTS and, on Cloudflare, the origin KEX policy), DNS records, edge-to-origin mode | Read-only API key |
 
-AWS, Azure, GCP and Kubernetes/OpenShift collectors exist in the code base, but they are **not available in the web UI** and have not been validated against real accounts yet, so treat them as experimental. Details: [docs/CONNECTORS.md](docs/CONNECTORS.md).
+AWS, Azure, GCP and Kubernetes/OpenShift collectors exist in the code base, but they are **not available in the web UI** and have not been validated against real accounts yet, so treat them as experimental. Details: [docs/CONNECTORS.md](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/CONNECTORS.md).
 
 ## 🖥️ Command line
 
@@ -155,6 +164,9 @@ pqc-atlas report --run out/run1/run.json
 pqc-atlas diff   ...          # compare two runs
 pqc-atlas merge  ...          # union sharded runs
 pqc-atlas serve  --data ./workspace --open
+pqc-atlas serve  --data ./workspace --multi-user   # logins, one workspace per user
+pqc-atlas group  --data ./workspace list           # also: create, rename, delete, assign, report
+pqc-atlas mcp    --data ./workspace                # MCP server on stdio
 ```
 
 Run `pqc-atlas <command> --help` for all options.
@@ -167,7 +179,7 @@ Run `pqc-atlas <command> --help` for all options.
 | **SARIF 2.1.0** | CI/code-scanning dashboards |
 | **CSV** (inventory, coverage, CMDB) | Spreadsheets and asset management |
 | **JSONL** | SIEM ingestion |
-| **HTML / Markdown** | Human-readable, printable report |
+| **HTML / Markdown / PDF** | Human-readable report (PDF needs Chrome or Chromium) |
 
 ## 🤖 Optional plain-language report
 
@@ -176,10 +188,10 @@ Off by default, chosen **per run** in the Assess dialog. Supports OpenAI-style a
 ## 🛡️ Security model
 
 - **Read-only toward targets.** No config changes, key rotation, installs, restarts, exploitation or decryption. SSH is SFTP-only with an allow-list; private-key blocks and credential-looking values are stripped from anything stored.
-- **Local by default.** The UI binds to loopback, uses a token cookie, Host/Origin checks and a strict content-security policy.
+- **Local by default.** The UI binds to loopback, uses a token cookie (or user logins in multi-user mode), Host/Origin checks and a strict content-security policy.
 - **Encrypted credentials.** Stored in a local vault, replaceable and deletable; optional passphrase-derived key never stored on disk.
 - **Offline-capable.** No telemetry, no SaaS. The core has no LLM.
-- **Honest limits.** See [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+- **Honest limits.** See [docs/LIMITATIONS.md](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/LIMITATIONS.md).
 
 > ⚠️ Only assess systems you are authorised to test. Active probing and API reads require your explicit confirmation inside the tool.
 
@@ -199,19 +211,19 @@ They are complementary: use a code scanner for your repositories and PQC Atlas f
 
 | Doc | Contents |
 |---|---|
-| [KUBERNETES](docs/KUBERNETES.md) | Run the multi-user hub on Kubernetes or OpenShift with the Helm chart |
-| [MCP](docs/MCP.md) | MCP server (HTTP with API key, stdio): assess one asset, fetch the report ZIP |
-| [TESTING_GUIDE](docs/TESTING_GUIDE.md) | Step-by-step browser walkthrough (single- and multi-user) |
-| [PLATFORM](docs/PLATFORM.md) | Web workspace, multi-user administration, ports, SSH, LLM report |
-| [CONNECTORS](docs/CONNECTORS.md) | Connector setup |
-| [ARCHITECTURE](docs/ARCHITECTURE.md) | Design and pipeline |
-| [DEPLOYMENT](docs/DEPLOYMENT.md) | Install, containers, integrations |
-| [PERMISSIONS](docs/PERMISSIONS.md) | Least-privilege credentials |
-| [RISK_METHODOLOGY](docs/RISK_METHODOLOGY.md) | How risk is expressed (no single score) |
-| [COVERAGE_METHODOLOGY](docs/COVERAGE_METHODOLOGY.md) | How coverage is decided |
-| [SUPPORTED](docs/SUPPORTED.md) | Platforms, protocols, formats |
-| [LIMITATIONS](docs/LIMITATIONS.md) | What it cannot see |
-| [ROADMAP](docs/ROADMAP.md) | What is next |
+| [KUBERNETES](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/KUBERNETES.md) | Run the multi-user hub on Kubernetes or OpenShift with the Helm chart |
+| [MCP](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/MCP.md) | MCP server (HTTP with API key, stdio): assess one asset, fetch the report ZIP |
+| [TESTING_GUIDE](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/TESTING_GUIDE.md) | Step-by-step browser walkthrough (single- and multi-user) |
+| [PLATFORM](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/PLATFORM.md) | Web workspace, multi-user administration, ports, SSH, LLM report |
+| [CONNECTORS](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/CONNECTORS.md) | Connector setup |
+| [ARCHITECTURE](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/ARCHITECTURE.md) | Design and pipeline |
+| [DEPLOYMENT](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/DEPLOYMENT.md) | Install, containers, integrations |
+| [PERMISSIONS](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/PERMISSIONS.md) | Least-privilege credentials |
+| [RISK_METHODOLOGY](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/RISK_METHODOLOGY.md) | How risk is expressed (no single score) |
+| [COVERAGE_METHODOLOGY](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/COVERAGE_METHODOLOGY.md) | How coverage is decided |
+| [SUPPORTED](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/SUPPORTED.md) | Platforms, protocols, formats |
+| [LIMITATIONS](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/LIMITATIONS.md) | What it cannot see |
+| [ROADMAP](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/docs/ROADMAP.md) | What is next |
 
 ## 🧪 Development
 
@@ -223,7 +235,7 @@ python -m pytest
 
 ## 🤝 Contributing
 
-Issues and pull requests are welcome — new connectors, asset types, rule updates and docs. Please keep the core read-only, library-only (no OS programs required) and honest about coverage. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, ground rules and how to add a connector, and [CHANGELOG.md](CHANGELOG.md) for what changed.
+Issues and pull requests are welcome — new connectors, asset types, rule updates and docs. Please keep the core read-only, library-only (no OS programs required) and honest about coverage. See [CONTRIBUTING.md](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/CONTRIBUTING.md) for setup, ground rules and how to add a connector, and [CHANGELOG.md](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/CHANGELOG.md) for what changed.
 
 ## ⭐ Support the project
 
@@ -231,8 +243,8 @@ Issues and pull requests are welcome — new connectors, asset types, rule updat
 * **Report a bug** — [open a bug issue](https://github.com/cy83rc0llect0r/pqc-atlas/issues/new?template=bug_report.yml) (never paste API keys or real exports; redact domains and IPs).
 * **Request a feature** — [open a feature request](https://github.com/cy83rc0llect0r/pqc-atlas/issues/new?template=feature_request.yml).
 * **Request a connector** — [open a connector request](https://github.com/cy83rc0llect0r/pqc-atlas/issues/new?template=connector_request.yml) with a link to the provider's API documentation.
-* **Found something that should be a finding?** Open an issue — the rules are in [CONTRIBUTING.md](CONTRIBUTING.md); for vulnerabilities, follow [SECURITY.md](SECURITY.md) instead.
+* **Found something that should be a finding?** Open an issue — the rules are in [CONTRIBUTING.md](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/CONTRIBUTING.md); for vulnerabilities, follow [SECURITY.md](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/SECURITY.md) instead.
 
 ## 📄 License
 
-[MIT](LICENSE)
+[MIT](https://github.com/cy83rc0llect0r/pqc-atlas/blob/main/LICENSE)
