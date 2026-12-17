@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [1.1.0.post1] - 2026-12-17
+
+- Docs only: the README diagrams are images so they display on PyPI; `pip install pqc-atlas` added to the quick start.
+
 ## [1.1.0] - 2026-12-17
 
 ### Live runs, durable background work

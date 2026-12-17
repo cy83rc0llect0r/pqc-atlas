@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pqc-atlas"
-version = "1.1.0"
+version = "1.1.0.post1"
 description = "Open-source, read-only post-quantum cryptography (PQC) inventory, risk and migration platform for endpoints, SSH hosts and CDN zones. Offline-capable, local web UI, no LLM required."
 readme = "README.md"
 license = "MIT"

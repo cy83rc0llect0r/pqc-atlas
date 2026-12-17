@@ -77,7 +77,14 @@ Most open-source PQC tools scan *source code*. PQC Atlas is built for the part t
 
 ## 🚀 Quick start (2 minutes)
 
-Requirements: **Python 3.11+** and **git**. Nothing else — SSH support (`paramiko`) is installed with the package.
+With Python 3.11+ already installed, the released package is one command:
+
+```bash
+pip install pqc-atlas
+pqc-atlas serve --data ./workspace --open
+```
+
+To work from source (and run the demo), you need **Python 3.11+** and **git**. Nothing else — SSH support (`paramiko`) is installed with the package.
 
 ```bash
 # 1. Get the code
@@ -122,27 +129,9 @@ pqc-atlas serve --data ./workspace --passphrase-env PQC_ATLAS_PASSPHRASE --open
 
 ## 🧩 How it works
 
-```mermaid
-flowchart LR
-    A[Targets<br/>IP and port · domains · SSH] --> C
-    B[CDN accounts<br/>ArvanCloud · Cloudflare · Sotoon] --> C
-    C[Collectors<br/>read-only observations] --> D[Normalise<br/>assets + evidence + coverage]
-    D --> E[Findings engine<br/>classical · quantum · HNDL]
-    E --> F[(Local workspace<br/>SQLite + encrypted vault)]
-    F --> G[Web UI<br/>assets · findings · coverage · roadmap]
-    F --> H[Exports<br/>CBOM · SARIF · CSV · HTML]
-    F -.optional.-> I[LLM plain-language report<br/>no secrets sent]
-```
+<img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/how-it-works.png" alt="How it works: targets and CDN accounts are collected read-only, normalised, turned into findings, stored locally and shown in the web UI and exports" width="900">
 
-```mermaid
-flowchart TD
-    S[Evidence collected] --> Q{Everything needed<br/>was observed?}
-    Q -- yes --> OK[Assessed]
-    Q -- some --> P[Partially assessed<br/>missing items listed]
-    Q -- blocked --> X[Inaccessible<br/>what you must grant]
-    Q -- error --> Fa[Assessment failed<br/>reason kept]
-    OK --> N[Still never called 'quantum-safe'<br/>absence of findings ≠ secure]
-```
+<img src="https://raw.githubusercontent.com/cy83rc0llect0r/pqc-atlas/main/docs/img/coverage-states.png" alt="Coverage states: assessed, partially assessed, inaccessible or failed; never labelled quantum-safe" width="900">
 
 ## 🔌 What you can add
 
